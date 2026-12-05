@@ -600,7 +600,14 @@ Effect 4.2 holds a `Cookies` jar's cookies as a list, in the order each was set,
 
 If you ran 1.47 with `effect` 4.2 (its peer range allowed it), the jars it wrote are stored as lists. They read back as the same jars, and each is written keyed by name the next time its item is; until then an equality condition or filter on that attribute doesn't match the row.
 
-Effect 4.2's `Schema.NumberFromString` and `Schema.FiniteFromString` write `-0` as `"-0"`, where 4.1 wrote `"0"`. The library stores what Effect's codec writes, so such a field holding `-0` is stored as `"-0"` from the upgrade on; keys composed from it don't change. An equality condition or filter on that field with `-0` compares the stored string, so it matches only the rows written on the same Effect.
+A jar that stays the map it's stored as (a cookie 1.39 stored with an expiry, or one holding properties of its own, see above) isn't a jar, and Effect 4.2's `Cookies` functions read 4.2's list: `Cookies.get` on such a map finds nothing, where on 4.1 it happened to find the cookie. Read the cookie from the map's `cookies` entry, or write the item again with a real jar.
+
+Effect 4.2 also changed some of its own codecs. The library stores what Effect's codecs write, so these reach the values you store:
+
+- `Schema.NumberFromString` and `Schema.FiniteFromString` write `-0` as `"-0"`, where 4.1 wrote `"0"`. Such a field holding `-0` is stored as `"-0"` from the upgrade on. A key composed from the field doesn't change, but a key composite whose stored value holds the codec inside it, such as `Schema.Array(Schema.NumberFromString)`, composes `-0` where 4.1 composed `0`, so a row 4.1 keyed by `[-0]` is found by `[0]`. An equality condition or filter on such a field with `-0` compares the stored string, so it matches only the rows written on the same Effect.
+- `Schema.StringFromBase64`, `Schema.StringFromBase64Url` and `Schema.StringFromHex` refuse a string holding an unpaired surrogate (a `ValidationError`, nothing written), where 4.1 stored it with the surrogate replaced by U+FFFD. `Schema.StringFromUriComponent` given a value it can't encode fails with a `ValidationError` where 4.1 died with a defect.
+- A date given as a string is parsed as 4.2 parses it: a date-only string such as `"2024-01"` or `"0000"`, and a string naming its zone by an abbreviation (`EST`, `UTC`) or an offset after the time (`12:00-0500`), can be read as another instant than on 4.1, and is stored as that instant. Dates already stored read back the same.
+- `Schema.toCodecIso(Schema.Cookies)` encodes a jar as a list, where 4.1 encoded a record keyed by name. A field declared with it stores that list, and rows it wrote on 4.1 fail to decode on 4.2. Declare the field as `Schema.Cookies`, which is stored as 4.1 stored it.
 
 ## Effect 4.1.3 is required from 1.41
 

@@ -364,6 +364,78 @@ describe("a jar whose stored map comes back in another order than its cookies we
   })
 })
 
+describe("a transformation over a jar reads the jar stored", () => {
+  // `Schema.RecordFromCookies` decodes a jar with Effect's own `Cookies.toRecord`, which reads 4.2's
+  // list: a jar's stored map, keyed by name, is rebuilt as the jar before it's handed over.
+  const Base = Table.make({ schema, entities: {} } as never) as any
+  const Root = Aggregate.make(
+    Schema.Struct({
+      id: Schema.String,
+      r: Schema.RecordFromCookies,
+      note: Schema.optional(Schema.String),
+    }),
+    {
+      table: Base,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { name: "root" },
+      root: { entityType: "Root" },
+      edges: {},
+    } as never,
+  ) as any
+  const Recorded = Entity.make({
+    model: Schema.Struct({
+      id: Schema.String,
+      r: Schema.RecordFromCookies,
+      note: Schema.optional(Schema.String),
+    }),
+    entityType: "Recorded",
+    primaryKey: key,
+  } as never) as any
+  const Recording = Table.make({ schema, entities: { Recorded } } as never) as any
+
+  for (const value of [{}, { a: "b", p: "q" }]) {
+    it.effect(`an aggregate: create, get, update, of ${JSON.stringify(value)}`, () => {
+      const table = makeRecordingTable()
+      return Effect.gen(function* () {
+        const db: any = yield* DynamoClient.make({
+          entities: {},
+          aggregates: { Root },
+          tables: { Main: { ...Base, aggregates: { Root } } },
+        } as never)
+        yield* db.aggregates.Root.create({ id: "a", r: value })
+        expect((yield* db.aggregates.Root.get({ id: "a" })).r).toEqual(value)
+        yield* db.aggregates.Root.update({ id: "a" }, ({ state }: any) => ({ ...state, note: "n" }))
+        const got = yield* db.aggregates.Root.get({ id: "a" })
+        expect(got.note).toBe("n")
+        expect(got.r).toEqual(value)
+      }).pipe(
+        Effect.provide(Layer.merge(table.layer, Base.layer({ name: "t" }) as Layer.Layer<never>)),
+      ) as Effect.Effect<void, unknown>
+    })
+
+    it.effect(`an entity: put, get, update, of ${JSON.stringify(value)}`, () => {
+      const table = makeRecordingTable()
+      return Effect.gen(function* () {
+        const db: any = yield* DynamoClient.make({
+          entities: { Recorded },
+          tables: { Main: Recording },
+        } as never)
+        yield* db.entities.Recorded.put({ id: "a", r: value }).asEffect()
+        expect((yield* db.entities.Recorded.get({ id: "a" })).r).toEqual(value)
+        yield* db.entities.Recorded.update({ id: "a" }).set({ note: "n" }).asEffect()
+        const got = yield* db.entities.Recorded.get({ id: "a" })
+        expect(got.note).toBe("n")
+        expect(got.r).toEqual(value)
+      }).pipe(
+        Effect.provide(
+          Layer.merge(table.layer, Recording.layer({ name: "t" }) as Layer.Layer<never>),
+        ),
+      ) as Effect.Effect<void, unknown>
+    })
+  }
+})
+
 describe("a jar's key text", () => {
   it("prints its cookies keyed by name, as Effect 4.1 printed it", () => {
     const text = KeyComposer.serializeValue(jar())

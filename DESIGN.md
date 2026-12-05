@@ -6560,7 +6560,14 @@ list where the source holds them), a packed value (`written`, `libraryMap`) and 
 write-back check (`writtenProperties`, `asWrittenAgain`). The cookies are keyed in the
 order DynamoDB Local hands a map back (`inStoredOrder`) in a packed value; a native map is
 unordered. So a jar written on either Effect stores, compares and packs the same, and an
-equality condition or filter on it matches rows earlier releases wrote on 4.1. A jar 4.1
+equality condition or filter on it matches rows earlier releases wrote on 4.1, except a jar
+in which a cookie was set again: 4.2 moves that cookie to the end of the list, so where two
+names share a bucket its packed bytes order them otherwise than 4.1 did (a named limit; the
+value read back is the same). A jar that stays the map (a 1.39.0 cookie with a lost expiry,
+above) isn't a jar to Effect 4.2's `Cookies` functions, which read the list (a named limit).
+A transformation over a jar (`Schema.RecordFromCookies`) reads the jar rebuilt: an
+aggregate's tolerant leaf decodes what's stored through `readingInstances` of its codec
+(`EntitySchemas.ts`), since the leaf hides the codec from the read schema's own wrap. A jar 4.1
 couldn't hold (`cookiesByName` refuses it: two cookies of one name, a name that isn't a
 string, or `__proto__`, which a stored map can't key) keeps 4.2's list, the one form
 that holds it. A read takes either form (`rebuildCookies`): a list stored by 1.47.0 on
@@ -6583,7 +6590,16 @@ fixtures of the cookie and look-alike tests unchanged.
 encoded `"0"`. The attribute holds what Effect's codec writes, as with the zone codecs, so
 `-0` written on 4.2 is stored as `"-0"`; the keys composed from it are the library's own
 numeric key text, and don't move (`Kept139.test.ts` and its connected twin compare the
-attribute with 4.2's text and everything else with the 1.39.0 fixture).
+attribute with 4.2's text and everything else with the 1.39.0 fixture). A key composite whose
+encoded value holds the codec inside it (`Schema.Array(Schema.NumberFromString)`) composes
+from that text, so `[-0]` keys under `-0` on 4.2 and `0` on 4.1 (a named limit). The same
+holds for Effect's other codec changes the library passes through: `StringFromBase64`,
+`StringFromBase64Url` and `StringFromHex` refuse an unpaired surrogate (4.1 stored U+FFFD),
+`StringFromUriComponent` fails where it died, a date string is parsed as 4.2 parses it
+(date-only text, zone abbreviations, an offset after the time), and
+`Schema.toCodecIso(Schema.Cookies)` encodes a list where 4.1 encoded a record, so rows that
+codec wrote on 4.1 don't decode on 4.2. Each is Effect's, and documented in the upgrading
+guide.
 
 **What an untyped position doesn't keep (1.41.0, `EDD-9161`).** At a position no schema
 types (`Schema.Unknown`, `Schema.Any`, `Schema.ObjectKeyword` from 1.42.2, at any depth,
