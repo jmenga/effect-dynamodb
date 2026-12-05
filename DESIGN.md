@@ -6567,7 +6567,10 @@ value read back is the same). A jar that stays the map (a 1.39.0 cookie with a l
 above) isn't a jar to Effect 4.2's `Cookies` functions, which read the list (a named limit).
 A transformation over a jar (`Schema.RecordFromCookies`) reads the jar rebuilt: an
 aggregate's tolerant leaf decodes what's stored through `readingInstances` of its codec
-(`EntitySchemas.ts`), since the leaf hides the codec from the read schema's own wrap. A jar 4.1
+(`EntitySchemas.ts`), since the leaf hides the codec from the read schema's own wrap. That
+holds for every look-alike kind beneath such a transformation, not only a jar: a
+transformation over a `Duration`, a `BigDecimal` or a zone on an aggregate is handed the
+instance, where up to 1.47 it was handed the stored map, as entities have been since 1.41. A jar 4.1
 couldn't hold (`cookiesByName` refuses it: two cookies of one name, a name that isn't a
 string, or `__proto__`, which a stored map can't key) keeps 4.2's list, the one form
 that holds it. A read takes either form (`rebuildCookies`): a list stored by 1.47.0 on
@@ -6596,7 +6599,8 @@ from that text, so `[-0]` keys under `-0` on 4.2 and `0` on 4.1 (a named limit).
 holds for Effect's other codec changes the library passes through: `StringFromBase64`,
 `StringFromBase64Url` and `StringFromHex` refuse an unpaired surrogate (4.1 stored U+FFFD),
 `StringFromUriComponent` fails where it died, a date string is parsed as 4.2 parses it
-(date-only text, zone abbreviations, an offset after the time), and
+(`"0000"` is the year 0, not 2000; `"2024-1-15"` is UTC, not local time; a trailing `UTC`
+is read, not refused), and
 `Schema.toCodecIso(Schema.Cookies)` encodes a list where 4.1 encoded a record, so rows that
 codec wrote on 4.1 don't decode on 4.2. Each is Effect's, and documented in the upgrading
 guide.
