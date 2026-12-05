@@ -17,7 +17,7 @@
  * to refuse where it is. An `Option` or a `Result` holds the caller's value, which is packed by the
  * rules every packed value is: only the map around it is built here.
  */
-import { BigDecimal, DateTime, Option, Result } from "effect"
+import { BigDecimal, DateTime, Inspectable, Option, Result } from "effect"
 import * as Cookies from "effect/http/Cookies"
 
 /** The marker a marshalled `DateTime` carries. */
@@ -143,6 +143,107 @@ export const expiryText = (expires: unknown): string | undefined =>
   !holdsAnything(expires)
     ? Date.prototype.toISOString.call(expires)
     : undefined
+
+// ---------------------------------------------------------------------------
+// A jar's cookies
+// ---------------------------------------------------------------------------
+
+/** The prototype of Effect's own cookie jars. */
+export const JAR_PROTO: object = Object.getPrototypeOf(Cookies.empty)
+
+/** One of Effect's jars itself, by its prototype: not the map DynamoDB hands back for one. */
+export const isJarInstance = (value: unknown): value is Cookies.Cookies =>
+  typeof value === "object" && value !== null && Object.getPrototypeOf(value) === JAR_PROTO
+
+/**
+ * A jar's cookies keyed by name, as Effect 4.1 held them, or `undefined` where they can't be: two
+ * share a name, or one has none, or its name is `__proto__`, which a stored map can't key.
+ *
+ * Effect 4.2 holds a jar's cookies as a list, in the order each was last set, and keeps two cookies
+ * of one name set for another domain or path. Effect 4.1 held them as a record keyed by name, and
+ * every release up to 1.47.0 stored a jar on it as that record: the map of its cookies, keyed by
+ * name. So a jar is stored, compared and printed in a key as that record whichever Effect is
+ * installed, and only a jar Effect 4.1 couldn't hold keeps the list, the one form that holds it.
+ */
+export const cookiesByName = <V>(
+  cookies: ReadonlyArray<V>,
+  nameOf: (cookie: V) => unknown,
+): ReadonlyArray<readonly [string, V]> | undefined => {
+  const names = new Set<string>()
+  const byName: Array<readonly [string, V]> = []
+  for (const cookie of cookies) {
+    const name = nameOf(cookie)
+    if (typeof name !== "string" || name === "__proto__" || names.has(name)) return undefined
+    names.add(name)
+    byName.push([name, cookie])
+  }
+  return byName
+}
+
+/**
+ * Entries a write obtained of a map, with a jar's `cookies` written as Effect 4.1 held them: keyed by
+ * name where the write obtained a list ({@link cookiesByName}), in its place. The same array where it
+ * isn't one, or the list can't be keyed. `isJar` says the map carries a jar's marker, its own or its
+ * prototype's. Every write of a jar takes it, from the entries it obtained: the map a native write
+ * marshalled, a packed one, a jar's own properties, a map that only looks like one. A map holding the
+ * list was written by 1.47.0 on Effect 4.2; it is read as the jar it is, and written as 4.1 held it
+ * the next time the item is.
+ */
+export const jarEntriesWritten = <V>(
+  entries: ReadonlyArray<readonly [string, V]>,
+  isJar: boolean,
+  list: (value: V) => ReadonlyArray<V> | undefined,
+  nameOf: (cookie: V) => unknown,
+  keyed: (byName: ReadonlyArray<readonly [string, V]>) => V,
+): ReadonlyArray<readonly [string, V]> => {
+  if (!isJar) return entries
+  const at = entries.findIndex(([key]) => key === "cookies")
+  const cookies = at === -1 ? undefined : list(entries[at]![1])
+  const byName = cookies === undefined ? undefined : cookiesByName(cookies, nameOf)
+  if (byName === undefined) return entries
+  return entries.map((entry, index) =>
+    index === at ? (["cookies", keyed(byName)] as const) : entry,
+  )
+}
+
+/**
+ * {@link jarEntriesWritten} for values held as they are (an instance's properties, a packed value, a
+ * map read back): a cookie's name read from its own data, and the cookies keyed in the order DynamoDB
+ * Local hands a stored map back ({@link inStoredOrder}).
+ */
+export const jarValuesWritten = (
+  entries: ReadonlyArray<readonly [string, unknown]>,
+  isJar: boolean,
+): ReadonlyArray<readonly [string, unknown]> =>
+  jarEntriesWritten<unknown>(
+    entries,
+    isJar,
+    (value) => (Array.isArray(value) ? value : undefined),
+    (cookie) =>
+      typeof cookie === "object" && cookie !== null ? ownData(cookie, "name") : undefined,
+    (byName) => inStoredOrder(byName),
+  )
+
+/**
+ * A jar as Effect 4.1 printed it, for the text a key composes from it: its cookies keyed by name
+ * ({@link cookiesByName}), each as it prints itself. The jar itself where they can't be keyed.
+ */
+const jarAsPrinted = (jar: Cookies.Cookies): unknown => {
+  const cookies = ownData(jar, "cookies")
+  const byName = Array.isArray(cookies)
+    ? cookiesByName(cookies as ReadonlyArray<Cookies.Cookie>, (cookie) =>
+        typeof cookie === "object" && cookie !== null ? ownData(cookie, "name") : undefined,
+      )
+    : undefined
+  if (byName === undefined) return jar
+  const json = {
+    _id: "effect/Cookies",
+    cookies: Object.fromEntries(byName.map(([name, cookie]) => [name, cookie.toJSON()])),
+  }
+  return Object.assign(Object.create(Inspectable.BaseProto) as Inspectable.Inspectable, {
+    toJSON: () => json,
+  })
+}
 
 // ---------------------------------------------------------------------------
 // A named zone's name
@@ -277,7 +378,8 @@ const walk = (
 ): unknown => {
   if (typeof value !== "object" || value === null) return leaf(value, path)
   if (open.has(value)) return value
-  if (isZoneInstance(value)) return leaf(value, path)
+  // A zone, and a jar, which holds no zone: each is one leaf.
+  if (isZoneInstance(value) || isJarInstance(value)) return leaf(value, path)
   const at = (step: PropertyKey, held: unknown): unknown => {
     path.push(step)
     try {
@@ -380,6 +482,16 @@ const asStoredZone = (zone: DateTime.TimeZone): DateTime.TimeZone => {
  */
 export const zonesAsStored = (value: unknown): unknown =>
   walkLeaves(value, (leaf) => (isNamedZone(leaf) ? asStoredZone(leaf) : leaf))
+
+/**
+ * A value as the text a key composes from it prints it, whichever Effect is installed: each named
+ * zone as {@link zonesAsStored} has it, and each of Effect's cookie jars as Effect 4.1 printed one,
+ * its cookies keyed by name ({@link cookiesByName}). The same reference when nothing in it changes.
+ */
+export const printedAsStored = (value: unknown): unknown =>
+  walkLeaves(value, (leaf) =>
+    isNamedZone(leaf) ? asStoredZone(leaf) : isJarInstance(leaf) ? jarAsPrinted(leaf) : leaf,
+  )
 
 /** Whether a value holds a named zone anywhere {@link zonesAsStored} reaches one. */
 export const namesZone = (value: unknown): boolean => {
@@ -493,7 +605,8 @@ const libraryValue = (value: unknown, open: Set<object>): unknown => {
 
 /**
  * An object inside one of Effect's look-alikes, or one itself, as the map a native write stores: a
- * named zone holding `resolvedId` under the name {@link rewrittenZoneId} gives it, without it.
+ * named zone holding `resolvedId` under the name {@link rewrittenZoneId} gives it, without it, and a
+ * jar's cookies keyed by name, as Effect 4.1 held them ({@link jarValuesWritten}).
  */
 const libraryMap = (value: object, open: Set<object>, cookieOptions = false): object => {
   open.add(value)
@@ -517,11 +630,14 @@ const libraryMap = (value: object, open: Set<object>, cookieOptions = false): ob
   }
   open.delete(value)
   return inStoredOrder(
-    zoneEntriesWritten(
-      entries,
-      ZONE_MARKER in value,
-      (entry) => entry,
-      (name) => name,
+    jarValuesWritten(
+      zoneEntriesWritten(
+        entries,
+        ZONE_MARKER in value,
+        (entry) => entry,
+        (name) => name,
+      ),
+      COOKIES_MARKER in value,
     ),
   )
 }

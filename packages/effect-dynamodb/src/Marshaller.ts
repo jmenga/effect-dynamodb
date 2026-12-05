@@ -22,9 +22,11 @@ import { sparseReader, validateSparseKey } from "@effect-dynamodb/schema/interna
 import {
   COOKIE_MARKER,
   COOKIE_PROTO,
+  COOKIES_MARKER,
   cachesCycle,
   isBigDecimalInstance,
   isCachedNormal,
+  jarEntriesWritten,
   ZONE_MARKER,
   zoneEntriesWritten,
 } from "@effect-dynamodb/schema/internal/StoredForm.js"
@@ -357,8 +359,8 @@ const storedElements = (list: ReadonlyArray<unknown>): ReadonlyArray<unknown> | 
 }
 
 /**
- * Gives each of Effect's cookies in `source` its expiry, and each named zone's map its name, in what
- * marshalling made of them.
+ * Gives each of Effect's cookies in `source` its expiry, each named zone's map its name, and each
+ * jar's map its cookies keyed by name, in what marshalling made of them.
  *
  * A cookie's `options.expires` is a `Date`, and marshalling stores a `Date` as an empty map: the
  * expiry was lost. Here it's ISO text instead: this finds the cookie it came from by descriptors,
@@ -370,6 +372,12 @@ const storedElements = (list: ReadonlyArray<unknown>): ReadonlyArray<unknown> | 
  * 4.1.2, whichever Effect is installed, however the zone was reached. That's decided on the map
  * marshalling made, from the values it obtained, so it holds for a zone made fresh or read back, as
  * an own property, behind a getter or inside anything.
+ *
+ * A jar's map holding its cookies as a list, which Effect 4.2 gave a jar, is stored as 4.1 held it,
+ * the map of its cookies keyed by name (`jarEntriesWritten`): what every release up to 1.47.0 stored
+ * on 4.1, whichever Effect is installed. A jar holding two cookies of a name, which 4.1 couldn't hold,
+ * keeps the list. Decided, like a zone's name, on the map marshalling made, after the cookies in it
+ * are given their expiry (found in the list, where the source holds them).
  *
  * Marshalling has already run, exactly as it always did, and nothing else it made is touched.
  *
@@ -434,6 +442,20 @@ const finishingInstances = (
     map.id = { S: written.find(([key]) => key === "id")![1].S! }
     delete map.resolvedId
   }
+  const jar = (map: Record<string, AttributeValue>): void => {
+    const entries = Object.entries(map)
+    const written = jarEntriesWritten(
+      entries,
+      true,
+      (attribute) => attribute.L,
+      (cookie) => {
+        const fields = cookie.M
+        return fields !== undefined && Object.hasOwn(fields, "name") ? fields.name!.S : undefined
+      },
+      (byName): AttributeValue => ({ M: Object.fromEntries(byName) }),
+    )
+    if (written !== entries) map.cookies = written.find(([key]) => key === "cookies")![1]
+  }
   const visit = (attribute: AttributeValue): void => {
     const map = attribute.M
     if (map !== undefined) {
@@ -450,6 +472,7 @@ const finishingInstances = (
         visit(map[key]!)
         path.pop()
       }
+      if (Object.hasOwn(map, COOKIES_MARKER)) jar(map)
       return
     }
     const list = attribute.L

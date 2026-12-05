@@ -1,6 +1,6 @@
 ---
 title: "Upgrading"
-description: "Key text in 1.x: nothing to do from 1.36, rekey from 1.37.0 or 1.38.0, rekey for entities keyed by a codec in 1.40.0, and how to turn escapeKeys on over existing data with rekey. From 1.41, Effect 4.1.3 is required."
+description: "Key text in 1.x: nothing to do from 1.36, rekey from 1.37.0 or 1.38.0, rekey for entities keyed by a codec in 1.40.0, and how to turn escapeKeys on over existing data with rekey. From 1.41, Effect 4.1.3 is required, and from 1.48, Effect 4.2.0."
 ---
 
 import { Aside } from "@astrojs/starlight/components"
@@ -591,6 +591,16 @@ An update also refuses a `.remove()` of a primary key composite, as it refuses a
 `Schema.Duration`, `Schema.BigDecimal`, the time zones, `Schema.Cookie`, `Schema.UrlParams`, `Schema.SemVer` and the network types read back as real instances, where 1.39 handed back the map each is stored as. Nothing has to move: rows already stored read the same way. Code of yours that inspects one of these values on a read (a `.check()`, a transformation, a declaration holding it) now sees the instance, so a check written against the map's shape answers differently.
 
 Two things change for a cookie. A real `Cookie`'s expiry is now stored as ISO text wherever it's written, untyped fields included; 1.39 stored an empty map and lost it. And a condition on a cookie that has an expiry no longer matches a row 1.39 wrote for it, since that row's expiry was lost. A cookie 1.39 stored with an expiry still reads back as the map it's stored as, as in 1.39, and so does a value holding properties of its own inside a cookie or a jar, so writing what was read stores the row unchanged.
+
+## Effect 4.2.0 is required from 1.48
+
+**1.48 requires `effect@4.2.0`** (the peer range is `^4.2.0`). Upgrade `effect`, and the `@effect/*` packages you use, to 4.2.0 with it. Nothing stored has to move.
+
+Effect 4.2 holds a `Cookies` jar's cookies as a list, in the order each was set, and keeps two cookies of one name set for different paths or domains; Effect 4.1 held them keyed by name. 1.48 stores a jar as Effect 4.1 held it, its cookies keyed by name, on either Effect, so a jar is stored, compared and keyed as every release stored it on 4.1. A jar Effect 4.1 couldn't hold, with two cookies of one name or one named `__proto__`, is stored as Effect 4.2's list. Read a jar's cookies through `Cookies.get` rather than `jar.cookies.<name>`, which is Effect 4.1's shape.
+
+If you ran 1.47 with `effect` 4.2 (its peer range allowed it), the jars it wrote are stored as lists. They read back as the same jars, and each is written keyed by name the next time its item is; until then an equality condition or filter on that attribute doesn't match the row.
+
+Effect 4.2's `Schema.NumberFromString` and `Schema.FiniteFromString` write `-0` as `"-0"`, where 4.1 wrote `"0"`. The library stores what Effect's codec writes, so such a field holding `-0` is stored as `"-0"` from the upgrade on; keys composed from it don't change. An equality condition or filter on that field with `-0` compares the stored string, so it matches only the rows written on the same Effect.
 
 ## Effect 4.1.3 is required from 1.41
 

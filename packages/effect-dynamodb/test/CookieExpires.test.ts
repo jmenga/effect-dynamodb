@@ -554,7 +554,8 @@ describe("a cookie's expiry reads back as the Date written", () => {
           expectDated(read.l[1])
           expect(read.l[0].options).toEqual({ secure: true })
           expect(Cookies.isCookies(read.j)).toBe(true)
-          expectDated(read.j.cookies.a)
+          // By name, through Effect: 4.2 holds a jar's cookies as a list, where 4.1 keyed them.
+          expectDated(Option.getOrThrow(Cookies.get(read.j, "a")))
           expect(Option.isSome(read.o)).toBe(true)
           expectDated(read.o.value)
           expectDated(read.cu)

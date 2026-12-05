@@ -46,7 +46,13 @@ import type { CompressionCodec, ExternalPackedConfig, PackedConfig } from "../Dy
 import { CompressorNotRegistered, ValidationError } from "../Errors.js"
 import { type Lost, lostAs, lostRefusal } from "./LostValues.js"
 import { classOf } from "./OwnNames.js"
-import { storedFormOf, ZONE_MARKER, zoneEntriesWritten } from "./StoredForm.js"
+import {
+  COOKIES_MARKER,
+  jarValuesWritten,
+  storedFormOf,
+  ZONE_MARKER,
+  zoneEntriesWritten,
+} from "./StoredForm.js"
 
 export { BETA_DATE_MARKER, DATE_MARKER, ZONE_MARKER } from "./StoredForm.js"
 
@@ -296,13 +302,20 @@ const isPlainObject = (value: object): boolean => {
 /** Each of Effect's instances met in a value, with what it's written as. */
 type Forms = Map<object, unknown>
 
-/** A named zone's map, holding `resolvedId`, as it's written ({@link zoneEntriesWritten}). */
-const zoneWritten = (value: object, entries: ReadonlyArray<readonly [string, unknown]>) => {
-  const written = zoneEntriesWritten(
-    entries,
-    Object.hasOwn(value, ZONE_MARKER),
-    (entry) => entry,
-    (name) => name,
+/**
+ * A named zone's map, holding `resolvedId`, as it's written ({@link zoneEntriesWritten}), and a jar's
+ * holding its cookies as a list, keyed by name as Effect 4.1 held them ({@link jarValuesWritten}).
+ * `undefined` for any other map, written as it is.
+ */
+const lookalikeWritten = (value: object, entries: ReadonlyArray<readonly [string, unknown]>) => {
+  const written = jarValuesWritten(
+    zoneEntriesWritten(
+      entries,
+      Object.hasOwn(value, ZONE_MARKER),
+      (entry) => entry,
+      (name) => name,
+    ),
+    Object.hasOwn(value, COOKIES_MARKER),
   )
   return written === entries ? undefined : written
 }
@@ -313,7 +326,8 @@ const zoneWritten = (value: object, entries: ReadonlyArray<readonly [string, unk
  * hold. One of Effect's instances is written as the map a native write stores
  * ({@link storedFormOf}), which is then written as any other value is, so what it still holds that
  * JSON can't is refused where it is; a named zone's map holding `resolvedId` as 4.1.2 held it
- * ({@link zoneEntriesWritten}). `forms` holds each instance met, with what it's written as.
+ * ({@link zoneEntriesWritten}), and a jar's map holding a list as 4.1 held it ({@link
+ * jarValuesWritten}). `forms` holds each instance met, with what it's written as.
  */
 const written = (value: unknown, path: string, stack: Set<object>, forms: Forms): unknown => {
   switch (typeof value) {
@@ -368,10 +382,10 @@ const written = (value: unknown, path: string, stack: Set<object>, forms: Forms)
         entries.push([key, write])
       }
       stack.delete(value)
-      const zone = zoneWritten(value, entries)
-      if (zone === undefined && !changed) return value
+      const rewritten = lookalikeWritten(value, entries)
+      if (rewritten === undefined && !changed) return value
       const copy: Record<string, unknown> = Object.create(null)
-      for (const [key, write] of zone ?? entries) copy[key] = write
+      for (const [key, write] of rewritten ?? entries) copy[key] = write
       return copy
     }
     default:
@@ -389,7 +403,8 @@ const written = (value: unknown, path: string, stack: Set<object>, forms: Forms)
  * look-alikes a read rebuilds (a `Duration`, a `BigDecimal`, a zone, a cookie,
  * an address, ...), an `Option` or a `Result` is written as that map
  * ({@link storedFormOf}), as the map read back from a native row has always
- * been. A named zone's map holding `resolvedId` is written as 4.1.2 held it.
+ * been. A named zone's map holding `resolvedId` is written as 4.1.2 held it, and
+ * a jar's cookies keyed by name, as 4.1 held them.
  *
  * @throws an `Error` naming the path (rooted at `root`) and the JS type.
  */

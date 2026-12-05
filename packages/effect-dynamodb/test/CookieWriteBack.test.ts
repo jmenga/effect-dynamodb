@@ -14,7 +14,7 @@ import type { AttributeValue } from "@aws-sdk/client-dynamodb"
 import { it } from "@effect/vitest"
 import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
-import { Duration, Effect, Equal, Exit, Layer, Schema } from "effect"
+import { Duration, Effect, Equal, Exit, Layer, Option, Schema } from "effect"
 import * as Cookies from "effect/http/Cookies"
 import { describe, expect } from "vitest"
 import * as Aggregate from "../src/Aggregate.js"
@@ -312,7 +312,9 @@ describe("a cookie this release writes reads back as a cookie, and writes back a
             )
             expect(JSON.stringify(written.f)).toContain(`"expires":{"S":"${fixture.expires}"}`)
             const got = yield* db.entities.Rows.get({ id: "fresh" })
-            const value = name === "jar.expiry" ? got.f.cookies.a : firstOf(got.f)
+            // A jar's cookie by name, through Effect: 4.2 holds them as a list, where 4.1 keyed them.
+            const value =
+              name === "jar.expiry" ? Option.getOrThrow(Cookies.get(got.f, "a")) : firstOf(got.f)
             expect(Object.getPrototypeOf(value)).toBe(COOKIE_PROTO)
             expect(value.options.expires).toEqual(new Date(fixture.expires))
             expect(outcomeOf(yield* Effect.exit(run(db, got)))).toBe("ok")
