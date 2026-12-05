@@ -600,7 +600,7 @@ Effect 4.2 holds a `Cookies` jar's cookies as a list, in the order each was set,
 
 If you ran 1.47 with `effect` 4.2 (its peer range allowed it), the jars it wrote are stored as lists. They read back as the same jars, and each is written keyed by name the next time its item is; until then an equality condition or filter on that attribute doesn't match the row.
 
-A jar that stays the map it's stored as (a cookie 1.39 stored with an expiry, or one holding properties of its own, see above) isn't a jar, and Effect 4.2's `Cookies` functions read 4.2's list: `Cookies.get` on such a map finds nothing, where on 4.1 it happened to find the cookie. Read the cookie from the map's `cookies` entry, or write the item again with a real jar.
+A jar that stays the map it's stored as (a cookie 1.39 stored with an expiry, or one holding properties of its own, see above) isn't a jar, and Effect 4.2's `Cookies` functions read 4.2's list: `Cookies.get` on such a map finds nothing, where on 4.1 it happened to find the cookie, and a transformation over one, such as `Schema.RecordFromCookies`, fails to read it. Read the cookie from the map's `cookies` entry, or write the item again with a real jar.
 
 Effect 4.2 also changed some of its own codecs. The library stores what Effect's codecs write, so these reach the values you store:
 

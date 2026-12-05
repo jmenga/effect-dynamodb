@@ -868,6 +868,10 @@ const buildTolerantTransform = (
   // from the wrap a read schema gets, and a map is not an instance to the transformation's own code:
   // a jar's map holds its cookies keyed by name, where Effect 4.2's `Cookies.toRecord` lists them.
   const decodeWire = Schema.decodeUnknownOption(readingInstances(codec))
+  // A caller's value is classified by the codec as declared, as it always was: a map the caller hands
+  // over isn't what's stored, and rebuilding it would let the transformation normalize a value the
+  // write would otherwise keep as given.
+  const decodeGiven = Schema.decodeUnknownOption(codec)
   const encodeDomain = Schema.encodeUnknownOption(codec)
   const validateType = Schema.decodeUnknownOption(typeSide as unknown as Schema.Codec<any>)
   // A transform's `encode` is the caller's own code, written for its domain values only.
@@ -895,8 +899,8 @@ const buildTolerantTransform = (
           const given = validateDomain(reviveMarshalledDateTime(value) ?? value)
           if (given._tag === "Some") {
             const read =
-              decodeWire(value)._tag === "Some"
-                ? Option.flatMap(encodeDomain(given.value), decodeWire)
+              decodeGiven(value)._tag === "Some"
+                ? Option.flatMap(encodeDomain(given.value), decodeGiven)
                 : given
             return Effect.succeed(read._tag === "Some" ? read.value : given.value)
           }
