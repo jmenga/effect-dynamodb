@@ -1707,7 +1707,8 @@ export const entityEdgeEncodedComposites = (
  * - A `Date` or `DateTime` by its instant (and a zoned `DateTime` by its zone too); bytes by their
  *   bytes; a `Redacted` by the value it holds.
  * - A set (and a `HashSet`) by its members, a map (and a `HashMap`) by its entries, whatever their
- *   order; an `Option` by its value; an array (and a `Chunk`) by its elements in order.
+ *   order; an `Option` by its value; an array (and a `Chunk`) by its elements in order; a cookie
+ *   jar by its cookies keyed by name, as it's stored.
  * - Anything else by its prototype and its own fields (a field holding `undefined`, which DynamoDB
  *   can't store, as no field), so a class instance is one only with one of its class.
  *
@@ -1769,6 +1770,12 @@ const sameValue = (a: unknown, b: unknown): boolean => {
   if (Chunk.isChunk(a) || Chunk.isChunk(b)) {
     if (!Chunk.isChunk(a) || !Chunk.isChunk(b)) return false
     return sameValue(Chunk.toReadonlyArray(a), Chunk.toReadonlyArray(b))
+  }
+  // A jar by what's stored of it, its cookies keyed by name (`jarStored`): a read hands its cookies
+  // back in the order the stored map comes back, not the order they were set in.
+  if (isJarInstance(a) || isJarInstance(b)) {
+    if (!isJarInstance(a) || !isJarInstance(b)) return false
+    return sameValue(jarStored(a), jarStored(b))
   }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false

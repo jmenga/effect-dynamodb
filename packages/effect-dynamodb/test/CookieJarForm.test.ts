@@ -271,6 +271,99 @@ describe("an aggregate's update", () => {
   })
 })
 
+describe("a jar whose stored map comes back in another order than its cookies were set", () => {
+  /** The stored jar's cookies, their map's entries the other way round, as a read may hand them back. */
+  const reorder = (table: ReturnType<typeof makeRecordingTable>, type: string, attr: string) => {
+    const row = storedRow(table, type)
+    const stored = row[attr] as { M: Item }
+    const cookies = Object.entries(cookiesOf(stored).M!).reverse()
+    expect(cookies.length).toBeGreaterThan(1)
+    table.items.set(`${row.pk!.S}|${row.sk!.S}`, {
+      ...row,
+      [attr]: { M: { ...stored.M, cookies: { M: Object.fromEntries(cookies) } } },
+    })
+  }
+
+  const Fixed = Entity.make({
+    model: DynamoModel.configure(
+      Schema.Struct({ id: Schema.String, j: Schema.Cookies, note: Schema.optional(Schema.String) }),
+      { j: { immutable: true } },
+    ),
+    entityType: "Fixed",
+    primaryKey: key,
+  } as never) as any
+  const Kept = Entity.make({ model: Model, entityType: "Kept", primaryKey: key } as never) as any
+  const Fixing = Table.make({ schema, entities: { Kept, Fixed } } as never) as any
+
+  it.effect(
+    "reads back the jar, and matches it as a condition, a restated immutable and a write-back",
+    () => {
+      const table = makeRecordingTable()
+      return Effect.gen(function* () {
+        const db: any = yield* DynamoClient.make({
+          entities: { Kept, Fixed },
+          tables: { Main: Fixing },
+        } as never)
+        yield* db.entities.Kept.put({ id: "a", j: jar() }).asEffect()
+        yield* db.entities.Fixed.put({ id: "a", j: jar() }).asEffect()
+        reorder(table, "Kept", "j")
+        reorder(table, "Fixed", "j")
+        const got = yield* db.entities.Kept.get({ id: "a" })
+        // The map's order, not the order the cookies were set in.
+        expect(namesIn(got.j)).toEqual([...namesIn(jar())].reverse())
+        expect(Option.getOrThrow(Cookies.get(got.j, "a")).value).toBe("b c")
+        // A jar built afresh, in the order set, is the jar stored.
+        yield* db.entities.Kept.update({ id: "a" })
+          .set({ u: "x" })
+          .condition({ j: jar() })
+          .asEffect()
+        yield* db.entities.Fixed.update({ id: "a" }).set({ j: jar(), note: "n" }).asEffect()
+        expect(storedRow(table, "Fixed").note).toEqual({ S: "n" })
+        const before = storedRow(table, "Kept")
+        yield* db.entities.Kept.put(yield* db.entities.Kept.get({ id: "a" })).asEffect()
+        expect(storedRow(table, "Kept")).toEqual({ ...before })
+      }).pipe(
+        Effect.provide(Layer.merge(table.layer, Fixing.layer({ name: "t" }) as Layer.Layer<never>)),
+      ) as Effect.Effect<void, unknown>
+    },
+  )
+
+  it.effect("an aggregate's update that sets the jar it holds writes nothing", () => {
+    const Base = Table.make({ schema, entities: {} } as never) as any
+    const Root = Aggregate.make(Schema.Struct({ id: Schema.String, j: Schema.Cookies }), {
+      table: Base,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { name: "root" },
+      root: { entityType: "Root" },
+      edges: {},
+    } as never) as any
+    const table = makeRecordingTable()
+    return Effect.gen(function* () {
+      const db: any = yield* DynamoClient.make({
+        entities: {},
+        aggregates: { Root },
+        tables: { Main: { ...Base, aggregates: { Root } } },
+      } as never)
+      yield* db.aggregates.Root.create({ id: "a", j: jar() })
+      reorder(table, "Root", "j")
+      const writes = () =>
+        table.requests.filter(({ command }) => command !== "Query" && command !== "GetItem").length
+      const before = writes()
+      for (const j of [jar(), reversed()]) {
+        yield* db.aggregates.Root.update({ id: "a" }, ({ state }: any) => ({ ...state, j }))
+      }
+      yield* db.aggregates.Root.update({ id: "a" }, ({ state, current }: any) => ({
+        ...state,
+        j: current.j,
+      }))
+      expect(writes()).toBe(before)
+    }).pipe(
+      Effect.provide(Layer.merge(table.layer, Base.layer({ name: "t" }) as Layer.Layer<never>)),
+    ) as Effect.Effect<void, unknown>
+  })
+})
+
 describe("a jar's key text", () => {
   it("prints its cookies keyed by name, as Effect 4.1 printed it", () => {
     const text = KeyComposer.serializeValue(jar())

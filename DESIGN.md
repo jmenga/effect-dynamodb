@@ -6569,10 +6569,13 @@ until then an equality condition or filter on that attribute doesn't match it. N
 `rekey` rewrites it. An aggregate's update compares jars in the stored form
 (`deepEqual`), so setting the same cookies in another order writes nothing. A jar's key
 text is printed as 4.1 printed it (`printedAsStored`, in `KeyComposer.serializeWith`),
-so 1.39.0's rows keyed by one are found where they were. That text is the order the
-cookies were set in, as on 4.1, so a jar holding the same cookies set in another order
-composes another key (a named limit: a cookie is refused as a key composite on every
-write, `EDD-9128`). Pinned by `test/CookieJarForm.test.ts`, with the 1.39.0 and 1.40.0
+so 1.39.0's rows keyed by one are found where they were. The text follows the jar's own
+order, which isn't always 4.1's: 4.2 moves a cookie set again to the end of the list, where
+4.1 kept its place, so such a jar composes another key than 4.1 did (a named limit: a cookie
+is refused as a key composite on every write, `EDD-9128`, so only a read by such a key
+misses). A read hands a jar's cookies back in the order its stored map comes back, as on
+4.1, which may not be the order they were set in; every comparison the library makes of a
+jar (`deepEqual`, `sameValue`, the write-back check, `attributeValueEquals`) is by name. Pinned by `test/CookieJarForm.test.ts`, with the 1.39.0 and 1.40.0
 fixtures of the cookie and look-alike tests unchanged.
 
 **Effect's codec text, which the library doesn't rewrite (1.48.0).** Effect 4.2's
