@@ -1329,6 +1329,7 @@ describe("what the tables don't model fails by name", () => {
         "deleteItem",
         "query",
         "batchWriteItem",
+        "transactGetItems",
         "transactWriteItems",
         "executeStatement",
         "executeTransaction",

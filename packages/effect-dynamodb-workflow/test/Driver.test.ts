@@ -2,6 +2,7 @@ import { it } from "@effect/vitest"
 import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { Workflow } from "effect/workflow"
+import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { keyText } from "../../effect-dynamodb/test/helpers/RecordingTable.js"
 import { DispatchError, WorkflowDriver } from "../src/index.js"
@@ -214,3 +215,43 @@ it.effect("resets a rejected durable cursor and revisits the lane on wrap", () =
     expect(env.run(id).state?.S).toBe("terminal")
   }).pipe(Effect.provide(live, { local: true }))
 })
+
+it.effect(
+  "wraps behind an opaque cursor and retries a failed candidate after a lost buffer reply",
+  () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+    const cold = WorkflowDriver.use((driver) =>
+      driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1 }),
+    ).pipe(Effect.provide(live, { local: true }))
+    return Effect.gen(function* () {
+      const [oldest, failing, newest] = yield* Effect.forEach(["behind", "fail", "ahead"], (id) =>
+        TestClock.adjust(5).pipe(Effect.andThen(Task.execute({ id }, { discard: true }))),
+      ).pipe(Effect.provide(live, { local: true }))
+      const hidden = env.ticket("run", oldest)
+      env.faults.hidden.add(hidden.workId)
+      env.faults.beforeWrite = (items) =>
+        items.some((item) => item.executionId?.S === failing && item.state?.S === "running")
+          ? Effect.fail(new DynamoError({ operation: "TransactWriteItems", cause: "blocked" }))
+          : Effect.void
+      env.faults.afterWrite = (items) =>
+        items.some((item) => !!item.lane?.S?.startsWith("run.") && item.buffer?.L?.length === 1)
+      let errors = 0
+      for (let i = 0; i < 7; i++) errors += (yield* cold).errors
+      expect(errors).toBe(1)
+      expect(env.faults.afterWrite).toBeUndefined()
+      expect(env.run(failing!).state?.S).toBe("ready")
+      const cursor = env.rows("SweepCursor").find((item) => item.lane?.S?.startsWith("run."))
+      expect(cursor?.position?.S).toBeTruthy()
+      env.faults.hidden.clear()
+      env.faults.beforeWrite = undefined
+      for (let i = 0; i < 7; i++) yield* cold
+      expect(env.run(newest!).state?.S).toBe("terminal")
+      expect(env.run(oldest!).state?.S).toBe("ready")
+      expect(env.run(failing!).state?.S).toBe("ready")
+      for (let i = 0; i < 21 && env.run(failing!).state?.S !== "terminal"; i++) yield* cold
+      expect(env.run(oldest!).state?.S).toBe("terminal")
+      expect(env.run(failing!).state?.S).toBe("terminal")
+    })
+  },
+)

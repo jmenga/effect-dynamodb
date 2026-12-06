@@ -1,0 +1,112 @@
+import { Cause, Context, Effect, Layer, Schema, Tracer } from "effect"
+import { PersistedQueue } from "effect/persistence"
+import { DurableDeferred, type DurableQueue, type WorkflowEngine } from "effect/workflow"
+import type { DriverError } from "../Errors.js"
+import { WorkflowStorageError } from "../Errors.js"
+import { WorkflowDriver } from "../WorkflowDriver.js"
+import { bridgeOf } from "./DriverBridge.js"
+import { cleanWorkerContext } from "./Live.js"
+import { type FiniteTake, isEmpty } from "./QueueStore.js"
+
+type QueueCodecServices<P extends Schema.Top, S extends Schema.Top, E extends Schema.Top> =
+  | P["EncodingServices"]
+  | P["DecodingServices"]
+  | S["EncodingServices"]
+  | E["EncodingServices"]
+
+const isDriverError = (error: unknown): error is DriverError =>
+  typeof error === "object" &&
+  error !== null &&
+  "_tag" in error &&
+  typeof error._tag === "string" &&
+  (error._tag.startsWith("Workflow") || error._tag === "DispatchError")
+
+export function queueConsumer<P extends Schema.Top, S extends Schema.Top, E extends Schema.Top, R>(
+  queue: DurableQueue.DurableQueue<P, S, E>,
+  handler: (payload: P["Type"]) => Effect.Effect<S["Type"], E["Type"], R>,
+): Layer.Layer<
+  never,
+  DriverError,
+  | WorkflowDriver
+  | WorkflowEngine.WorkflowEngine
+  | PersistedQueue.PersistedQueueFactory
+  | R
+  | QueueCodecServices<P, S, E>
+> {
+  return Layer.effectDiscard(
+    Effect.gen(function* () {
+      const name = `DurableQueue/${queue.name}`
+      const driver = yield* WorkflowDriver
+      const persisted = yield* PersistedQueue.make({
+        name,
+        schema: Schema.Struct({
+          token: DurableDeferred.Token,
+          traceId: Schema.String,
+          spanId: Schema.String,
+          sampled: Schema.Boolean,
+          payload: queue.payloadSchema,
+        }),
+      })
+      const context = cleanWorkerContext(
+        yield* Effect.context<WorkflowEngine.WorkflowEngine | R | QueueCodecServices<P, S, E>>(),
+      )
+      const consume = persisted
+        .take((decoded) => {
+          // The generic Struct type also admits optional/mutable schema variants.
+          const item = decoded as {
+            readonly token: DurableDeferred.Token
+            readonly payload: P["Type"]
+            readonly traceId: string
+            readonly spanId: string
+            readonly sampled: boolean
+          }
+          return Effect.suspend(() => handler(item.payload)).pipe(
+            Effect.exit,
+            Effect.flatMap((exit) =>
+              DurableDeferred.done(queue.deferred, { token: item.token, exit }),
+            ),
+            Effect.withSpan(
+              `${name}/worker`,
+              {
+                parent: Tracer.externalSpan({
+                  traceId: item.traceId,
+                  spanId: item.spanId,
+                  sampled: item.sampled,
+                }),
+              },
+              { captureStackTrace: false },
+            ),
+          )
+        })
+        .pipe(
+          Effect.as(true),
+          Effect.updateContext((caller: Context.Context<FiniteTake>) =>
+            Context.merge(context, caller),
+          ),
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause as Cause.Cause<never>)
+            for (const reason of cause.reasons) {
+              if (Cause.isFailReason(reason)) {
+                if (isEmpty(reason.error)) return Effect.succeed(false)
+                if (isDriverError(reason.error.cause)) return Effect.fail(reason.error.cause)
+              }
+              if (Cause.isDieReason(reason) && isDriverError(reason.defect))
+                return Effect.fail(reason.defect)
+            }
+            return Effect.fail(
+              new WorkflowStorageError({
+                operation: "QueueConsume",
+                target: name,
+                cause,
+                retryable: false,
+                uncertain: false,
+              }),
+            )
+          }),
+        )
+      yield* Effect.acquireRelease(bridgeOf(driver).register(name, consume), (remove) =>
+        Effect.sync(remove),
+      )
+    }),
+  )
+}

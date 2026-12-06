@@ -1,4 +1,4 @@
-import { Clock, Effect, Option } from "effect"
+import { Effect, Option } from "effect"
 import { Expression, Transaction } from "effect-dynamodb"
 import type { ExecutionKey } from "../Errors.js"
 import type { ActiveHeader, Ticket } from "./Definitions.js"
@@ -13,6 +13,7 @@ import {
   signalMetrics,
   target,
   type Write,
+  wallMillis,
   withoutRevision,
 } from "./Storage.js"
 import { badWire } from "./Wire.js"
@@ -180,7 +181,7 @@ export function delivery(storage: Storage, execution: Execution) {
         target(key),
         Effect.gen(function* () {
           const [row, job] = yield* readJob(name, key, candidate.workId)
-          const now = yield* Clock.currentTimeMillis
+          const now = yield* wallMillis
           if (job?.generation !== candidate.generation || job.due > now) return false
           if (row?.state !== "terminal" || row[flag]) return yield* badWire(name, "Execution")
           const h = yield* activeHeader(row, name)
@@ -217,7 +218,7 @@ export function delivery(storage: Storage, execution: Execution) {
           const [row, job] = yield* readJob("Forget", key, workId("forget", key))
           if (!row) return "absent" as const
           if (row.state === "forgotten") return "forgotten" as const
-          const now = yield* Clock.currentTimeMillis
+          const now = yield* wallMillis
           if (candidate && (job?.generation !== candidate.generation || job.due > now))
             return "ineligible" as const
           if (
@@ -283,7 +284,7 @@ export function delivery(storage: Storage, execution: Execution) {
         target(key),
         Effect.gen(function* () {
           const [row, job] = yield* readJob("Collect", key, candidate.workId)
-          const now = yield* Clock.currentTimeMillis
+          const now = yield* wallMillis
           if (job?.generation !== candidate.generation || job.due > now) return false
           if (row?.state !== "forgotten") return yield* badWire("Collect", "Execution")
           const actions: Write[] = [storage.hcheck(row)]

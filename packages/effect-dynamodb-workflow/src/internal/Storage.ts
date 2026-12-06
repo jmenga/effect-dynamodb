@@ -1,4 +1,4 @@
-import { Clock, Context, Duration, Effect, Metric, Option, Schedule } from "effect"
+import { Clock, Context, Duration, Effect, Fiber, Metric, Option, Schedule } from "effect"
 import {
   ConsumedCapacity,
   DynamoClient,
@@ -22,6 +22,7 @@ import {
   runLane,
   type Settings,
   sliceOf,
+  type TicketKind,
   uuid,
   type WorkKind,
   workId,
@@ -43,21 +44,46 @@ export type Owner = {
   clockAnchor: TimeSample
 }
 
-type TimeSample = { readonly wall: number; readonly mono: bigint }
+type TimeSample = { readonly wall: number; readonly mono: bigint; readonly wallNanos: bigint }
+
+export const wallMillis = Clock.currentTimeMillis.pipe(Effect.map((time) => Math.floor(time)))
 
 export const sampleTime = Clock.clockWith((clock) =>
   Effect.sync(() => ({
-    wall: clock.currentTimeMillisUnsafe(),
+    wall: Math.floor(clock.currentTimeMillisUnsafe()),
+    wallNanos: clock.currentTimeNanosUnsafe(),
     mono: clock.monotonicTimeNanosUnsafe(),
   })),
 )
 
-export function leaseRemaining(owner: Owner, sample: TimeSample, skewMs: number) {
+export function leaseRemaining(
+  owner: Pick<Owner, "clockAnchor" | "safeUntil">,
+  sample: TimeSample,
+  skewMs: number,
+) {
   const elapsed = Number(sample.mono - owner.clockAnchor.mono) / 1_000_000
   const wallDelta = sample.wall - owner.clockAnchor.wall
   // Account for sampling and rounding the wall clock to whole milliseconds.
   if (elapsed < 0 || Math.abs(wallDelta - elapsed) > skewMs + 1) return 0
   return Math.min(owner.safeUntil - sample.wall, owner.safeUntil - owner.clockAnchor.wall - elapsed)
+}
+
+// User-provided dispatch may mask interruption. Await the fiber, with a
+// timeout on the wait, so a sender cannot hold the invocation open.
+export function awaitDispatch<A, E, R>(send: Effect.Effect<A, E, R>, timeoutMs: number) {
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const worker = yield* Effect.forkDetach(
+        Effect.interruptible(send.pipe(Effect.updateContext<R, R>(ConsumedCapacity.detachContext))),
+      )
+      const outcome = yield* restore(
+        Fiber.await(worker).pipe(Effect.timeoutOption(timeoutMs)),
+      ).pipe(Effect.onInterrupt(() => Effect.sync(() => worker.interruptUnsafe())))
+      if (Option.isSome(outcome)) return Option.some(yield* outcome.value)
+      worker.interruptUnsafe()
+      return Option.none<A>()
+    }),
+  )
 }
 
 export const sameKey = (left: ExecutionKey, right: ExecutionKey) =>
@@ -81,7 +107,7 @@ const timing = Metric.histogram("effect_dynamodb.workflow.milliseconds", {
   boundaries: [1, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000, 300000],
 })
 
-export const observeMillis = (operation: string, elapsed: number, kind?: WorkKind) =>
+export const observeMillis = (operation: string, elapsed: number, kind?: TicketKind) =>
   Metric.update(
     Metric.withAttributes(timing, { operation, ...(kind && { kind }) }),
     Math.max(0, elapsed),
@@ -335,8 +361,10 @@ export const bindStorage: (
   const notify = (ticket: Ticket) => {
     const hint = { v: 1, workId: ticket.workId, generation: ticket.generation } satisfies Hint
     return settings.dispatcher
-      ? Effect.suspend(() => settings.dispatcher!.notify(hint)).pipe(
-          Effect.timeoutOption("1 second"),
+      ? awaitDispatch(
+          Effect.suspend(() => settings.dispatcher!.notify(hint)),
+          1000,
+        ).pipe(
           Effect.flatMap((result) =>
             Option.isNone(result) ? signalMetrics("Dispatch", "dropped") : Effect.void,
           ),

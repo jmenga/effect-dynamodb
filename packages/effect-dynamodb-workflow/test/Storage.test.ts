@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest"
-import { Effect, Exit, Layer, Option, Schema } from "effect"
+import { Effect, Exit, Layer, Logger, Option, Schema } from "effect"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import {
   BlobStore,
@@ -270,3 +270,104 @@ it.effect(
     })
   },
 )
+
+for (const suspend of [false, true]) {
+  for (const capture of [false, true]) {
+    it.effect(
+      `isolates storage and hydration faults in the body and finalizers with suspend=${suspend}, capture=${capture}`,
+      () => {
+        const routes = { ...config, routes: { Task: route } }
+        const env = memory(routes)
+        const store = DynamoWorkflow.makeStore({
+          shards: 1,
+          slices: 1,
+          external: { threshold: 128 },
+        })
+        const secret = "private-payload-marker"
+        let unreadable = false
+        let reached = 0
+        const logs: unknown[] = []
+        const blobs = BlobStore.memory({
+          failures: ({ action }) =>
+            action === "get" && unreadable ? { _tag: "Fail", reason: "Unavailable" } : undefined,
+        })
+        const services = Layer.mergeAll(
+          Layer.succeed(DynamoClient, env.client),
+          store.table.layer({ name: "workflow" }),
+          BlobStore.layer(blobs),
+        )
+        const callback = DurableDeferred.make("external-value", { success: Schema.String })
+        const abandoned = DurableDeferred.make("callback-on-fault")
+        const send = (id: string) =>
+          DurableDeferred.done(abandoned, {
+            token: DurableDeferred.tokenFromExecutionId(abandoned, {
+              workflow: Task,
+              executionId: id,
+            }),
+            exit: Exit.void,
+          })
+        const live = Task.annotate(Workflow.SuspendOnFailure, suspend)
+          .annotate(Workflow.CaptureDefects, capture)
+          .toLayer(({ id }, executionId) => {
+            const body = id.startsWith("blob")
+              ? DurableDeferred.await(callback).pipe(Effect.asVoid)
+              : send(executionId)
+            return Effect.gen(function* () {
+              if (id.endsWith("finalizer")) {
+                yield* Workflow.addFinalizer(() => body)
+              } else {
+                yield* body
+              }
+              return "domain"
+            })
+          })
+          .pipe(Layer.provideMerge(store.layer(routes).pipe(Layer.provide(services))))
+        return Effect.gen(function* () {
+          const driver = yield* WorkflowDriver
+          for (const mode of ["blob-body", "blob-finalizer", "storage-body", "storage-finalizer"]) {
+            const id = yield* Task.execute({ id: mode }, { discard: true })
+            if (mode.startsWith("blob")) {
+              yield* DurableDeferred.done(callback, {
+                token: DurableDeferred.tokenFromExecutionId(callback, {
+                  workflow: Task,
+                  executionId: id,
+                }),
+                exit: Exit.succeed(secret.repeat(64)),
+              })
+              unreadable = true
+            } else {
+              env.faults.beforeWrite = (items) => {
+                if (!items.some((item) => entity(item) === "Wf1DeferredExit")) return Effect.void
+                reached++
+                return Effect.fail(
+                  new DynamoError({ operation: "TransactWriteItems", cause: secret }),
+                )
+              }
+            }
+            expect(yield* Effect.flip(driver.drive(env.ticket("run", id)))).toMatchObject({
+              _tag: "WorkflowStorageError",
+            })
+            unreadable = false
+            env.faults.beforeWrite = undefined
+            expect(env.run(id).state?.S).toBe("running")
+            expect(yield* Task.poll(id)).toEqual(Option.none())
+          }
+          expect(reached).toBe(2)
+          expect(env.rows("RunResult")).toHaveLength(0)
+          expect(env.rows("DeferredExit")).toHaveLength(2)
+          expect(JSON.stringify(logs)).not.toContain(secret)
+        }).pipe(
+          Effect.provide(live, { local: true }),
+          Effect.provide(
+            Logger.layer([
+              Logger.make((options) => {
+                logs.push(options.message)
+              }),
+            ]),
+            { local: true },
+          ),
+        )
+      },
+    )
+  }
+}

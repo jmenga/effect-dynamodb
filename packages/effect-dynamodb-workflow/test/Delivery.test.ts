@@ -136,3 +136,46 @@ it.effect(
     }).pipe(Effect.provide(live, { local: true }))
   },
 )
+
+it.effect(
+  "inherits a child's suspension without treating it as the parent's own failed park",
+  () => {
+    const env = memory({ ...config, routes: { Parent: route, Child: route } })
+    const FailedChild = Workflow.make("Child", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      error: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    }).annotate(Workflow.SuspendOnFailure, true)
+    let repaired = false
+    const live = Layer.merge(
+      FailedChild.toLayer(() =>
+        Effect.suspend(() => (repaired ? Effect.succeed("fixed") : Effect.fail("broken"))),
+      ),
+      Parent.toLayer(({ id }) => FailedChild.execute({ id }).pipe(Effect.orDie)),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Parent.execute({ id: "inherited" }, { discard: true })
+      const child = yield* FailedChild.executionId({ id: "inherited" })
+      yield* driver.drive(env.ticket("run", id))
+      yield* driver.drive(env.ticket("run", child))
+      expect(env.run(child).failedPark?.BOOL).toBe(true)
+      yield* Parent.resume(id)
+      yield* driver.drive(env.ticket("run", id))
+      expect(env.run(id)).toMatchObject({ state: { S: "parked" }, failedPark: { BOOL: false } })
+      const auto = DurableDeferred.make("automatic")
+      yield* DurableDeferred.done(auto, {
+        token: DurableDeferred.tokenFromExecutionId(auto, { workflow: Parent, executionId: id }),
+        exit: Exit.void,
+      })
+      expect(env.run(id).state?.S).toBe("ready")
+      repaired = true
+      yield* FailedChild.resume(child)
+      yield* driver.drive(env.ticket("run", child))
+      yield* driver.drive(env.ticket("in", child))
+      yield* driver.drive(env.ticket("run", id))
+      expect(yield* Parent.execute({ id: "inherited" })).toBe("fixed")
+    }).pipe(Effect.provide(live, { local: true }))
+  },
+)

@@ -484,3 +484,69 @@ it.effect(
     }).pipe(Effect.provide(live, { local: true }))
   },
 )
+
+it.effect(
+  "retires an old monitor without interrupting a successor after the old read returns",
+  () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const started = Deferred.makeUnsafe<void>()
+    const oldRead = Deferred.makeUnsafe<void>()
+    const releaseRead = Deferred.makeUnsafe<void>()
+    const successorStarted = Deferred.makeUnsafe<void>()
+    const releaseSuccessor = Deferred.makeUnsafe<void>()
+    const long = Activity.make({
+      name: "old-monitor-long",
+      execute: Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+    })
+    const old = Task.toLayer(() =>
+      Effect.all([DurableDeferred.await(done), long], { concurrency: 2 }).pipe(
+        Effect.map(([value]) => value),
+      ),
+    ).pipe(Layer.provideMerge(env.backend))
+    const successor = Task.toLayer(() =>
+      Effect.gen(function* () {
+        const value = yield* DurableDeferred.await(done)
+        yield* Deferred.succeed(successorStarted, undefined)
+        yield* Deferred.await(releaseSuccessor)
+        return value
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const [id, recovery] = yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Task.execute({ id: "stale-monitor" }, { discard: true })
+        const drive = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+        yield* Deferred.await(started)
+        yield* TestClock.adjust(config.watchMs)
+        env.faults.afterSnapshot = (input) => {
+          if (
+            input.TransactItems?.length !== 1 ||
+            !input.TransactItems[0]?.Get?.Key?.sk?.S?.includes("done")
+          )
+            return Effect.void
+          env.faults.afterSnapshot = undefined
+          return Effect.uninterruptible(
+            Deferred.succeed(oldRead, undefined).pipe(Effect.andThen(Deferred.await(releaseRead))),
+          )
+        }
+        yield* complete(id, "transfer")
+        yield* Deferred.await(oldRead)
+        yield* Fiber.interrupt(drive)
+        return [id, env.ticket("run", id)] as const
+      }).pipe(Effect.scoped, Effect.provide(old, { local: true }))
+      yield* TestClock.adjust(config.leaseMs - config.watchMs)
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const drive = yield* driver.drive(recovery).pipe(Effect.forkScoped)
+        yield* Deferred.await(successorStarted)
+        yield* Deferred.succeed(releaseRead, undefined)
+        yield* TestClock.adjust(config.watchMs)
+        expect(env.run(id)).toMatchObject({ epoch: { N: "2" }, state: { S: "running" } })
+        expect(drive.pollUnsafe()).toBeUndefined()
+        yield* Deferred.succeed(releaseSuccessor, undefined)
+        expect(yield* Fiber.join(drive)).toBe("advanced")
+        expect(yield* Task.execute({ id: "stale-monitor" })).toBe("transfer")
+      }).pipe(Effect.scoped, Effect.provide(successor, { local: true }))
+    }).pipe(Effect.ensuring(Deferred.succeed(releaseRead, undefined)))
+  },
+)

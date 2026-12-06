@@ -56,7 +56,18 @@ const clock = Schema.Struct({
 const due = Schema.Struct({
   workId: text,
   generation: text,
-  kind: Schema.Literals(["run", "clock", "in", "out", "forget", "collect", "settle"]),
+  kind: Schema.Literals([
+    "run",
+    "clock",
+    "in",
+    "out",
+    "forget",
+    "collect",
+    "settle",
+    "queue",
+    "queueCompleted",
+    "queueFailed",
+  ]),
   target: Schema.Tuple([text, text]),
   clockName: optional(text),
   lane: text,
@@ -300,7 +311,12 @@ export function definitions(shards: number, external?: { readonly threshold: num
     QueueValue: Entity.make({
       entityType: "Wf1QueueValue",
       model: DynamoModel.configure(
-        Schema.Struct({ ...q, incarnation: text, wire: integer, element: Schema.Unknown }),
+        Schema.Struct({
+          ...q,
+          incarnation: text,
+          wire: integer,
+          element: optional(Schema.Unknown),
+        }),
         { element: packed },
       ),
       primaryKey: {

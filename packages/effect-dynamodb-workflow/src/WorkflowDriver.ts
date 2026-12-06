@@ -42,6 +42,10 @@ export type DriverService = {
   readonly run: (
     options?: SweepOptions & { readonly intervalMs?: number },
   ) => Effect.Effect<never, DriverError>
+  readonly redrive: (
+    queue: string,
+    id: string,
+  ) => Effect.Effect<"reopened" | "ineligible", DriverError>
   readonly forget: (
     key: ExecutionKey,
   ) => Effect.Effect<"marked" | "ineligible" | "absent" | "forgotten", DriverError>

@@ -33,7 +33,10 @@ it.effect("records an activity across a same-epoch renewal using only the source
     yield* Deferred.await(arrived)
     const recovery = env.ticket("run", id)
     const revision = Number(env.run(id).revision?.N)
+    env.faults.afterWrite = (items) =>
+      items.some((row) => entity(row) === "Wf1Execution" && row.leaseUntil?.N === "1100")
     yield* TestClock.adjust(config.renewMs)
+    expect(env.faults.afterWrite).toBeUndefined()
     expect(env.ticket("run", id).generation).not.toBe(recovery.generation)
     expect(Number(env.run(id).revision?.N)).toBe(revision + 1)
     expect(env.run(id).epoch?.N).toBe("1")

@@ -1,8 +1,9 @@
-import { Clock, Effect, Option, type Schema } from "effect"
+import { Effect, Option, type Schema } from "effect"
 import { Expression, Transaction } from "effect-dynamodb"
 import { type ExecutionKey, WorkflowExpired } from "../Errors.js"
 import type { ActiveHeader, Header, ResultRow, Ticket } from "./Definitions.js"
 import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
+import { currentClaimGuard } from "./QueueClaim.js"
 import {
   activeHeader,
   conflicts,
@@ -17,6 +18,7 @@ import {
   signalMetrics,
   target,
   type Write,
+  wallMillis,
   withoutRevision,
 } from "./Storage.js"
 import { badWire, hardStopExit, requireWire } from "./Wire.js"
@@ -162,6 +164,7 @@ export function execution(storage: Storage) {
               name,
               target(key),
               [
+                ...(yield* currentClaimGuard(storage, name)),
                 storage.scheck(source!, margin),
                 storage.hreplace(h, { ...withoutRevision(h), pins }),
                 e.ParentOf.create({ ...link.inbound, linkId }),
@@ -179,7 +182,7 @@ export function execution(storage: Storage) {
             return committed ? true : undefined
           }
           prepared ??= yield* invocation
-          const now = yield* Clock.currentTimeMillis
+          const now = yield* wallMillis
           const h = {
             ...key,
             state: "ready",
@@ -200,6 +203,7 @@ export function execution(storage: Storage) {
             name,
             target(key),
             [
+              ...(yield* currentClaimGuard(storage, name)),
               ...guard(source, margin),
               e.Execution.create(h),
               e.Invocation.create({ ...key, wire, ...prepared }),
@@ -256,10 +260,13 @@ export function execution(storage: Storage) {
           )
             return true
           const h = yield* activeHeader(row, name)
-          const now = yield* Clock.currentTimeMillis
+          const now = yield* wallMillis
           const margin = Option.getOrUndefined(yield* sourceMargin(source, name))
           const own = source && sameKey(source.key, key) ? source : undefined
-          const extra = own ? [] : guard(source, margin)
+          const extra = [
+            ...(yield* currentClaimGuard(storage, name)),
+            ...(own ? [] : guard(source, margin)),
+          ]
 
           if (name === "HardInterrupt") {
             const epoch = yield* checkedInt(h.epoch + 1, "epoch")
@@ -400,7 +407,7 @@ export function execution(storage: Storage) {
             {
               reconciled: readRun("Claim", key).pipe(
                 Effect.flatMap(([actual, due]) =>
-                  Clock.currentTimeMillis.pipe(
+                  wallMillis.pipe(
                     Effect.map(
                       (time) =>
                         hasOwner(actual, owner, time + settings.skewMs) &&
@@ -605,8 +612,7 @@ export function execution(storage: Storage) {
             return false
           }
           const margin = Option.getOrUndefined(yield* sourceMargin(ownership?.owner, name))
-          const now =
-            margin === undefined ? yield* Clock.currentTimeMillis : margin - settings.skewMs
+          const now = margin === undefined ? yield* wallMillis : margin - settings.skewMs
           if (ownership) {
             if (!hasOwner(row, ownership.owner, margin!)) return yield* lost(ownership.owner, name)
             if (row?.cancel === "delivering" && !ownership.interrupted)

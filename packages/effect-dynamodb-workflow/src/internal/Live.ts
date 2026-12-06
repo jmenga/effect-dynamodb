@@ -4,6 +4,7 @@ import { ConsumedCapacity } from "effect-dynamodb"
 import type { DriverError, WorkflowPayloadTooLarge } from "../Errors.js"
 import type { Execution } from "./Execution.js"
 import { component, tuple } from "./Protocol.js"
+import { QueueClaim } from "./QueueClaim.js"
 import type { Signals } from "./Signals.js"
 import { type Owner, operation, target } from "./Storage.js"
 import { badWire, decodeExit, defectCodec, encodeExit, requireWire } from "./Wire.js"
@@ -56,6 +57,7 @@ class Producer extends Context.Service<Producer, Flight>()("@effect-dynamodb/wor
 export const cleanWorkerContext = <R>(context: Context.Context<R>): Context.Context<R> =>
   Context.omit(
     Activation,
+    QueueClaim,
     Producer,
     WorkflowEngine.WorkflowInstance,
     Activity.CurrentAttempt,

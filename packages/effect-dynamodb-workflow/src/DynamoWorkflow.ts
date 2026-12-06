@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect"
+import { PersistedQueue } from "effect/persistence"
 import { WorkflowEngine } from "effect/workflow"
 import { BlobStore, type DynamoClient, type TableConfig } from "effect-dynamodb"
 import { type DriverError, WorkflowConfigError } from "./Errors.js"
@@ -16,6 +17,7 @@ import {
   settings,
   sliceHash,
 } from "./internal/Protocol.js"
+import { makeQueueFactory, queues } from "./internal/QueueStore.js"
 import { registrations } from "./internal/Registration.js"
 import { results } from "./internal/Results.js"
 import { signals } from "./internal/Signals.js"
@@ -30,6 +32,7 @@ import { supervisor } from "./internal/Supervisor.js"
 import { WorkflowDriver } from "./WorkflowDriver.js"
 
 export type { Layout, Options, Route } from "./internal/Protocol.js"
+export { queueConsumer } from "./internal/QueueConsumer.js"
 export { forRevision } from "./internal/Registration.js"
 
 export type Backend<B> = {
@@ -37,11 +40,17 @@ export type Backend<B> = {
   readonly layer: (
     options: Options,
   ) => Layer.Layer<
-    WorkflowEngine.WorkflowEngine | WorkflowDriver,
+    | WorkflowEngine.WorkflowEngine
+    | WorkflowDriver
+    | PersistedQueue.PersistedQueueStore
+    | PersistedQueue.PersistedQueueFactory,
     DriverError,
     DynamoClient | TableConfig | B
   >
 }
+
+/** Builds the claim-aware upstream queue factory for the workflow store. */
+export const layerQueue = Layer.effect(PersistedQueue.PersistedQueueFactory, makeQueueFactory)
 
 const namespace = "engine"
 
@@ -116,6 +125,10 @@ export function makeStore(
           const reader = results(transitions, registry, resolved.watchMs)
           const owners = supervisor(storage, transitions, callbacks, registry, reader)
           const engine = makeEngine(storage, transitions, callbacks, registry, reader, owners)
+          const queue = queues(storage, transitions, layout.slices)
+          const factory = yield* makeQueueFactory.pipe(
+            Effect.provideService(PersistedQueue.PersistedQueueStore, queue.store),
+          )
           const work = yield* driver(
             storage,
             transitions,
@@ -124,9 +137,13 @@ export function makeStore(
             owners,
             reader,
             layout,
+            queue,
+            table,
           )
           return Context.make(WorkflowEngine.WorkflowEngine, engine).pipe(
             Context.add(WorkflowDriver, work),
+            Context.add(PersistedQueue.PersistedQueueStore, queue.store),
+            Context.add(PersistedQueue.PersistedQueueFactory, factory),
           )
         }),
       ),

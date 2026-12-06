@@ -119,7 +119,11 @@ export function validComponent(value: unknown, max: number): value is string {
   )
 }
 
-export function component(value: string, max: number, name: string) {
+export function component(
+  value: string,
+  max: number,
+  name: string,
+): Effect.Effect<void, WorkflowLimitError> {
   return validComponent(value, max)
     ? Effect.void
     : Effect.fail(
@@ -141,7 +145,11 @@ export const keyOf = (workflowName: string, executionId: string): ExecutionKey =
   executionId,
 })
 
-export const checkedInt = (value: number, name: string, min = 0) =>
+export const checkedInt = (
+  value: number,
+  name: string,
+  min = 0,
+): Effect.Effect<number, WorkflowLimitError> =>
   integer(value, min)
     ? Effect.succeed(value)
     : Effect.fail(
@@ -164,6 +172,18 @@ export function tuple(tag: string, ...parts: readonly string[]) {
 }
 
 export type WorkKind = "run" | "clock" | "in" | "out" | "forget" | "collect" | "settle"
+
+export type QueueKind = "queue" | "queueCompleted" | "queueFailed"
+export type TicketKind = WorkKind | QueueKind
+export type QueueKey = { readonly queueName: string; readonly itemId: string }
+export const queueKey = (queueName: string, itemId: string): QueueKey => ({ queueName, itemId })
+export const itemId = (key: QueueKey) => tuple("item", key.queueName, key.itemId)
+export const queueLane = (name: string) => tuple("queue", name)
+export const cleanupLane = (kind: Exclude<QueueKind, "queue">) => tuple("maintenance", kind)
+export const validateQueueKey = (key: QueueKey) =>
+  component(key.queueName, 128, "queueName").pipe(
+    Effect.andThen(component(key.itemId, 256, "itemId")),
+  )
 
 export const maintenance = ["clock", "in", "out", "forget", "collect", "settle"] as const
 
@@ -188,7 +208,7 @@ export const uuid = () => globalThis.crypto.randomUUID()
 
 function validWorkId(id: string) {
   if (
-    !/^(?:run|in|out|forget|collect)\.[\w-]{2,171}\.[\w-]{2,171}$|^clock\.[\w-]{2,171}\.[\w-]{2,171}\.[\w-]{2,342}$/.test(
+    !/^(?:run|in|out|forget|collect)\.[\w-]{2,171}\.[\w-]{2,171}$|^item\.[\w-]{2,171}\.[\w-]{2,342}$|^clock\.[\w-]{2,171}\.[\w-]{2,171}\.[\w-]{2,342}$/.test(
       id,
     )
   )
@@ -203,24 +223,27 @@ function validWorkId(id: string) {
       ),
     )
     return (
-      parts.every((part, index) => validComponent(part, index === 2 ? 256 : 128)) &&
-      tuple(tag!, ...parts) === id
+      parts.every((part, index) =>
+        validComponent(part, index === 2 || (tag === "item" && index === 1) ? 256 : 128),
+      ) && tuple(tag!, ...parts) === id
     )
   } catch {
     return false
   }
 }
 
-export function parseHint(hint: Hint) {
-  if (hint?.v !== 1) return Effect.fail(new WorkflowInputError({ operation: "Drive", field: "v" }))
-  if (typeof hint.workId !== "string" || !validWorkId(hint.workId)) {
+export function parseHint(hint: unknown) {
+  if (!hint || typeof hint !== "object" || !("v" in hint) || hint.v !== 1)
+    return Effect.fail(new WorkflowInputError({ operation: "Drive", field: "v" }))
+  if (!("workId" in hint) || typeof hint.workId !== "string" || !validWorkId(hint.workId)) {
     return Effect.fail(new WorkflowInputError({ operation: "Drive", field: "workId" }))
   }
   if (
+    !("generation" in hint) ||
     typeof hint.generation !== "string" ||
     !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(hint.generation)
   ) {
     return Effect.fail(new WorkflowInputError({ operation: "Drive", field: "generation" }))
   }
-  return Effect.void
+  return Effect.succeed({ v: 1, workId: hint.workId, generation: hint.generation } satisfies Hint)
 }

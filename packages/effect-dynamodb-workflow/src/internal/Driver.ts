@@ -1,11 +1,15 @@
-import { Clock, Duration, Effect, Option, Schedule } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Option, Schedule } from "effect"
+import { Entity } from "effect-dynamodb"
 import {
   type DriverError,
   WorkflowConfigError,
   WorkflowDeadline,
+  WorkflowInputError,
+  WorkflowRevisionError,
   WorkflowStorageError,
 } from "../Errors.js"
 import type {
+  Disposition,
   DriveOptions,
   DriverService,
   Hint,
@@ -14,6 +18,7 @@ import type {
 } from "../WorkflowDriver.js"
 import type { CursorRow } from "./Definitions.js"
 import { type Delivery, invalidCursor } from "./Delivery.js"
+import { type BoundDriver, type Consume, DriverBridge, type StreamRecord } from "./DriverBridge.js"
 import type { Execution } from "./Execution.js"
 import { cleanWorkerContext } from "./Live.js"
 import {
@@ -23,12 +28,14 @@ import {
   maintenance,
   maintenanceLane,
   parseHint,
+  queueLane,
   runLane,
   sliceHash,
   sliceOf,
   validateKey,
   workId,
 } from "./Protocol.js"
+import { FiniteTake, type Queues, stopTake } from "./QueueStore.js"
 import type { Results } from "./Results.js"
 import type { Signals } from "./Signals.js"
 import {
@@ -36,8 +43,10 @@ import {
   observeMillis,
   operation,
   type Storage,
+  type StoreTable,
   signalMetrics,
   target,
+  wallMillis,
 } from "./Storage.js"
 import { elapsedMs, type Supervisor } from "./Supervisor.js"
 import { badWire } from "./Wire.js"
@@ -96,38 +105,117 @@ export const driver = Effect.fnUntraced(function* (
   supervisor: Supervisor,
   results: Results,
   layout: { readonly shards: number; readonly slices: number },
+  queue: Queues,
+  table: StoreTable,
 ) {
   const { entities: e, settings, snapshot, commit } = storage
   const readTicket = (id: string) =>
     snapshot("Drive", id, e.DueWork.get({ workId: id })).pipe(Effect.map(([ticket]) => ticket))
-  const lanes = [
-    ...new Set([
-      ...[...settings.routes].flatMap(([name, route]) =>
-        route.supported.map((revision) => runLane(name, revision)),
-      ),
-      ...maintenance.map(maintenanceLane),
-    ]),
-  ].sort()
-  const digest = yield* Effect.tryPromise({
-    try: () =>
-      globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(lanes))),
-    catch: () => new WorkflowConfigError({ operation: "Driver", setting: "SHA-256" }),
+  const consumers = new Map<string, Consume>()
+  const register = Effect.fnUntraced(function* (queueName: string, consume: Consume) {
+    yield* component(queueName, 128, "queueName")
+    if (consumers.has(queueName)) {
+      return yield* new WorkflowRevisionError({ operation: "QueueConsumer", queueName })
+    }
+    consumers.set(queueName, consume)
+    return () => {
+      consumers.delete(queueName)
+    }
   })
-  const group = Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("")
-  const ring: readonly Slot[] = lanes.flatMap((lane) =>
-    Array.from({ length: layout.slices }, (_, slice) => ({ lane, slice })),
-  )
 
-  const drive: DriverService["drive"] = (hint, options = {}) =>
+  const routing = Effect.fnUntraced(function* () {
+    const lanes = [
+      ...new Set([
+        ...[...settings.routes].flatMap(([name, route]) =>
+          route.supported.map((revision) => runLane(name, revision)),
+        ),
+        ...maintenance.map(maintenanceLane),
+        ...[...consumers.keys()].map(queueLane),
+      ]),
+    ].sort()
+    const digest = yield* Effect.tryPromise({
+      try: () =>
+        globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(lanes))),
+      catch: () => new WorkflowConfigError({ operation: "Driver", setting: "SHA-256" }),
+    })
+    const group = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("")
+    const ring: readonly Slot[] = lanes.flatMap((lane) =>
+      Array.from({ length: layout.slices }, (_, slice) => ({ lane, slice })),
+    )
+    return { group, ring }
+  })
+
+  const consumeOne = (
+    consume: Consume,
+    target: string,
+    remainingMillis: () => number,
+  ): Effect.Effect<Disposition, DriverError> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const total = Math.min(settings.activationSliceMs, remainingMillis())
+        const active = total - settings.handoffReserveMs
+        if (active <= 0) return "yielded"
+        const budget: FiniteTake["Service"] = { expired: false }
+        const worker = yield* Effect.forkDetach(
+          Effect.interruptible(consume.pipe(Effect.provideService(FiniteTake, budget))),
+        )
+        const outcome = yield* restore(Fiber.await(worker).pipe(Effect.timeoutOption(active))).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              stopTake(budget)
+              worker.interruptUnsafe()
+            }),
+          ),
+        )
+        if (Option.isSome(outcome)) return (yield* outcome.value) ? "advanced" : "queue-notified"
+        stopTake(budget)
+        worker.interruptUnsafe()
+        const joined = yield* restore(
+          Fiber.await(worker).pipe(
+            Effect.timeoutOption(
+              Math.max(1, Math.min(settings.handoffReserveMs, remainingMillis())),
+            ),
+          ),
+        )
+        if (Option.isSome(joined)) {
+          const exit = joined.value
+          if (Exit.isSuccess(exit)) return exit.value ? "advanced" : "queue-notified"
+          if (Cause.hasInterruptsOnly(exit.cause)) return "yielded"
+          return yield* Effect.failCause(exit.cause)
+        }
+        if (budget.active) budget.active.claim.gate.open = false
+        return yield* new WorkflowDeadline({
+          operation: "QueueConsume",
+          target,
+          handoffKnown: false,
+        })
+      }),
+    )
+
+  const driveHint = (
+    hint: Hint,
+    options: DriveOptions = {},
+    batch = false,
+  ): Effect.Effect<Disposition, DriverError> =>
     Effect.gen(function* () {
       yield* parseHint(hint)
       const remainingMillis = yield* timeBudget(
         options,
         Math.max(30000, settings.activationSliceMs),
       )
-      if (remainingMillis() <= settings.handoffReserveMs) return "yielded"
+      const outOfTime = () =>
+        batch
+          ? Effect.fail(
+              new WorkflowDeadline({
+                operation: "Drive",
+                target: hint.workId,
+                handoffKnown: false,
+              }),
+            )
+          : Effect.succeed("yielded" as const)
+      if (remainingMillis() <= settings.handoffReserveMs) return yield* outOfTime()
       const ticket = yield* within(
         "Drive",
         hint.workId,
@@ -135,6 +223,31 @@ export const driver = Effect.fnUntraced(function* (
         operation("Drive", hint.workId, readTicket(hint.workId)),
       )
       if (!ticket || ticket.generation !== hint.generation) return "stale"
+      if (
+        ticket.kind === "queue" ||
+        ticket.kind === "queueCompleted" ||
+        ticket.kind === "queueFailed"
+      ) {
+        const key = yield* queue.validateTicket(ticket)
+        if (ticket.kind !== "queue") return "stale"
+        const [row, current] = yield* within(
+          "Drive",
+          ticket.workId,
+          Math.min(30000, remainingMillis()),
+          queue.read("Drive", key),
+        )
+        if (!row || !current || current.generation !== ticket.generation) return "stale"
+        yield* queue.checkTicket(row, current)
+        const now = yield* wallMillis
+        if (ticket.due > now) return "early"
+        if (remainingMillis() <= settings.handoffReserveMs) return yield* outOfTime()
+        yield* observeMillis("DueAge", now - ticket.due, ticket.kind)
+        yield* queue.wake(key.queueName)
+        const consumer = consumers.get(key.queueName)
+        return consumer
+          ? yield* consumeOne(consumer, ticket.workId, remainingMillis)
+          : "queue-notified"
+      }
       const key = keyOf(...ticket.target)
       yield* validateKey(key)
       if ((ticket.kind === "clock") !== (ticket.clockName !== undefined))
@@ -147,9 +260,9 @@ export const driver = Effect.fnUntraced(function* (
       ) {
         return yield* badWire("Drive", "DueWork")
       }
-      const now = yield* Clock.currentTimeMillis
+      const now = yield* wallMillis
       if (ticket.due > now) return "early"
-      if (remainingMillis() <= settings.handoffReserveMs) return "yielded"
+      if (remainingMillis() <= settings.handoffReserveMs) return yield* outOfTime()
       yield* observeMillis("DueAge", now - ticket.due, ticket.kind)
       if (ticket.kind === "run")
         return yield* within(
@@ -192,33 +305,58 @@ export const driver = Effect.fnUntraced(function* (
       return outcome ? "advanced" : "stale"
     }).pipe(Effect.updateContext<never, never>(cleanWorkerContext))
 
-  const reserve = operation(
-    "SweepTurn",
-    group,
-    conflicts(
+  const streamHint = Effect.fnUntraced(function* (record: StreamRecord) {
+    if (record?.eventName === "REMOVE") return Option.none<Hint>()
+    if (record?.eventName !== "INSERT" && record?.eventName !== "MODIFY")
+      return yield* new WorkflowInputError({ operation: "Streams", field: "eventName" })
+    if (record.dynamodb?.StreamViewType !== "NEW_AND_OLD_IMAGES")
+      return yield* new WorkflowInputError({ operation: "Streams", field: "StreamViewType" })
+    const change = yield* Entity.decodeStreamRecord(table.entities.DueWork, record).pipe(
+      Effect.mapError((error) => badWire("Streams", "DueWork", error)),
+    )
+    const item = Option.flatMap(change, (decoded) => decoded.newItem)
+    if (Option.isNone(item)) return Option.none<Hint>()
+    const ticket = item.value
+    if (
+      ticket.kind === "queueCompleted" ||
+      ticket.kind === "queueFailed" ||
+      ticket.due > (yield* wallMillis)
+    )
+      return Option.none<Hint>()
+    const hint = yield* parseHint({ v: 1, workId: ticket.workId, generation: ticket.generation })
+    return Option.some(hint)
+  })
+
+  const reserve = (group: string, ring: readonly Slot[]) =>
+    operation(
       "SweepTurn",
       group,
-      Effect.gen(function* () {
-        const [previous] = yield* snapshot("SweepTurn", group, e.SweepTurn.get({ group }))
-        const offset = previous
-          ? ring.findIndex(
-              (slot) => slot.lane === previous.nextLane && slot.slice === previous.nextSlice,
-            )
-          : 0
-        const current = ring[Math.max(offset, 0)]!
-        const next = ring[(Math.max(offset, 0) + 1) % ring.length]!
-        const value = { group, nextLane: next.lane, nextSlice: next.slice }
-        const write = previous
-          ? e.SweepTurn.put(value).condition({ revision: previous.revision })
-          : e.SweepTurn.create(value)
-        // A lost reply can skip a slot. Reserve again on the next invocation.
-        return (yield* commit("SweepTurn", group, [write])) ? current : undefined
-      }),
-    ),
-  )
+      conflicts(
+        "SweepTurn",
+        group,
+        Effect.gen(function* () {
+          const [previous] = yield* snapshot("SweepTurn", group, e.SweepTurn.get({ group }))
+          const offset = previous
+            ? ring.findIndex(
+                (slot) => slot.lane === previous.nextLane && slot.slice === previous.nextSlice,
+              )
+            : 0
+          const current = ring[Math.max(offset, 0)]!
+          const next = ring[(Math.max(offset, 0) + 1) % ring.length]!
+          const value = { group, nextLane: next.lane, nextSlice: next.slice }
+          const write = previous
+            ? e.SweepTurn.put(value).condition({ revision: previous.revision })
+            : e.SweepTurn.create(value)
+          // A lost reply can skip a slot. Reserve again on the next invocation.
+          return (yield* commit("SweepTurn", group, [write])) ? current : undefined
+        }),
+      ),
+    )
 
   const readCursor = (slot: Slot) =>
-    snapshot("SweepCursor", group, e.SweepCursor.get(slot)).pipe(Effect.map(([cursor]) => cursor))
+    snapshot("SweepCursor", slot.lane, e.SweepCursor.get(slot)).pipe(
+      Effect.map(([cursor]) => cursor),
+    )
 
   const putCursor = (
     slot: Slot,
@@ -279,7 +417,7 @@ export const driver = Effect.fnUntraced(function* (
     if (current?.fingerprint !== fingerprint || current.cutoff === undefined) {
       if (current && current.fingerprint !== fingerprint)
         yield* signalMetrics("SweepCursor", "reset")
-      current = yield* putCursor(slot, current, { ...base, cutoff: yield* Clock.currentTimeMillis })
+      current = yield* putCursor(slot, current, { ...base, cutoff: yield* wallMillis })
       if (!current) return 0
     }
     if (!current.buffer) {
@@ -307,7 +445,7 @@ export const driver = Effect.fnUntraced(function* (
         yield* putCursor(slot, current, base)
         return 0
       }
-      const now = yield* Clock.currentTimeMillis
+      const now = yield* wallMillis
       stats.oldestDueMs = Math.max(
         stats.oldestDueMs,
         ...read.value.items.map((row) => now - row.due),
@@ -353,7 +491,7 @@ export const driver = Effect.fnUntraced(function* (
       if (attempts >= size || remainingMillis() <= settings.handoffReserveMs) return attempts
       attempts++
       stats.examined++
-      const disposition = yield* drive(buffer[offset]!, { remainingMillis }).pipe(
+      const disposition = yield* driveHint(buffer[offset]!, { remainingMillis }).pipe(
         Effect.catch((error) => {
           stats.errors++
           return signalMetrics("SweepTarget", error._tag).pipe(Effect.as("error" as const))
@@ -384,6 +522,7 @@ export const driver = Effect.fnUntraced(function* (
         options,
         Math.max(30000, settings.activationSliceMs),
       )
+      const { group, ring } = yield* routing()
       const stats: Counters = {
         pages: 0,
         examined: 0,
@@ -412,7 +551,14 @@ export const driver = Effect.fnUntraced(function* (
         const slots: Slot[] = []
         for (let i = 0; i < width; i++) {
           if (remainingMillis() <= settings.handoffReserveMs) break
-          slots.push(yield* within("SweepTurn", group, Math.min(30000, remainingMillis()), reserve))
+          slots.push(
+            yield* within(
+              "SweepTurn",
+              group,
+              Math.min(30000, remainingMillis()),
+              reserve(group, ring),
+            ),
+          )
         }
         stats.pages += slots.length
         const outcomes = yield* Effect.forEach(
@@ -475,12 +621,19 @@ export const driver = Effect.fnUntraced(function* (
     }).pipe(Effect.scoped, Effect.updateContext<never, never>(cleanWorkerContext))
 
   return {
-    drive,
+    drive: (hint, options) => driveHint(hint, options),
+    redrive: queue.redrive,
+    [DriverBridge]: {
+      reserveMs: settings.handoffReserveMs,
+      streamHint,
+      driveBatch: (hint, options) => driveHint(hint, options, true),
+      register,
+    },
     sweep,
     run,
     forget: (key) =>
       delivery
         .forget(key)
         .pipe(Effect.map((result) => (result === "deferred" ? "ineligible" : result))),
-  } satisfies DriverService
+  } satisfies BoundDriver
 })

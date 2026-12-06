@@ -1,6 +1,15 @@
 export type { Backend, Layout, Options, Route } from "./DynamoWorkflow.js"
 export * as DynamoWorkflow from "./DynamoWorkflow.js"
 export * from "./Errors.js"
+export type {
+  BatchReply,
+  Deadline,
+  SqsEvent,
+  SqsRecord,
+  StreamRecord,
+  StreamsEvent,
+} from "./Lambda.js"
+export * as Lambda from "./Lambda.js"
 export {
   type Dispatcher,
   type Disposition,

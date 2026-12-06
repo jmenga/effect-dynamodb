@@ -5,6 +5,7 @@ import type { ExecutionKey } from "../Errors.js"
 import type { ClockRow, Ticket } from "./Definitions.js"
 import type { Execution } from "./Execution.js"
 import { checkedInt, component, uuid, wire } from "./Protocol.js"
+import { claimCheck, claimLost, claimUseMargin, currentClaim } from "./QueueClaim.js"
 import {
   activeHeader,
   conflicts,
@@ -14,6 +15,7 @@ import {
   sameKey,
   sampleOwner,
   target,
+  wallMillis,
 } from "./Storage.js"
 import { badWire, clockExit, requireWire } from "./Wire.js"
 
@@ -30,6 +32,7 @@ export function signals(storage: Storage, execution: Execution) {
     const name = "CompleteDeferred"
     const dKey = { ...key, deferredName }
     const completionId = uuid()
+    const claim = yield* currentClaim
     let exit: Schema.Json | undefined
     const read = snapshot(
       name,
@@ -46,16 +49,23 @@ export function signals(storage: Storage, execution: Execution) {
         Effect.gen(function* () {
           if (source) yield* execution.confirmOwner(source, name)
           const [row, existing] = yield* read
-          if (existing) {
-            yield* requireWire(existing.wire, "DeferredExit")
+          if (existing) yield* requireWire(existing.wire, "DeferredExit")
+          if (
+            existing ||
+            row?.state === "terminal" ||
+            row?.state === "forgotten" ||
+            row?.state === "hardStop"
+          ) {
+            if (claim) {
+              const margin = yield* claimUseMargin(claim, storage, name)
+              if (!(yield* commit(name, target(key), [claimCheck(storage, claim, margin)])))
+                return yield* claimLost(claim, name)
+            }
             return false
           }
-          if (row?.state === "terminal" || row?.state === "forgotten" || row?.state === "hardStop")
-            return false
           exit ??= yield* encode
           const margin = Option.getOrUndefined(yield* execution.sourceMargin(source, name))
-          const now =
-            margin === undefined ? yield* Clock.currentTimeMillis : margin - settings.skewMs
+          const now = margin === undefined ? yield* wallMillis : margin - settings.skewMs
           const own = source && sameKey(source.key, key) ? source : undefined
           const plan = row
             ? execution.wake(
@@ -65,10 +75,14 @@ export function signals(storage: Storage, execution: Execution) {
                 own ? { owner: own, margin: margin! } : undefined,
               )
             : { actions: [execution.missingHeader(key)] }
+          const queueGuard = claim
+            ? [claimCheck(storage, claim, yield* claimUseMargin(claim, storage, name))]
+            : []
           const committed = yield* commit(
             name,
             target(key),
             [
+              ...queueGuard,
               ...(!own ? execution.guard(source, margin) : []),
               e.DeferredExit.create({
                 ...dKey,
@@ -85,7 +99,14 @@ export function signals(storage: Storage, execution: Execution) {
               reconciled: read.pipe(Effect.map(([, d]) => d?.completionId === completionId)),
             },
           )
-          if (!committed) return undefined
+          if (!committed) {
+            if (claim) {
+              const margin = yield* claimUseMargin(claim, storage, name)
+              if (!(yield* commit(name, target(key), [claimCheck(storage, claim, margin)])))
+                return yield* claimLost(claim, name)
+            }
+            return undefined
+          }
           if (source) yield* execution.confirmOwner(source, name)
           if (plan.hint) yield* storage.notify(plan.hint)
           return true
@@ -129,13 +150,10 @@ export function signals(storage: Storage, execution: Execution) {
             return true
           }
           if (!planned) {
-            const now = yield* Clock.currentTimeMillis
+            const now = yield* Clock.currentTimeNanos
             const deadline = Duration.isFinite(clock.duration)
               ? yield* checkedInt(
-                  Number(
-                    (BigInt(now) * 1000000n + Duration.toNanosUnsafe(clock.duration) + 999999n) /
-                      1000000n,
-                  ),
+                  Number((now + Duration.toNanosUnsafe(clock.duration) + 999999n) / 1000000n),
                   "clockDeadline",
                 )
               : undefined
@@ -176,8 +194,7 @@ export function signals(storage: Storage, execution: Execution) {
             ))
           )
             return undefined
-          if (ticket && ticket.due <= (yield* Clock.currentTimeMillis))
-            yield* storage.notify(ticket)
+          if (ticket && ticket.due <= (yield* wallMillis)) yield* storage.notify(ticket)
           return true
         }),
       ),
@@ -217,7 +234,7 @@ export function signals(storage: Storage, execution: Execution) {
           if (ticket?.generation !== candidate.generation) return false
           if (!row || liveClock?.clockId !== clock.clockId || liveClock.state !== "pending")
             return yield* badWire(name, "ClockEntry")
-          const now = yield* Clock.currentTimeMillis
+          const now = yield* wallMillis
           if (ticket.due > now || clock.deadline > now - settings.skewMs) return false
           const retired =
             row.state === "hardStop" || row.state === "terminal" || row.state === "forgotten"

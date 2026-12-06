@@ -25,17 +25,40 @@ export function memory(options: Options, layout: DynamoWorkflow.Layout = { shard
     beforeWrite: undefined as
       | undefined
       | ((items: readonly Item[]) => Effect.Effect<void, DynamoClientError>),
+    beforeTransaction: undefined as
+      | undefined
+      | ((
+          input: Parameters<DynamoClient["Service"]["transactWriteItems"]>[0],
+        ) => Effect.Effect<void, DynamoClientError>),
+    beforeSnapshot: undefined as
+      | undefined
+      | ((
+          input: Parameters<DynamoClient["Service"]["transactGetItems"]>[0],
+        ) => Effect.Effect<void, DynamoClientError>),
+    afterSnapshot: undefined as
+      | undefined
+      | ((
+          input: Parameters<DynamoClient["Service"]["transactGetItems"]>[0],
+        ) => Effect.Effect<void, DynamoClientError>),
     afterWrite: undefined as undefined | ((items: readonly Item[]) => boolean),
     hidden: new Set<string>(),
   }
   table.hooks.visibleOnIndex = (_index, item) => !faults.hidden.has(item.workId?.S ?? "")
   const client = DynamoClient.of({
     ...table.client,
+    transactGetItems: (input) =>
+      Effect.gen(function* () {
+        if (faults.beforeSnapshot) yield* faults.beforeSnapshot(input)
+        const result = yield* table.client.transactGetItems(input)
+        if (faults.afterSnapshot) yield* faults.afterSnapshot(input)
+        return result
+      }),
     transactWriteItems: (input) =>
       Effect.gen(function* () {
         const written = (input.TransactItems ?? []).flatMap(({ Put }) =>
           Put?.Item ? [Put.Item] : [],
         )
+        if (faults.beforeTransaction) yield* faults.beforeTransaction(input)
         if (faults.beforeWrite) yield* faults.beforeWrite(written)
         const answer = yield* table.client.transactWriteItems(input)
         if (!faults.afterWrite?.(written)) return answer

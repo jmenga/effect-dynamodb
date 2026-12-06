@@ -1,0 +1,725 @@
+import { Duration, Effect, Option } from "effect"
+import type { PersistedQueue } from "effect/persistence"
+import { Expression, Transaction } from "effect-dynamodb"
+import type { Ticket } from "./Definitions.js"
+import type { Execution } from "./Execution.js"
+import { currentSource } from "./Live.js"
+import {
+  checkedInt,
+  cleanupLane,
+  itemId,
+  type QueueKey,
+  type QueueKind,
+  queueKey,
+  queueLane,
+  sliceOf,
+  uuid,
+  validateQueueKey,
+  wire,
+} from "./Protocol.js"
+import {
+  type Claim,
+  claimCheck,
+  claimIdentity,
+  claimLost,
+  claimMargin,
+  claimUseMargin,
+  currentClaim,
+} from "./QueueClaim.js"
+import { jsonValue } from "./Registration.js"
+import {
+  conflicts,
+  observeMillis,
+  operation,
+  type Storage,
+  sampleTime,
+  signalMetrics,
+  type Write,
+  wallMillis,
+} from "./Storage.js"
+import { badWire, requireWire } from "./Wire.js"
+
+type QueueStore = PersistedQueue.PersistedQueueStore["Service"]
+type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+type Item = Effect.Success<ReturnType<Storage["entities"]["QueueItem"]["get"]>>
+type Order = {
+  readonly queueName: string
+  readonly seq: number
+  readonly itemId: string
+  readonly incarnation: string
+}
+type Final = { readonly state: "completed" | "failed"; readonly reason?: "decode" | "exhausted" }
+type Release = {
+  readonly state: "pending"
+  readonly refund: boolean
+  readonly delay: Duration.Duration
+}
+export type Claimed = { readonly claim: Claim; readonly attempts: number }
+const stripRevision = ({ revision: _, ...row }: Item) => row
+const orderOf = ({ queueName, seq, itemId, incarnation }: Order) => ({
+  queueName,
+  seq,
+  itemId,
+  incarnation,
+})
+const settled = (state: Item["state"]) => state === "completed" || state === "failed"
+const available = (row: Item | undefined, claim: Claim, margin: number) =>
+  row?.state === "processing" &&
+  row.incarnation === claim.incarnation &&
+  row.claimEpoch === claim.epoch &&
+  row.owner === claim.owner &&
+  row.leaseUntil !== undefined &&
+  row.leaseUntil > margin
+
+function visibility(sample: Effect.Success<typeof sampleTime>, delay: Duration.Duration) {
+  const at = Duration.isPositive(delay)
+    ? Number((sample.wallNanos + Duration.toNanosUnsafe(delay) + 999999n) / 1000000n)
+    : sample.wall
+  return checkedInt(at, "queueVisibility")
+}
+
+export function queueStorage(
+  storage: Storage,
+  execution: Execution,
+  slices: number,
+  wake: (name: string) => Effect.Effect<void>,
+) {
+  const { entities: e, snapshot, commit, settings } = storage
+  const read = (name: string, key: QueueKey) => {
+    const id = itemId(key)
+    return snapshot(name, id, e.QueueItem.get(key), e.DueWork.get({ workId: id }))
+  }
+
+  const ticketFor = (key: QueueKey, kind: QueueKind, due: number): Ticket => ({
+    workId: itemId(key),
+    generation: uuid(),
+    kind,
+    target: [key.queueName, key.itemId],
+    lane: kind === "queue" ? queueLane(key.queueName) : cleanupLane(kind),
+    slice: sliceOf(itemId(key), slices),
+    due,
+  })
+
+  const validateTicket = Effect.fnUntraced(function* (ticket: Ticket) {
+    const key = queueKey(...ticket.target)
+    const kind = ticket.kind
+    yield* validateQueueKey(key)
+    if (
+      (kind !== "queue" && kind !== "queueCompleted" && kind !== "queueFailed") ||
+      ticket.workId !== itemId(key) ||
+      ticket.slice !== sliceOf(ticket.workId, slices) ||
+      ticket.lane !== (kind === "queue" ? queueLane(key.queueName) : cleanupLane(kind)) ||
+      ticket.clockName !== undefined ||
+      ticket.revocationEpoch !== undefined ||
+      ticket.stage !== undefined ||
+      ticket.cursor !== undefined
+    )
+      return yield* badWire("QueueTicket", "DueWork")
+    return key
+  })
+
+  const checkTicket = Effect.fnUntraced(function* (row: Item, ticket: Ticket) {
+    yield* requireWire(row.wire, "QueueItem")
+    yield* validateTicket(ticket)
+    const kind =
+      row.state === "failed"
+        ? "queueFailed"
+        : row.state === "completed"
+          ? "queueCompleted"
+          : "queue"
+    const time =
+      row.state === "processing"
+        ? row.leaseUntil
+        : settled(row.state)
+          ? row.settledAt
+          : row.visibleAt
+    if (
+      ticket.kind !== kind ||
+      ticket.workId !== itemId(row) ||
+      time === undefined ||
+      (row.state === "processing" && ticket.due !== time + settings.skewMs) ||
+      (settled(row.state) && ticket.due !== time) ||
+      (row.state === "pending" && ticket.due !== time && ticket.due !== time + settings.skewMs)
+    )
+      return yield* badWire("QueueTicket", "DueWork")
+  })
+
+  const notification = (ticket: Ticket) =>
+    Effect.gen(function* () {
+      if (ticket.due > (yield* wallMillis)) return
+      yield* wake(ticket.target[0])
+      yield* storage.notify(ticket)
+    })
+
+  const sequence = Effect.fnUntraced(function* (name: string, key: QueueKey) {
+    const seqKey = { queueName: key.queueName }
+    const [prior] = yield* snapshot(name, itemId(key), e.QueueSequence.get(seqKey))
+    const seq = yield* checkedInt((prior?.lastSequence ?? 0) + 1, "queueSequence", 1)
+    const value = { ...seqKey, lastSequence: seq }
+    return {
+      seq,
+      write: prior
+        ? e.QueueSequence.put(value).condition({ revision: prior.revision })
+        : e.QueueSequence.create(value),
+    }
+  })
+
+  const settleGuard = (row: Item) => ({
+    revision: row.revision,
+    incarnation: row.incarnation,
+    state: row.state,
+  })
+
+  const offer = Effect.fnUntraced(function* (options: Parameters<QueueStore["offer"]>[0]) {
+    const name = "QueueOffer"
+    const key = queueKey(options.name, options.id)
+    yield* validateQueueKey(key)
+    const id = itemId(key)
+    if (options.delay && !Duration.isFinite(options.delay)) return
+    const source = yield* currentSource
+    const caller = yield* currentClaim
+    const incarnation = uuid()
+    const delay = options.delay ?? Duration.zero
+    const sample = yield* sampleTime
+    const visibleAt = yield* visibility(sample, delay)
+    const proposed = ticketFor(
+      key,
+      "queue",
+      yield* checkedInt(visibleAt + (Duration.isPositive(delay) ? settings.skewMs : 0), "queueDue"),
+    )
+    let value: { readonly element: unknown } | undefined
+    yield* operation(
+      name,
+      id,
+      conflicts(
+        name,
+        id,
+        Effect.gen(function* () {
+          const [row, ticket] = yield* read(name, key)
+          if (row) yield* requireWire(row.wire, "QueueItem")
+          const guards: Write[] = []
+          const margin = Option.getOrUndefined(yield* execution.sourceMargin(source, name))
+          guards.push(...execution.guard(source, margin))
+          if (caller) {
+            const claimTime = yield* claimUseMargin(caller, storage, name)
+            // One transaction cannot check and modify the same control row.
+            // The caller's own item is a duplicate while its claim is usable.
+            guards.push(claimCheck(storage, caller, claimTime))
+            if (itemId(caller.key) === id) {
+              if (yield* commit(name, id, guards)) return true
+              return yield* claimLost(caller, name)
+            }
+          }
+          if (row && (options.deduplicate !== "untilExecuted" || !settled(row.state))) {
+            if (guards.length > 0) {
+              const duplicate = Transaction.check(
+                e.QueueItem.get(key),
+                Expression.condition({ eq: settleGuard(row) }),
+              )
+              if (!(yield* commit(name, id, [...guards, duplicate]))) return undefined
+            }
+            yield* signalMetrics(name, "deduplicated")
+            return true
+          }
+          if (row && !ticket) return yield* badWire(name, "DueWork")
+          if (row && ticket) yield* checkTicket(row, ticket)
+          if (!row && ticket) return yield* badWire(name, "QueueItem")
+          value ??= {
+            element:
+              options.element === undefined
+                ? undefined
+                : yield* jsonValue(options.element, "QueueValue"),
+          }
+          const next = yield* sequence(name, key)
+          const item = {
+            ...key,
+            incarnation,
+            seq: next.seq,
+            state: "pending" as const,
+            claimEpoch: row?.claimEpoch ?? 0,
+            attempts: 0,
+            visibleAt,
+            sourceX: source?.key,
+            wire,
+          }
+          const data = { ...key, incarnation, wire, ...value }
+          const written = yield* commit(
+            name,
+            id,
+            [
+              ...guards,
+              next.write,
+              row ? e.QueueItem.put(item).condition(settleGuard(row)) : e.QueueItem.create(item),
+              row
+                ? e.QueueValue.put(data).condition({ incarnation: row.incarnation })
+                : e.QueueValue.create(data),
+              e.QueueOrder.create(orderOf(item)),
+              ticket ? storage.tmove(ticket, proposed) : e.DueWork.create(proposed),
+            ],
+            {
+              payload: { entity: "QueueValue", field: "element" },
+              reconciled: read(name, key).pipe(
+                Effect.map(
+                  ([saved]) => saved?.incarnation === incarnation && saved.seq === next.seq,
+                ),
+              ),
+            },
+          )
+          if (!written) return undefined
+          yield* notification(proposed)
+          return true
+        }),
+      ),
+    )
+  })
+
+  const orderDelete = (row: Item) =>
+    e.QueueOrder.delete({ queueName: row.queueName, seq: row.seq }).condition({
+      incarnation: row.incarnation,
+      itemId: row.itemId,
+    })
+
+  const applySettlement = Effect.fnUntraced(function* (
+    row: Item,
+    ticket: Ticket,
+    outcome: Final | Release,
+    authority:
+      | { readonly claim: Claim; readonly margin: number }
+      | { readonly wall: number; readonly cutoff: number },
+    sample: Effect.Success<typeof sampleTime>,
+    name: string,
+  ) {
+    const id = itemId(row)
+    const base = { ...stripRevision(row), owner: undefined, leaseUntil: undefined }
+    const release = outcome.state === "pending"
+    const now = sample.wall
+    const delay = release ? outcome.delay : Duration.zero
+    const visibleAt =
+      release && Duration.isFinite(delay) ? yield* visibility(sample, delay) : undefined
+    const due =
+      visibleAt === undefined
+        ? undefined
+        : yield* checkedInt(
+            visibleAt + (Duration.isPositive(delay) ? settings.skewMs : 0),
+            "queueDue",
+          )
+    const next = release
+      ? {
+          ...base,
+          state: outcome.state,
+          attempts: row.attempts - Number(outcome.refund),
+          visibleAt,
+        }
+      : {
+          ...base,
+          state: outcome.state,
+          visibleAt: undefined,
+          settledAt: now,
+          lastFailureKind: outcome.reason,
+        }
+    const moved = release
+      ? due === undefined
+        ? undefined
+        : ticketFor(row, "queue", due)
+      : ticketFor(row, outcome.state === "completed" ? "queueCompleted" : "queueFailed", now)
+    const at = "wall" in authority ? authority.wall : undefined
+    const write = e.QueueItem.put(next).condition((t, op) =>
+      op.and(
+        op.eq(t.revision, row.revision),
+        op.eq(t.state, row.state),
+        op.eq(t.incarnation, row.incarnation),
+        op.eq(t.claimEpoch, row.claimEpoch),
+        ...("claim" in authority
+          ? [op.eq(t.owner, authority.claim.owner), op.gt(t.leaseUntil, authority.margin)]
+          : row.state === "processing"
+            ? [op.eq(t.owner, row.owner), op.lte(t.leaseUntil, authority.cutoff)]
+            : [op.lte(t.visibleAt, authority.wall)]),
+      ),
+    )
+    const saved = yield* commit(
+      name,
+      id,
+      [
+        write,
+        ...(release ? [] : [orderDelete(row)]),
+        moved ? storage.tmove(ticket, moved, at) : storage.tdelete(ticket, at),
+      ],
+      {
+        reconciled: read(name, row).pipe(
+          Effect.map(
+            ([current, actual]) =>
+              current?.incarnation === row.incarnation &&
+              current.claimEpoch === row.claimEpoch &&
+              current.state === next.state &&
+              current.revision === row.revision + 1 &&
+              actual?.generation === moved?.generation,
+          ),
+        ),
+      },
+    )
+    if (saved && moved?.kind === "queue") yield* notification(moved)
+    return saved
+  })
+
+  const tryClaim = Effect.fnUntraced(function* (
+    order: Order,
+    maxAttempts: number,
+    restore: Restore,
+  ) {
+    const name = "QueueClaim"
+    const key = queueKey(order.queueName, order.itemId)
+    const id = itemId(key)
+    yield* validateQueueKey(key)
+    const [row, ticket] = yield* restore(read(name, key))
+    if (
+      !row ||
+      row.incarnation !== order.incarnation ||
+      row.seq !== order.seq ||
+      settled(row.state)
+    )
+      return
+    yield* requireWire(row.wire, "QueueItem")
+    if (!ticket && row.state === "pending" && row.visibleAt === undefined) return
+    if (!ticket) return yield* badWire(name, "DueWork")
+    yield* checkTicket(row, ticket)
+    const sample = yield* sampleTime
+    const cutoff = sample.wall - settings.skewMs
+    if (ticket.due > sample.wall || (row.state === "processing" && row.leaseUntil! > cutoff)) return
+    if (row.attempts >= maxAttempts) {
+      yield* applySettlement(
+        row,
+        ticket,
+        { state: "failed", reason: "exhausted" },
+        { wall: sample.wall, cutoff },
+        sample,
+        "QueueExhausted",
+      )
+      return
+    }
+    const epoch = yield* checkedInt(row.claimEpoch + 1, "queueEpoch", 1)
+    const attempts = yield* checkedInt(row.attempts + 1, "queueAttempts", 1)
+    const leaseUntil = yield* checkedInt(sample.wall + settings.leaseMs, "queueLease")
+    const claim: Claim = {
+      key,
+      incarnation: row.incarnation,
+      epoch,
+      owner: uuid(),
+      gate: {
+        open: true,
+        accepting: true,
+        safeUntil: leaseUntil - settings.skewMs,
+        clockAnchor: sample,
+      },
+    }
+    const recovery = ticketFor(
+      key,
+      "queue",
+      yield* checkedInt(leaseUntil + settings.skewMs, "queueDue"),
+    )
+    const saved = yield* commit(
+      name,
+      id,
+      [
+        Transaction.check(
+          e.QueueOrder.get(order),
+          Expression.condition({ eq: { incarnation: order.incarnation, itemId: order.itemId } }),
+        ),
+        e.QueueItem.put({
+          ...stripRevision(row),
+          ...claimIdentity(claim),
+          attempts,
+          visibleAt: undefined,
+          leaseUntil,
+        }).condition((t, op) =>
+          op.and(
+            op.eq(t.revision, row.revision),
+            op.eq(t.incarnation, row.incarnation),
+            op.eq(t.claimEpoch, row.claimEpoch),
+            op.eq(t.state, row.state),
+            ...(row.state === "processing"
+              ? [op.eq(t.owner, row.owner), op.lte(t.leaseUntil, cutoff)]
+              : [op.lte(t.visibleAt, sample.wall)]),
+          ),
+        ),
+        storage.tmove(ticket, recovery, sample.wall),
+      ],
+      {
+        reconciled: Effect.gen(function* () {
+          const [current, actual] = yield* read(name, key)
+          const margin = yield* claimMargin(claim, storage, name)
+          return available(current, claim, margin) && actual?.generation === recovery.generation
+        }),
+      },
+    )
+    if (!saved) return
+    yield* claimMargin(claim, storage, name)
+    yield* observeMillis("QueueWait", sample.wall - ticket.due, "queue")
+    return { claim, attempts } satisfies Claimed
+  })
+
+  const find = Effect.fnUntraced(function* (
+    queueName: string,
+    maxAttempts: number,
+    restore: Restore,
+  ) {
+    let position: string | undefined
+    do {
+      let query = e.QueueOrder.primary({ queueName }).consistentRead().limit(32)
+      if (position) query = query.startFrom(position)
+      const lane = queueLane(queueName)
+      const page = yield* restore(
+        operation("QueueOrder", lane, storage.read("QueueOrder", lane, query.fetch())),
+      )
+      for (const order of page.items) {
+        yield* restore(Effect.void)
+        const result = yield* operation(
+          "QueueClaim",
+          itemId(order),
+          tryClaim(order, maxAttempts, restore),
+        )
+        if (result) return result
+      }
+      const next = Option.getOrUndefined(page.cursor)
+      if (next !== undefined && next === position) return yield* badWire("QueueOrder", "QueueOrder")
+      position = next
+    } while (position !== undefined)
+  })
+
+  const renew = Effect.fnUntraced(function* (claim: Claim) {
+    const name = "QueueRenew"
+    const id = itemId(claim.key)
+    return yield* operation(
+      name,
+      id,
+      conflicts(
+        name,
+        id,
+        Effect.gen(function* () {
+          const [row, ticket] = yield* read(name, claim.key)
+          const sample = yield* sampleTime
+          const margin = yield* claimMargin(claim, storage, name, sample)
+          if (!row || !available(row, claim, margin)) return yield* claimLost(claim, name)
+          if (!ticket) return yield* badWire(name, "DueWork")
+          yield* checkTicket(row, ticket)
+          const leaseUntil = yield* checkedInt(sample.wall + settings.leaseMs, "queueLease")
+          const moved = ticketFor(
+            claim.key,
+            "queue",
+            yield* checkedInt(leaseUntil + settings.skewMs, "queueDue"),
+          )
+          if (
+            !(yield* commit(
+              name,
+              id,
+              [
+                e.QueueItem.put({ ...stripRevision(row), leaseUntil }).condition((t, op) =>
+                  op.and(
+                    op.eq(t.revision, row.revision),
+                    op.eq(t.state, "processing"),
+                    op.eq(t.incarnation, claim.incarnation),
+                    op.eq(t.claimEpoch, claim.epoch),
+                    op.eq(t.owner, claim.owner),
+                    op.gt(t.leaseUntil, margin),
+                  ),
+                ),
+                storage.tmove(ticket, moved),
+              ],
+              {
+                reconciled: read(name, claim.key).pipe(
+                  Effect.map(
+                    ([current, actual]) =>
+                      available(current, claim, margin) && actual?.generation === moved.generation,
+                  ),
+                ),
+              },
+            ))
+          )
+            return undefined
+          // A confirmed renewal cannot reopen a gate closed by a concurrent watchdog.
+          yield* claimMargin(claim, storage, name)
+          claim.gate.clockAnchor = sample
+          claim.gate.safeUntil = leaseUntil - settings.skewMs
+          return true
+        }),
+      ),
+    )
+  })
+
+  const settle = (claim: Claim, outcome: Final | Release) => {
+    const name =
+      outcome.state === "completed"
+        ? "QueueAck"
+        : outcome.state === "failed"
+          ? "QueueFail"
+          : outcome.state === "pending" && outcome.refund
+            ? "QueueRelease"
+            : "QueueRetry"
+    const id = itemId(claim.key)
+    return operation(
+      name,
+      id,
+      conflicts(
+        name,
+        id,
+        Effect.gen(function* () {
+          const [row, ticket] = yield* read(name, claim.key)
+          const sample = yield* sampleTime
+          const margin = yield* claimMargin(claim, storage, name, sample)
+          if (!row || !available(row, claim, margin)) return yield* claimLost(claim, name)
+          if (!ticket) return yield* badWire(name, "DueWork")
+          yield* checkTicket(row, ticket)
+          if (!(yield* applySettlement(row, ticket, outcome, { claim, margin }, sample, name))) {
+            const [current] = yield* read(name, claim.key)
+            if (!available(current, claim, yield* claimMargin(claim, storage, name)))
+              return yield* claimLost(claim, name)
+            return undefined
+          }
+          if (outcome.state === "failed" && outcome.reason === "decode")
+            yield* signalMetrics(name, "dead-letter")
+          return true
+        }),
+      ),
+    )
+  }
+
+  const load = Effect.fnUntraced(function* (claim: Claim) {
+    const [row] = yield* snapshot("QueueDecode", itemId(claim.key), e.QueueValue.get(claim.key))
+    yield* claimMargin(claim, storage, "QueueDecode")
+    if (!row || row.incarnation !== claim.incarnation)
+      return yield* badWire("QueueDecode", "QueueValue")
+    yield* requireWire(row.wire, "QueueValue")
+    return row.element
+  })
+
+  const redrive = Effect.fnUntraced(function* (queueName: string, id: string) {
+    const name = "QueueRedrive"
+    const key = queueKey(queueName, id)
+    yield* validateQueueKey(key)
+    return yield* operation(
+      name,
+      itemId(key),
+      conflicts(
+        name,
+        itemId(key),
+        Effect.gen(function* () {
+          const [row, ticket] = yield* read(name, key)
+          if (!row || row.state !== "failed") return "ineligible" as const
+          yield* requireWire(row.wire, "QueueItem")
+          if (!ticket) return yield* badWire(name, "DueWork")
+          yield* checkTicket(row, ticket)
+          const next = yield* sequence(name, key)
+          const now = yield* wallMillis
+          const moved = ticketFor(key, "queue", now)
+          const item = {
+            ...stripRevision(row),
+            seq: next.seq,
+            state: "pending" as const,
+            attempts: 0,
+            visibleAt: now,
+            settledAt: undefined,
+            lastFailureKind: undefined,
+          }
+          const written = yield* commit(
+            name,
+            itemId(key),
+            [
+              next.write,
+              e.QueueItem.put(item).condition(settleGuard(row)),
+              e.QueueOrder.create(orderOf(item)),
+              storage.tmove(ticket, moved),
+            ],
+            {
+              reconciled: read(name, key).pipe(
+                Effect.map(
+                  ([saved]) => saved?.incarnation === row.incarnation && saved.seq === item.seq,
+                ),
+              ),
+            },
+          )
+          if (!written) return undefined
+          yield* notification(moved)
+          return "reopened" as const
+        }),
+      ),
+    )
+  })
+
+  const cleanupCandidate = Effect.fnUntraced(function* (hint: Ticket, cutoff: number) {
+    const name = "QueueCleanup"
+    const key = yield* validateTicket(hint)
+    const [row, ticket] = yield* read(name, key)
+    if (
+      !row ||
+      !ticket ||
+      ticket.generation !== hint.generation ||
+      ticket.due > cutoff ||
+      !settled(row.state) ||
+      row.settledAt === undefined ||
+      row.settledAt > cutoff
+    )
+      return
+    yield* requireWire(row.wire, "QueueItem")
+    yield* checkTicket(row, ticket)
+    const source = row.sourceX
+    const guards: Write[] = []
+    if (source) {
+      const current = yield* storage.header(name, source)
+      if (Option.isNone(current) || current.value.state !== "forgotten") return
+      guards.push(storage.hcheck(current.value))
+    }
+    yield* commit(
+      name,
+      itemId(key),
+      [
+        ...guards,
+        e.QueueItem.delete(key).condition((t, op) =>
+          op.and(
+            op.eq(t.revision, row.revision),
+            op.eq(t.state, row.state),
+            op.eq(t.incarnation, row.incarnation),
+            op.lte(t.settledAt, cutoff),
+          ),
+        ),
+        e.QueueValue.delete(key).condition({ incarnation: row.incarnation }),
+        storage.tdelete(ticket, cutoff),
+      ],
+      {
+        reconciled: read(name, key).pipe(
+          Effect.map(([current]) => current?.incarnation !== row.incarnation),
+        ),
+      },
+    )
+  })
+
+  const cleanup = Effect.fnUntraced(function* (options: Parameters<QueueStore["cleanup"]>[0]) {
+    const now = yield* wallMillis
+    const lanes = [
+      ["queueCompleted", options.timeToLive],
+      ["queueFailed", options.failedTimeToLive],
+    ] as const
+    for (const [kind, ttl] of lanes) {
+      if (!ttl || !Duration.isFinite(ttl)) continue
+      const cutoff = now - settings.skewMs - Math.ceil(Duration.toMillis(ttl))
+      if (cutoff < 0) continue
+      const lane = cleanupLane(kind)
+      for (let slice = 0; slice < slices; slice++) {
+        let position: string | undefined
+        do {
+          let query = e.DueWork.byDue({ lane, slice })
+            .where((t, op) => op.lte(t.due, cutoff))
+            .limit(32)
+            .concurrency(2)
+          if (position) query = query.startFrom(position)
+          const page = yield* storage.read("QueueCleanup", lane, query.fetch())
+          for (const ticket of page.items) yield* cleanupCandidate(ticket, cutoff)
+          const next = Option.getOrUndefined(page.cursor)
+          if (next !== undefined && next === position)
+            return yield* badWire("QueueCleanup", "DueWork")
+          position = next
+        } while (position !== undefined)
+      }
+    }
+  })
+
+  return { offer, find, renew, settle, load, redrive, cleanup, validateTicket, checkTicket, read }
+}
