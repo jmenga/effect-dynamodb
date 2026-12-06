@@ -1,0 +1,216 @@
+import { it } from "@effect/vitest"
+import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect"
+import { TestClock } from "effect/testing"
+import { Workflow } from "effect/workflow"
+import { expect } from "vitest"
+import { keyText } from "../../effect-dynamodb/test/helpers/RecordingTable.js"
+import { DispatchError, WorkflowDriver } from "../src/index.js"
+import { config, hint, memory, route } from "./helpers/Memory.js"
+
+const Task = Workflow.make("Task", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+it.effect(
+  "rotates bounded sharded slices across cold sweeps and discovers a lagged ticket after wrap",
+  () => {
+    const sent: string[] = []
+    const options = {
+      ...config,
+      routes: { Task: route },
+      dispatcher: {
+        notify: (hint: { readonly workId: string }) =>
+          Effect.sync(() => {
+            sent.push(hint.workId)
+          }).pipe(
+            Effect.andThen(
+              Effect.fail(new DispatchError({ transport: "test", cause: "unavailable" })),
+            ),
+          ),
+      },
+    }
+    const env = memory(options, { shards: 3, slices: 2 })
+    const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const ids = yield* Effect.forEach(["a", "b", "c", "d", "e", "f"], (id) =>
+        TestClock.adjust(1).pipe(Effect.andThen(Task.execute({ id }, { discard: true }))),
+      ).pipe(Effect.provide(live, { local: true }))
+      expect(sent).toHaveLength(ids.length)
+      const lagged = env.ticket("run", ids[0])
+      env.faults.hidden.add(lagged.workId)
+      const turns = new Set<string>()
+      const sweep = Effect.gen(function* () {
+        yield* TestClock.adjust(1)
+        const driver = yield* WorkflowDriver
+        const summary = yield* driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1 })
+        expect(summary.pages).toBe(1)
+        expect(summary.examined).toBeLessThanOrEqual(1)
+        const turn = env.rows("SweepTurn")[0]!
+        turns.add(`${turn.nextLane?.S}:${turn.nextSlice?.N}`)
+      }).pipe(Effect.provide(live, { local: true }))
+      for (let i = 0; i < 60 && ids.slice(1).some((id) => env.run(id).state?.S !== "terminal"); i++)
+        yield* sweep
+      expect(ids.slice(1).map((id) => env.run(id).state?.S)).toEqual(Array(5).fill("terminal"))
+      expect(env.run(ids[0]!).state?.S).toBe("ready")
+      expect(turns.size).toBe(14)
+      env.faults.hidden.clear()
+      for (let i = 0; i < 40 && env.run(ids[0]!).state?.S !== "terminal"; i++) yield* sweep
+      expect(env.run(ids[0]!).state?.S).toBe("terminal")
+      expect(
+        env.table.requests
+          .filter((request) => request.command === "Query")
+          .every(({ input }) => input.IndexName === "workflowDue" || input.ConsistentRead === true),
+      ).toBe(true)
+    })
+  },
+)
+
+it.effect("bounds work by reserve and scopes the worker loop so it stops on interruption", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Task.execute({ id: "budget" }, { discard: true })
+    const ticket = env.ticket("run", id)
+    const before = env.table.requests.length
+    expect(yield* driver.drive(ticket, { remainingMillis: () => config.handoffReserveMs })).toBe(
+      "yielded",
+    )
+    expect((yield* driver.sweep({ remainingMillis: () => 1 })).pages).toBe(0)
+    expect(env.table.requests).toHaveLength(before)
+    const ran = yield* Deferred.make<void>()
+    env.table.hooks.onRequest = (request) => {
+      if (request.command === "Query") Deferred.doneUnsafe(ran, Effect.void)
+    }
+    const worker = yield* driver.run({ intervalMs: 10 }).pipe(Effect.forkScoped)
+    yield* Deferred.await(ran)
+    yield* Fiber.interrupt(worker)
+    const stopped = env.table.requests.length
+    yield* TestClock.adjust(10_000)
+    expect(env.table.requests).toHaveLength(stopped)
+    expect(yield* driver.drive({ ...ticket, workId: "invalid" }).pipe(Effect.flip)).toMatchObject({
+      _tag: "WorkflowInputError",
+      field: "workId",
+    })
+    expect(
+      Option.isSome(yield* Task.poll(id)) ||
+        env
+          .rows("DueWork")
+          .map(hint)
+          .some(({ workId }) => workId === ticket.workId),
+    ).toBe(true)
+  }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+})
+
+it.effect(
+  "persists a page before driving it and resumes its buffer on the next cold rotation",
+  () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+    const visit = (remainingMillis: () => number) =>
+      Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        return yield* driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1, remainingMillis })
+      }).pipe(Effect.provide(live, { local: true }))
+    return Effect.gen(function* () {
+      const id = yield* Task.execute({ id: "buffered" }, { discard: true }).pipe(
+        Effect.provide(live, { local: true }),
+      )
+      let remaining = 30000
+      env.table.hooks.onRequest = ({ command, input }) => {
+        if (command !== "TransactWriteItems") return
+        const puts: readonly {
+          Put?: { Item?: Record<string, { S?: string; L?: readonly unknown[] }> }
+        }[] = input.TransactItems
+        if (
+          puts.some(
+            ({ Put }) => Put?.Item?.lane?.S?.startsWith("run.") && Put.Item.buffer?.L?.length,
+          )
+        ) {
+          remaining = 1
+        }
+      }
+      for (let i = 0; i < 7 && remaining > 1; i++) {
+        const stats = yield* visit(() => remaining)
+        expect(stats.examined).toBe(0)
+      }
+      const buffered = env.rows("SweepCursor").find((item) => item.lane?.S?.startsWith("run."))
+      expect(buffered?.offset?.N).toBe("0")
+      expect(buffered?.buffer?.L).toHaveLength(1)
+      expect(env.run(id).state?.S).toBe("ready")
+      env.table.hooks.onRequest = undefined
+      const runQueries = () =>
+        env.table.requests.filter(
+          ({ command, input }) =>
+            command === "Query" &&
+            Object.values(input.ExpressionAttributeValues ?? {}).some(
+              (value) =>
+                typeof value === "object" &&
+                value !== null &&
+                "S" in value &&
+                typeof value.S === "string" &&
+                value.S.includes("lane_run."),
+            ),
+        ).length
+      const initial = runQueries()
+      expect(initial).toBeGreaterThan(0)
+      for (let i = 0; i < 7 && env.run(id).state?.S !== "terminal"; i++) yield* visit(() => 30000)
+      expect(env.run(id).state?.S).toBe("terminal")
+      expect(runQueries()).toBe(initial)
+    })
+  },
+)
+
+it.effect("drains tied deadlines across physical shards using the ORM cursor", () => {
+  const env = memory({ ...config, routes: { Task: route } }, { shards: 4, slices: 1 })
+  const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    yield* Effect.forEach(
+      Array.from({ length: 16 }, (_, index) => index),
+      (index) => Task.execute({ id: `tied-${index}` }, { discard: true }),
+      { discard: true },
+    )
+    const rows = env.rows("DueWork")
+    const shardLeaders = new Map<string, (typeof rows)[number]>()
+    for (const row of rows) shardLeaders.set(row.duePk!.S!, row)
+    expect(shardLeaders.size).toBeGreaterThan(1)
+    const visible = new Set(shardLeaders.values())
+    for (const row of rows) if (!visible.has(row)) env.faults.hidden.add(row.workId!.S!)
+    expect(new Set([...visible].map((row) => row.due?.N)).size).toBe(1)
+    const ids = [...visible].map((row) => row.target!.L![1]!.S!)
+    for (let i = 0; i < 35 && ids.some((id) => env.run(id).state?.S !== "terminal"); i++) {
+      yield* TestClock.adjust(1)
+      const stats = yield* driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1 })
+      expect(stats.examined).toBeLessThanOrEqual(1)
+    }
+    expect(ids.every((id) => env.run(id).state?.S === "terminal")).toBe(true)
+    expect(env.rows("Execution").filter((row) => row.state?.S === "ready")).toHaveLength(
+      rows.length - ids.length,
+    )
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+it.effect("resets a rejected durable cursor and revisits the lane on wrap", () => {
+  const env = memory({ ...config, routes: { Task: route } }, { shards: 2, slices: 1 })
+  const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const pass = () => driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1 })
+    for (let i = 0; i < 7; i++) yield* pass()
+    const id = yield* Task.execute({ id: "reset" }, { discard: true })
+    const cursor = env.rows("SweepCursor").find((row) => row.lane?.S?.startsWith("run."))!
+    const key = keyText(cursor.pk!.S!, cursor.sk!.S!)
+    env.table.items.set(key, { ...cursor, cutoff: { N: "0" }, position: { S: "!invalid!" } })
+    for (let i = 0; i < 7; i++) {
+      const stats = yield* pass()
+      expect(stats.errors).toBe(0)
+    }
+    expect(env.table.items.get(key)?.position).toBeUndefined()
+    expect(env.run(id).state?.S).toBe("ready")
+    for (let i = 0; i < 7; i++) yield* pass()
+    expect(env.run(id).state?.S).toBe("terminal")
+  }).pipe(Effect.provide(live, { local: true }))
+})

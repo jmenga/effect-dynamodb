@@ -1,0 +1,66 @@
+{
+  "name": "@effect-dynamodb/workflow",
+  "version": "1.48.0",
+  "description": "Durable Effect workflows backed by DynamoDB",
+  "type": "module",
+  "license": "MIT",
+  "author": "Justin Menga",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jmenga/effect-dynamodb",
+    "directory": "packages/effect-dynamodb-workflow"
+  },
+  "homepage": "https://github.com/jmenga/effect-dynamodb",
+  "bugs": {
+    "url": "https://github.com/jmenga/effect-dynamodb/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "effect",
+    "effect-ts",
+    "dynamodb",
+    "workflow",
+    "durable-execution"
+  ],
+  "sideEffects": false,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:escape-on": "vitest run --config vitest.escape-on.ts",
+    "test:watch": "vitest",
+    "test:connected": "vitest run --config vitest.connected.ts",
+    "test:connected:escape-on": "vitest run --config vitest.connected.escape-on.ts",
+    "check": "tsc --noEmit && tsc --noEmit -p tsconfig.examples.json && tsc --noEmit -p tsconfig.test.json",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write ."
+  },
+  "peerDependencies": {
+    "effect": "^4.2.0",
+    "effect-dynamodb": "workspace:^"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1104.0",
+    "@aws-sdk/client-s3": "^3.1104.0",
+    "@effect/vitest": "4.2.0",
+    "@types/node": "^25.0.0",
+    "effect": "4.2.0",
+    "effect-dynamodb": "workspace:*",
+    "typescript": "^6.0.3",
+    "vitest": "^5.0.3"
+  }
+}

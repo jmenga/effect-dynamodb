@@ -1,0 +1,486 @@
+import { Clock, Duration, Effect, Option, Schedule } from "effect"
+import {
+  type DriverError,
+  WorkflowConfigError,
+  WorkflowDeadline,
+  WorkflowStorageError,
+} from "../Errors.js"
+import type {
+  DriveOptions,
+  DriverService,
+  Hint,
+  SweepOptions,
+  SweepStats,
+} from "../WorkflowDriver.js"
+import type { CursorRow } from "./Definitions.js"
+import { type Delivery, invalidCursor } from "./Delivery.js"
+import type { Execution } from "./Execution.js"
+import { cleanWorkerContext } from "./Live.js"
+import {
+  component,
+  indexName,
+  keyOf,
+  maintenance,
+  maintenanceLane,
+  parseHint,
+  runLane,
+  sliceHash,
+  sliceOf,
+  validateKey,
+  workId,
+} from "./Protocol.js"
+import type { Results } from "./Results.js"
+import type { Signals } from "./Signals.js"
+import {
+  conflicts,
+  observeMillis,
+  operation,
+  type Storage,
+  signalMetrics,
+  target,
+} from "./Storage.js"
+import { elapsedMs, type Supervisor } from "./Supervisor.js"
+import { badWire } from "./Wire.js"
+
+type Slot = {
+  readonly lane: string
+  readonly slice: number
+}
+
+type Counters = { -readonly [K in keyof SweepStats]: SweepStats[K] }
+
+const bounded = (value: number | undefined, defaultValue: number, max: number, setting: string) =>
+  value === undefined
+    ? Effect.succeed(defaultValue)
+    : Number.isSafeInteger(value) && value >= 1
+      ? Effect.succeed(Math.min(value, max))
+      : Effect.fail(new WorkflowConfigError({ operation: "Sweep", setting }))
+
+function timeBudget(options: DriveOptions, fallback: number) {
+  return Clock.clockWith((clock) =>
+    Effect.sync(() => {
+      const start = clock.monotonicTimeNanosUnsafe()
+      return () => {
+        const caller = options.remainingMillis?.() ?? Infinity
+        return Number.isNaN(caller)
+          ? 0
+          : Math.min(fallback - elapsedMs(start, clock.monotonicTimeNanosUnsafe()), caller)
+      }
+    }),
+  )
+}
+
+function within<A>(
+  name: string,
+  target: string,
+  remaining: number,
+  effect: Effect.Effect<A, DriverError>,
+) {
+  if (remaining <= 0)
+    return Effect.fail(new WorkflowDeadline({ operation: name, target, handoffKnown: false }))
+  return effect.pipe(
+    Effect.timeoutOption(remaining),
+    Effect.flatMap((answer) =>
+      Option.isSome(answer)
+        ? Effect.succeed(answer.value)
+        : Effect.fail(new WorkflowDeadline({ operation: name, target, handoffKnown: false })),
+    ),
+  )
+}
+
+export const driver = Effect.fnUntraced(function* (
+  storage: Storage,
+  execution: Execution,
+  signals: Signals,
+  delivery: Delivery,
+  supervisor: Supervisor,
+  results: Results,
+  layout: { readonly shards: number; readonly slices: number },
+) {
+  const { entities: e, settings, snapshot, commit } = storage
+  const readTicket = (id: string) =>
+    snapshot("Drive", id, e.DueWork.get({ workId: id })).pipe(Effect.map(([ticket]) => ticket))
+  const lanes = [
+    ...new Set([
+      ...[...settings.routes].flatMap(([name, route]) =>
+        route.supported.map((revision) => runLane(name, revision)),
+      ),
+      ...maintenance.map(maintenanceLane),
+    ]),
+  ].sort()
+  const digest = yield* Effect.tryPromise({
+    try: () =>
+      globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(lanes))),
+    catch: () => new WorkflowConfigError({ operation: "Driver", setting: "SHA-256" }),
+  })
+  const group = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("")
+  const ring: readonly Slot[] = lanes.flatMap((lane) =>
+    Array.from({ length: layout.slices }, (_, slice) => ({ lane, slice })),
+  )
+
+  const drive: DriverService["drive"] = (hint, options = {}) =>
+    Effect.gen(function* () {
+      yield* parseHint(hint)
+      const remainingMillis = yield* timeBudget(
+        options,
+        Math.max(30000, settings.activationSliceMs),
+      )
+      if (remainingMillis() <= settings.handoffReserveMs) return "yielded"
+      const ticket = yield* within(
+        "Drive",
+        hint.workId,
+        Math.min(30000, remainingMillis()),
+        operation("Drive", hint.workId, readTicket(hint.workId)),
+      )
+      if (!ticket || ticket.generation !== hint.generation) return "stale"
+      const key = keyOf(...ticket.target)
+      yield* validateKey(key)
+      if ((ticket.kind === "clock") !== (ticket.clockName !== undefined))
+        return yield* badWire("Drive", "DueWork")
+      if (ticket.clockName !== undefined) yield* component(ticket.clockName, 256, "clockName")
+      if (
+        ticket.workId !== workId(ticket.kind, key, ticket.clockName) ||
+        ticket.slice !== sliceOf(ticket.workId, layout.slices) ||
+        (ticket.kind !== "run" && ticket.lane !== maintenanceLane(ticket.kind))
+      ) {
+        return yield* badWire("Drive", "DueWork")
+      }
+      const now = yield* Clock.currentTimeMillis
+      if (ticket.due > now) return "early"
+      if (remainingMillis() <= settings.handoffReserveMs) return "yielded"
+      yield* observeMillis("DueAge", now - ticket.due, ticket.kind)
+      if (ticket.kind === "run")
+        return yield* within(
+          "Activate",
+          target(key),
+          remainingMillis(),
+          supervisor.activate(key, ticket, { remainingMillis }),
+        )
+      const advance = Effect.gen(function* () {
+        switch (ticket.kind) {
+          case "clock": {
+            const fired = yield* signals.fire(key, ticket)
+            if (fired) yield* supervisor.deferredChanged(key)
+            return fired
+          }
+          case "in":
+          case "out":
+            return yield* delivery.deliver(key, ticket)
+          case "settle": {
+            const settled = yield* execution.settle(key, ticket)
+            if (settled) yield* results.published(key)
+            return settled
+          }
+          case "forget": {
+            const outcome = yield* delivery.forget(key, ticket)
+            return outcome === "marked" || outcome === "deferred"
+          }
+          case "collect":
+            return yield* delivery.collect(key, ticket)
+          default:
+            return false
+        }
+      })
+      const outcome = yield* within(
+        "Drive",
+        target(key),
+        Math.min(30000, remainingMillis()),
+        advance,
+      )
+      return outcome ? "advanced" : "stale"
+    }).pipe(Effect.updateContext<never, never>(cleanWorkerContext))
+
+  const reserve = operation(
+    "SweepTurn",
+    group,
+    conflicts(
+      "SweepTurn",
+      group,
+      Effect.gen(function* () {
+        const [previous] = yield* snapshot("SweepTurn", group, e.SweepTurn.get({ group }))
+        const offset = previous
+          ? ring.findIndex(
+              (slot) => slot.lane === previous.nextLane && slot.slice === previous.nextSlice,
+            )
+          : 0
+        const current = ring[Math.max(offset, 0)]!
+        const next = ring[(Math.max(offset, 0) + 1) % ring.length]!
+        const value = { group, nextLane: next.lane, nextSlice: next.slice }
+        const write = previous
+          ? e.SweepTurn.put(value).condition({ revision: previous.revision })
+          : e.SweepTurn.create(value)
+        // A lost reply can skip a slot. Reserve again on the next invocation.
+        return (yield* commit("SweepTurn", group, [write])) ? current : undefined
+      }),
+    ),
+  )
+
+  const readCursor = (slot: Slot) =>
+    snapshot("SweepCursor", group, e.SweepCursor.get(slot)).pipe(Effect.map(([cursor]) => cursor))
+
+  const putCursor = (
+    slot: Slot,
+    seen: CursorRow | undefined,
+    next: Omit<CursorRow, "revision">,
+  ): Effect.Effect<CursorRow | undefined, import("../Errors.js").DriverError> =>
+    operation(
+      "SweepCursor",
+      slot.lane,
+      commit(
+        "SweepCursor",
+        slot.lane,
+        [
+          seen
+            ? e.SweepCursor.put(next).condition({ revision: seen.revision })
+            : e.SweepCursor.create(next),
+        ],
+        {
+          reconciled: readCursor(slot).pipe(
+            Effect.map(
+              (current) =>
+                current !== undefined &&
+                current.revision === (seen?.revision ?? 0) + 1 &&
+                current.fingerprint === next.fingerprint &&
+                current.cutoff === next.cutoff &&
+                current.position === next.position &&
+                current.offset === next.offset &&
+                current.pageEnd === next.pageEnd &&
+                current.end === next.end &&
+                JSON.stringify(current.buffer) === JSON.stringify(next.buffer),
+            ),
+          ),
+        },
+      ),
+    ).pipe(
+      Effect.map((saved) => (saved ? { ...next, revision: (seen?.revision ?? 0) + 1 } : undefined)),
+    )
+
+  const page = Effect.fnUntraced(function* (
+    slot: Slot,
+    size: number,
+    stats: Counters,
+    remainingMillis: () => number,
+  ) {
+    const fingerprint = JSON.stringify([
+      1,
+      layout.shards,
+      layout.slices,
+      sliceHash,
+      indexName,
+      slot.lane,
+      slot.slice,
+      "due<=",
+      "ascending",
+    ])
+    const base = { ...slot, fingerprint }
+    let current: CursorRow | undefined = yield* readCursor(slot)
+    if (current?.fingerprint !== fingerprint || current.cutoff === undefined) {
+      if (current && current.fingerprint !== fingerprint)
+        yield* signalMetrics("SweepCursor", "reset")
+      current = yield* putCursor(slot, current, { ...base, cutoff: yield* Clock.currentTimeMillis })
+      if (!current) return 0
+    }
+    if (!current.buffer) {
+      const cutoff = current.cutoff
+      if (cutoff === undefined) return yield* badWire("Sweep", "SweepCursor")
+      let query = e.DueWork.byDue(slot)
+        .where((t, op) => op.lte(t.due, cutoff))
+        .limit(size)
+        .concurrency(2)
+      if (current.position) query = query.startFrom(current.position)
+      const read = yield* within(
+        "SweepPage",
+        slot.lane,
+        Math.min(30000, remainingMillis()),
+        operation("SweepPage", slot.lane, storage.read("SweepPage", slot.lane, query.fetch())),
+      ).pipe(
+        Effect.map(Option.some),
+        Effect.catch((error) =>
+          invalidCursor(error) ? Effect.succeed(Option.none()) : Effect.fail(error),
+        ),
+      )
+      const next = Option.isSome(read) ? Option.getOrUndefined(read.value.cursor) : undefined
+      if (Option.isNone(read) || (next !== undefined && next === current.position)) {
+        yield* signalMetrics("SweepCursor", "reset")
+        yield* putCursor(slot, current, base)
+        return 0
+      }
+      const now = yield* Clock.currentTimeMillis
+      stats.oldestDueMs = Math.max(
+        stats.oldestDueMs,
+        ...read.value.items.map((row) => now - row.due),
+      )
+      const buffer: readonly Hint[] = read.value.items.map(({ workId, generation }) => ({
+        v: 1,
+        workId,
+        generation,
+      }))
+      current = yield* putCursor(slot, current, {
+        ...base,
+        cutoff,
+        position: current.position,
+        buffer,
+        offset: 0,
+        pageEnd: next,
+        end: next === undefined,
+      })
+      if (!current) return 0
+    }
+    const buffer = current.buffer!
+    let progress: CursorRow = current
+    let attempts = 0
+    while (true) {
+      const offset = progress.offset
+      if (
+        offset === undefined ||
+        offset > buffer.length ||
+        progress.end !== (progress.pageEnd === undefined)
+      ) {
+        yield* signalMetrics("SweepCursor", "reset")
+        yield* putCursor(slot, progress, base)
+        return attempts
+      }
+      if (offset === buffer.length) {
+        yield* putCursor(
+          slot,
+          progress,
+          progress.end ? base : { ...base, cutoff: progress.cutoff, position: progress.pageEnd },
+        )
+        return attempts
+      }
+      if (attempts >= size || remainingMillis() <= settings.handoffReserveMs) return attempts
+      attempts++
+      stats.examined++
+      const disposition = yield* drive(buffer[offset]!, { remainingMillis }).pipe(
+        Effect.catch((error) => {
+          stats.errors++
+          return signalMetrics("SweepTarget", error._tag).pipe(Effect.as("error" as const))
+        }),
+      )
+      if (disposition !== "error") {
+        const field = disposition === "queue-notified" ? "queueNotified" : disposition
+        stats[field]++
+        yield* signalMetrics("SweepTarget", disposition)
+      }
+      // A known yielded claim has handed off durably. A candidate we could
+      // not start will be found again on wrap.
+      const { revision: _, ...position } = progress
+      const saved = yield* putCursor(slot, progress, { ...position, offset: offset + 1 })
+      if (!saved) return attempts
+      progress = saved
+    }
+  })
+
+  const sweep: DriverService["sweep"] = (options: SweepOptions = {}) =>
+    Effect.gen(function* () {
+      yield* supervisor.checkHealth()
+      const maxPages = yield* bounded(options.maxPages, 8, 64, "maxPages")
+      const maxClaims = yield* bounded(options.maxClaims, 32, 128, "maxClaims")
+      const pageSize = yield* bounded(options.pageSize, 8, 32, "pageSize")
+      const concurrency = yield* bounded(options.concurrency, 2, 8, "concurrency")
+      const remainingMillis = yield* timeBudget(
+        options,
+        Math.max(30000, settings.activationSliceMs),
+      )
+      const stats: Counters = {
+        pages: 0,
+        examined: 0,
+        advanced: 0,
+        stale: 0,
+        early: 0,
+        yielded: 0,
+        queueNotified: 0,
+        errors: 0,
+        oldestDueMs: 0,
+      }
+      let reportedFailure: DriverError | undefined
+      let completedVisits = 0
+      while (
+        stats.pages < maxPages &&
+        stats.examined < maxClaims &&
+        remainingMillis() > settings.handoffReserveMs
+      ) {
+        const width = Math.min(
+          concurrency,
+          maxPages - stats.pages,
+          maxClaims - stats.examined,
+          ring.length,
+        )
+        const size = Math.min(pageSize, Math.floor((maxClaims - stats.examined) / width))
+        const slots: Slot[] = []
+        for (let i = 0; i < width; i++) {
+          if (remainingMillis() <= settings.handoffReserveMs) break
+          slots.push(yield* within("SweepTurn", group, Math.min(30000, remainingMillis()), reserve))
+        }
+        stats.pages += slots.length
+        const outcomes = yield* Effect.forEach(
+          slots,
+          (slot) =>
+            page(slot, size, stats, remainingMillis).pipe(
+              Effect.timeoutOption(Math.max(1, remainingMillis())),
+              Effect.map(
+                Option.match({
+                  onNone: () =>
+                    new WorkflowDeadline({
+                      operation: "SweepPage",
+                      target: slot.lane,
+                      handoffKnown: false,
+                    }),
+                  onSome: () => undefined,
+                }),
+              ),
+              Effect.catch((error) => Effect.succeed(error)),
+            ),
+          { concurrency: width },
+        )
+        const failures = outcomes.filter((error) => error !== undefined)
+        stats.errors += failures.length
+        completedVisits += outcomes.length - failures.length
+        reportedFailure ??= failures[0]
+        yield* supervisor.checkHealth()
+      }
+      if (completedVisits === 0 && reportedFailure) return yield* reportedFailure
+      return stats
+    }).pipe(Effect.updateContext<never, never>(cleanWorkerContext))
+
+  const run: DriverService["run"] = (options = {}) =>
+    Effect.gen(function* () {
+      const interval = yield* bounded(
+        options.intervalMs,
+        1000,
+        Number.MAX_SAFE_INTEGER,
+        "intervalMs",
+      )
+      const retry = Schedule.exponential("1 second").pipe(
+        Schedule.jittered,
+        Schedule.modifyDelay(({ duration }) =>
+          Effect.succeed(Duration.min(Duration.seconds(30), duration)),
+        ),
+      )
+      while (true) {
+        yield* sweep(options).pipe(
+          Effect.tapError((error) => signalMetrics("Run", error._tag)),
+          Effect.retry({
+            schedule: retry,
+            while: (error) =>
+              !(error instanceof WorkflowConfigError) &&
+              !(error instanceof WorkflowDeadline && error.operation === "WorkerHealth") &&
+              (!(error instanceof WorkflowStorageError) || error.retryable),
+          }),
+        )
+        yield* Effect.sleep(interval)
+      }
+    }).pipe(Effect.scoped, Effect.updateContext<never, never>(cleanWorkerContext))
+
+  return {
+    drive,
+    sweep,
+    run,
+    forget: (key) =>
+      delivery
+        .forget(key)
+        .pipe(Effect.map((result) => (result === "deferred" ? "ineligible" : result))),
+  } satisfies DriverService
+})

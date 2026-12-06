@@ -1,0 +1,226 @@
+import { Effect } from "effect"
+import {
+  type ExecutionKey,
+  WorkflowConfigError,
+  WorkflowInputError,
+  WorkflowLimitError,
+} from "../Errors.js"
+import type { Dispatcher, Hint } from "../WorkflowDriver.js"
+
+export type Layout = {
+  readonly shards?: number
+  readonly slices?: number
+}
+
+export type Route = {
+  readonly current: string
+  readonly supported: readonly string[]
+}
+
+export type Options = {
+  readonly routes: Readonly<Record<string, Route>>
+  readonly leaseMs?: number
+  readonly renewMs?: number
+  readonly skewMs?: number
+  readonly watchMs?: number
+  readonly activationSliceMs?: number
+  readonly handoffReserveMs?: number
+  readonly retentionMs?: number
+  readonly dispatcher?: Dispatcher
+}
+
+export const indexName = "workflowDue"
+export const sliceHash = "fnv1a32"
+export const wire = 1
+
+function integer(value: number, min: number, max = Number.MAX_SAFE_INTEGER) {
+  return Number.isSafeInteger(value) && value >= min && value <= max
+}
+
+export function layoutOf(layout: Layout) {
+  const shards = layout.shards ?? 4
+  const slices = layout.slices ?? 4
+  for (const [setting, count] of Object.entries({ shards, slices })) {
+    if (!integer(count, 1, 16)) throw new WorkflowConfigError({ operation: "makeStore", setting })
+  }
+  return { shards, slices }
+}
+
+export const settings = Effect.fnUntraced(function* (options: Options) {
+  const {
+    leaseMs = 45000,
+    renewMs = 10000,
+    skewMs = 2000,
+    watchMs = 1000,
+    activationSliceMs = 30000,
+    handoffReserveMs = 5000,
+    retentionMs,
+    dispatcher,
+  } = options
+  for (const [setting, value] of Object.entries({
+    leaseMs,
+    renewMs,
+    skewMs,
+    watchMs,
+    activationSliceMs,
+    handoffReserveMs,
+    retentionMs,
+  })) {
+    const min = setting === "retentionMs" || setting === "skewMs" ? 0 : 1
+    if (value !== undefined && !integer(value, min)) return yield* configError(setting)
+  }
+  if (renewMs + 2 * skewMs >= leaseMs) return yield* configError("leaseMs")
+  if (handoffReserveMs >= activationSliceMs) return yield* configError("handoffReserveMs")
+  if (!options.routes || typeof options.routes !== "object" || Array.isArray(options.routes)) {
+    return yield* configError("routes")
+  }
+  const routes = new Map<string, Route>()
+  for (const [name, route] of Object.entries(options.routes)) {
+    if (
+      !validComponent(name, 128) ||
+      !route ||
+      !Array.isArray(route.supported) ||
+      !route.supported.includes(route.current) ||
+      new Set(route.supported).size !== route.supported.length ||
+      route.supported.some((revision) => !validComponent(revision, 128))
+    ) {
+      return yield* configError("routes")
+    }
+    routes.set(name, { current: route.current, supported: [...route.supported] })
+  }
+  return {
+    routes,
+    leaseMs,
+    renewMs,
+    skewMs,
+    watchMs,
+    activationSliceMs,
+    handoffReserveMs,
+    retentionMs,
+    dispatcher,
+  }
+})
+
+export type Settings = Effect.Success<ReturnType<typeof settings>>
+
+export function configError(setting: string) {
+  return new WorkflowConfigError({ operation: "layer", setting })
+}
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+
+export function validComponent(value: unknown, max: number): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    !/[\uD800-\uDFFF]/u.test(value) &&
+    encoder.encode(value).length <= max
+  )
+}
+
+export function component(value: string, max: number, name: string) {
+  return validComponent(value, max)
+    ? Effect.void
+    : Effect.fail(
+        new WorkflowLimitError({
+          operation: "identity",
+          component: name,
+        }),
+      )
+}
+
+export const validateKey = (key: ExecutionKey) =>
+  Effect.andThen(
+    component(key.workflowName, 128, "workflowName"),
+    component(key.executionId, 128, "executionId"),
+  )
+
+export const keyOf = (workflowName: string, executionId: string): ExecutionKey => ({
+  workflowName,
+  executionId,
+})
+
+export const checkedInt = (value: number, name: string, min = 0) =>
+  integer(value, min)
+    ? Effect.succeed(value)
+    : Effect.fail(
+        new WorkflowLimitError({
+          operation: "integer",
+          component: name,
+        }),
+      )
+
+export function tuple(tag: string, ...parts: readonly string[]) {
+  return [
+    tag,
+    ...parts.map((part) =>
+      btoa(Array.from(encoder.encode(part), (byte) => String.fromCharCode(byte)).join(""))
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replace(/=+$/, ""),
+    ),
+  ].join(".")
+}
+
+export type WorkKind = "run" | "clock" | "in" | "out" | "forget" | "collect" | "settle"
+
+export const maintenance = ["clock", "in", "out", "forget", "collect", "settle"] as const
+
+export function workId(kind: WorkKind, key: ExecutionKey, clockName?: string) {
+  const tag = kind === "settle" ? "run" : kind
+  return clockName === undefined
+    ? tuple(tag, key.workflowName, key.executionId)
+    : tuple(tag, key.workflowName, key.executionId, clockName)
+}
+
+export const runLane = (workflowName: string, revision: string) =>
+  tuple("run", workflowName, revision)
+export const maintenanceLane = (kind: Exclude<WorkKind, "run">) => tuple("maintenance", kind)
+
+export function sliceOf(id: string, slices: number) {
+  let hash = 2166136261
+  for (const byte of encoder.encode(id)) hash = Math.imul(hash ^ byte, 16777619)
+  return (hash >>> 0) % slices
+}
+
+export const uuid = () => globalThis.crypto.randomUUID()
+
+function validWorkId(id: string) {
+  if (
+    !/^(?:run|in|out|forget|collect)\.[\w-]{2,171}\.[\w-]{2,171}$|^clock\.[\w-]{2,171}\.[\w-]{2,171}\.[\w-]{2,342}$/.test(
+      id,
+    )
+  )
+    return false
+  const [tag, ...encoded] = id.split(".")
+  try {
+    const parts = encoded.map((part) =>
+      decoder.decode(
+        Uint8Array.from(atob(part.replaceAll("-", "+").replaceAll("_", "/")), (byte) =>
+          byte.charCodeAt(0),
+        ),
+      ),
+    )
+    return (
+      parts.every((part, index) => validComponent(part, index === 2 ? 256 : 128)) &&
+      tuple(tag!, ...parts) === id
+    )
+  } catch {
+    return false
+  }
+}
+
+export function parseHint(hint: Hint) {
+  if (hint?.v !== 1) return Effect.fail(new WorkflowInputError({ operation: "Drive", field: "v" }))
+  if (typeof hint.workId !== "string" || !validWorkId(hint.workId)) {
+    return Effect.fail(new WorkflowInputError({ operation: "Drive", field: "workId" }))
+  }
+  if (
+    typeof hint.generation !== "string" ||
+    !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(hint.generation)
+  ) {
+    return Effect.fail(new WorkflowInputError({ operation: "Drive", field: "generation" }))
+  }
+  return Effect.void
+}

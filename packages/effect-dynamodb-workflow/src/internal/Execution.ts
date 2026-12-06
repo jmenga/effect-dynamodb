@@ -1,0 +1,796 @@
+import { Clock, Effect, Option, type Schema } from "effect"
+import { Expression, Transaction } from "effect-dynamodb"
+import { type ExecutionKey, WorkflowExpired } from "../Errors.js"
+import type { ActiveHeader, Header, ResultRow, Ticket } from "./Definitions.js"
+import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
+import {
+  activeHeader,
+  conflicts,
+  hasOwner,
+  lost,
+  type Owner,
+  operation,
+  type Storage,
+  sameKey,
+  sampleOwner,
+  sampleTime,
+  signalMetrics,
+  target,
+  type Write,
+  withoutRevision,
+} from "./Storage.js"
+import { badWire, hardStopExit, requireWire } from "./Wire.js"
+
+type Wake = "automatic" | "explicit"
+type Signal = "Resume" | "Interrupt" | "HardInterrupt"
+
+export function execution(storage: Storage) {
+  const { entities: e, settings, snapshot, commit } = storage
+  const run = (key: ExecutionKey) => e.DueWork.get({ workId: workId("run", key) })
+  const readRun = (name: string, key: ExecutionKey) =>
+    snapshot(name, target(key), e.Execution.get(key), run(key))
+
+  const readResult = (name: string, key: ExecutionKey) =>
+    snapshot(name, target(key), e.Execution.get(key), e.RunResult.get(key))
+
+  const missingHeader = (key: ExecutionKey) =>
+    Transaction.check(e.Execution.get(key), Expression.condition({ attributeNotExists: "pk" }))
+
+  const guard = (owner: Owner | undefined, margin: number | undefined): readonly Write[] =>
+    owner && margin !== undefined ? [storage.scheck(owner, margin)] : []
+
+  const sourceMargin = (owner: Owner | undefined, name: string) =>
+    owner
+      ? sampleOwner(owner, settings, name).pipe(Effect.map(Option.some))
+      : Effect.succeed(Option.none<number>())
+
+  const confirmOwner = Effect.fnUntraced(function* (owner: Owner, name: string) {
+    const row = Option.getOrUndefined(yield* storage.header(name, owner.key))
+    const margin = yield* sampleOwner(owner, settings, name)
+    if (!hasOwner(row, owner, margin)) return yield* lost(owner, name)
+    return yield* activeHeader(row!, name)
+  })
+
+  function wake(
+    h: ActiveHeader,
+    now: number,
+    mode: Wake,
+    options?: {
+      readonly cancel?: boolean
+      readonly owner?: Owner
+      readonly margin?: number
+      readonly releasePin?: boolean
+    },
+  ): { readonly actions: readonly Write[]; readonly hint?: Ticket } {
+    const next = withoutRevision(h)
+    const cancel = options?.cancel && h.cancel !== "delivering" ? "cooperative" : h.cancel
+    const pins = options?.releasePin ? h.pins - 1 : h.pins
+    const replace = (fields: Partial<Header>) =>
+      storage.hreplace(h, { ...next, ...fields, cancel, pins }, options?.owner, options?.margin, {
+        pin: options?.releasePin === true,
+      })
+    if (h.state === "running") {
+      const pending = mode === "explicit" || h.pending === "explicit" ? "explicit" : "automatic"
+      return { actions: [replace({ pending })] }
+    }
+    if (h.state === "parked" && (!h.failedPark || mode === "explicit")) {
+      const hint = storage.ticket("run", h, now, { revision: h.handlerRevision })
+      return {
+        actions: [
+          replace({ state: "ready", failedPark: false, pending: "none" }),
+          e.RunResult.delete(h),
+          e.DueWork.create(hint),
+        ],
+        hint,
+      }
+    }
+    return {
+      actions: [
+        options?.releasePin || options?.cancel
+          ? replace({})
+          : options?.owner && options.margin !== undefined
+            ? storage.scheck(options.owner, options.margin)
+            : storage.hcheck(h),
+      ],
+    }
+  }
+
+  const notify = (hint: Ticket | undefined) => (hint ? storage.notify(hint) : Effect.void)
+
+  function pair(parent: ExecutionKey, child: ExecutionKey) {
+    return {
+      inbound: {
+        ...keyOf(child.workflowName, child.executionId),
+        parentWorkflow: parent.workflowName,
+        parentId: parent.executionId,
+      },
+      outbound: {
+        ...keyOf(parent.workflowName, parent.executionId),
+        childWorkflow: child.workflowName,
+        childId: child.executionId,
+      },
+    }
+  }
+
+  const admit = Effect.fnUntraced(function* (
+    key: ExecutionKey,
+    source: Owner | undefined,
+    linked: boolean,
+    invocation: Effect.Effect<
+      { readonly handlerRevision: string; readonly payload: Schema.Json },
+      import("../Errors.js").DriverError
+    >,
+  ) {
+    const link = linked && source && !sameKey(source.key, key) ? pair(source.key, key) : undefined
+    let prepared: Effect.Success<typeof invocation> | undefined
+    const linkId = uuid()
+    const name = "StartJoin"
+    yield* operation(
+      name,
+      target(key),
+      conflicts(
+        name,
+        target(key),
+        Effect.gen(function* () {
+          const found = Option.getOrUndefined(yield* storage.header(name, key))
+          if (found?.state === "forgotten")
+            return yield* new WorkflowExpired({ operation: name, ...key })
+          if (found) {
+            yield* requireWire(found.wire, "Execution")
+            if (!link) {
+              if (source) yield* confirmOwner(source, name)
+              return true
+            }
+            const [parent, child, inbound, outbound] = yield* snapshot(
+              name,
+              target(key),
+              e.Execution.get(source!.key),
+              e.Execution.get(key),
+              e.ParentOf.get(link.inbound),
+              e.ChildOf.get(link.outbound),
+            )
+            if (child?.state === "forgotten")
+              return yield* new WorkflowExpired({ operation: name, ...key })
+            if (!child) return yield* badWire(name, "Execution")
+            const h = yield* activeHeader(child, name)
+            const margin = yield* sampleOwner(source!, settings, name)
+            if (!hasOwner(parent, source!, margin)) return yield* lost(source!, name)
+            if (inbound?.linkId !== outbound?.linkId) return yield* badWire(name, "ParentOf")
+            if (inbound) return true
+            const pins = yield* checkedInt(h.pins + 1, "pins")
+            const committed = yield* commit(
+              name,
+              target(key),
+              [
+                storage.scheck(source!, margin),
+                storage.hreplace(h, { ...withoutRevision(h), pins }),
+                e.ParentOf.create({ ...link.inbound, linkId }),
+                e.ChildOf.create({ ...link.outbound, linkId }),
+              ],
+              {
+                reconciled: snapshot(
+                  name,
+                  target(key),
+                  e.ParentOf.get(link.inbound),
+                  e.ChildOf.get(link.outbound),
+                ).pipe(Effect.map(([a, b]) => a?.linkId === linkId && b?.linkId === linkId)),
+              },
+            )
+            return committed ? true : undefined
+          }
+          prepared ??= yield* invocation
+          const now = yield* Clock.currentTimeMillis
+          const h = {
+            ...key,
+            state: "ready",
+            handlerRevision: prepared.handlerRevision,
+            wire,
+            epoch: 0,
+            pending: "none",
+            cancel: "none",
+            failedPark: false,
+            pins: link ? 1 : 0,
+            inDone: false,
+            outDone: false,
+            cancelChildren: false,
+          } as const
+          const ticket = storage.ticket("run", key, now, { revision: h.handlerRevision })
+          const margin = Option.getOrUndefined(yield* sourceMargin(source, name))
+          const started = yield* commit(
+            name,
+            target(key),
+            [
+              ...guard(source, margin),
+              e.Execution.create(h),
+              e.Invocation.create({ ...key, wire, ...prepared }),
+              e.DueWork.create(ticket),
+              ...(link
+                ? [
+                    e.ParentOf.create({ ...link.inbound, linkId }),
+                    e.ChildOf.create({ ...link.outbound, linkId }),
+                  ]
+                : []),
+            ],
+            {
+              payload: { entity: "Invocation", field: "payload" },
+              reconciled: snapshot(
+                name,
+                target(key),
+                e.Execution.get(key),
+                e.Invocation.get(key).offloaded("lazy"),
+                ...(link ? [e.ParentOf.get(link.inbound)] : []),
+              ).pipe(
+                Effect.map(
+                  ([header, inv, inbound]) =>
+                    header !== undefined &&
+                    inv !== undefined &&
+                    header.handlerRevision === inv.handlerRevision &&
+                    (!link || inbound?.linkId === linkId),
+                ),
+              ),
+            },
+          )
+          if (!started) return undefined
+          yield* notify(ticket)
+          return true
+        }),
+      ),
+    )
+  })
+
+  const signal = (name: Signal, key: ExecutionKey, source: Owner | undefined) =>
+    operation(
+      name,
+      target(key),
+      conflicts(
+        name,
+        target(key),
+        Effect.gen(function* () {
+          if (source) yield* confirmOwner(source, name)
+          const [row, current] = yield* readRun(name, key)
+          if (
+            !row ||
+            row.state === "terminal" ||
+            row.state === "hardStop" ||
+            row.state === "forgotten"
+          )
+            return true
+          const h = yield* activeHeader(row, name)
+          const now = yield* Clock.currentTimeMillis
+          const margin = Option.getOrUndefined(yield* sourceMargin(source, name))
+          const own = source && sameKey(source.key, key) ? source : undefined
+          const extra = own ? [] : guard(source, margin)
+
+          if (name === "HardInterrupt") {
+            const epoch = yield* checkedInt(h.epoch + 1, "epoch")
+            const ticket = storage.ticket("settle", key, now, { revocationEpoch: epoch })
+            if (!current && h.state !== "parked") return yield* badWire(name, "DueWork")
+            const changed = yield* commit(
+              name,
+              target(key),
+              [
+                ...extra,
+                storage.hreplace(
+                  h,
+                  {
+                    ...withoutRevision(h),
+                    state: "hardStop",
+                    epoch,
+                    owner: undefined,
+                    leaseUntil: undefined,
+                    pending: "none",
+                    cancel: "none",
+                    failedPark: false,
+                  },
+                  own,
+                  margin,
+                ),
+                current ? storage.tmove(current, ticket) : e.DueWork.create(ticket),
+                ...(h.state === "parked" ? [e.RunResult.delete(key)] : []),
+              ],
+              {
+                reconciled: readRun(name, key).pipe(
+                  Effect.map(
+                    ([next, due]) =>
+                      next?.epoch === epoch &&
+                      ((next.state === "hardStop" && due?.generation === ticket.generation) ||
+                        (next.state === "terminal" && next.terminalKind === "interruptedHard")),
+                  ),
+                ),
+              },
+            )
+            if (!changed) return undefined
+            yield* notify(ticket)
+            return true
+          }
+
+          if (name === "Interrupt" && h.cancel !== "none") return true
+          if (name === "Resume" && h.state === "ready") return true
+          const plan = wake(h, now, "explicit", {
+            cancel: name === "Interrupt",
+            ...(own && { owner: own, margin: margin! }),
+          })
+          if (
+            !(yield* commit(name, target(key), [...extra, ...plan.actions], {
+              reconciled: readRun(name, key).pipe(
+                Effect.map(([next, due]) =>
+                  plan.hint
+                    ? due?.generation === plan.hint.generation
+                    : next?.epoch === h.epoch &&
+                      (name === "Interrupt"
+                        ? next?.cancel !== "none"
+                        : next?.pending === "explicit"),
+                ),
+              ),
+            }))
+          )
+            return undefined
+          yield* notify(plan.hint)
+          return true
+        }),
+      ).pipe(Effect.asVoid),
+    )
+
+  const claim = (
+    candidate: Ticket,
+    key: ExecutionKey,
+    registered: (revision: string) => Effect.Effect<void, import("../Errors.js").DriverError>,
+  ) =>
+    operation(
+      "Claim",
+      target(key),
+      conflicts(
+        "Claim",
+        target(key),
+        Effect.gen(function* () {
+          const [row, current] = yield* readRun("Claim", key)
+          const sampled = yield* sampleTime
+          const now = sampled.wall
+          if (
+            current?.generation !== candidate.generation ||
+            current.kind !== "run" ||
+            current.due > now
+          )
+            return Option.none()
+          if (!row || (row.state !== "ready" && row.state !== "running"))
+            return yield* badWire("Claim", "Execution")
+          const h = yield* activeHeader(row, "Claim")
+          yield* requireWire(h.wire, "Execution")
+          if (candidate.lane !== runLane(key.workflowName, h.handlerRevision)) {
+            return yield* badWire("Claim", "DueWork")
+          }
+          const expired = h.state === "running" ? now - settings.skewMs : undefined
+          if (expired !== undefined && h.leaseUntil! > expired) return Option.none()
+          yield* registered(h.handlerRevision)
+          const epoch = yield* checkedInt(h.epoch + 1, "epoch")
+          const leaseUntil = yield* checkedInt(now + settings.leaseMs, "leaseUntil")
+          const due = yield* checkedInt(leaseUntil + settings.skewMs, "recoveryDue")
+          const owner: Owner = {
+            key,
+            epoch,
+            owner: uuid(),
+            runId: uuid(),
+            open: true,
+            safeUntil: leaseUntil - settings.skewMs,
+            clockAnchor: sampled,
+          }
+          const recovery = storage.ticket("run", key, due, { revision: h.handlerRevision })
+          const next = {
+            ...withoutRevision(h),
+            state: "running",
+            owner: owner.owner,
+            epoch,
+            leaseUntil,
+            pending: "none",
+            failedPark: false,
+          } as const
+          const owned = yield* commit(
+            "Claim",
+            target(key),
+            [
+              storage.hreplace(
+                h,
+                next,
+                undefined,
+                undefined,
+                expired === undefined ? undefined : { expired },
+              ),
+              storage.tmove(current, recovery, now),
+            ],
+            {
+              reconciled: readRun("Claim", key).pipe(
+                Effect.flatMap(([actual, due]) =>
+                  Clock.currentTimeMillis.pipe(
+                    Effect.map(
+                      (time) =>
+                        hasOwner(actual, owner, time + settings.skewMs) &&
+                        due?.generation === recovery.generation,
+                    ),
+                  ),
+                ),
+              ),
+            },
+          )
+          if (!owned) return undefined
+          yield* confirmOwner(owner, "Claim")
+          if (expired !== undefined) yield* signalMetrics("TakeOver", "claimed")
+          return Option.some({ owner, recovery, revision: h.handlerRevision, leaseUntil })
+        }),
+      ),
+    )
+
+  const ownedSnapshot = Effect.fnUntraced(function* (name: string, owner: Owner, recovery: Ticket) {
+    const [row, current] = yield* readRun(name, owner.key)
+    const sampled = yield* sampleTime
+    const margin = yield* sampleOwner(owner, settings, name, sampled)
+    if (!hasOwner(row, owner, margin) || current?.generation !== recovery.generation) {
+      return yield* lost(owner, name)
+    }
+    const h = yield* activeHeader(row!, name)
+    return { h, current, margin, now: sampled.wall, sampled }
+  })
+
+  const renew = (owner: Owner, recovery: Ticket) =>
+    operation(
+      "Renew",
+      target(owner.key),
+      conflicts(
+        "Renew",
+        target(owner.key),
+        Effect.gen(function* () {
+          const { h, current, margin, now, sampled } = yield* ownedSnapshot(
+            "Renew",
+            owner,
+            recovery,
+          )
+          const leaseUntil = yield* checkedInt(now + settings.leaseMs, "leaseUntil")
+          const due = yield* checkedInt(leaseUntil + settings.skewMs, "recoveryDue")
+          const next = storage.ticket("run", owner.key, due, { revision: h.handlerRevision })
+          if (
+            !(yield* commit(
+              "Renew",
+              target(owner.key),
+              [
+                storage.hreplace(h, { ...withoutRevision(h), leaseUntil }, owner, margin),
+                storage.tmove(current, next),
+              ],
+              {
+                reconciled: readRun("Renew", owner.key).pipe(
+                  Effect.map(
+                    ([actual, due]) =>
+                      hasOwner(actual, owner, margin) &&
+                      actual?.leaseUntil === leaseUntil &&
+                      due?.generation === next.generation,
+                  ),
+                ),
+              },
+            ))
+          )
+            return undefined
+          const confirmed = yield* sampleTime
+          // A late renewal can still have moved recovery work. Retire this
+          // supervisor if its previously confirmed lease already expired.
+          yield* sampleOwner(owner, settings, "Renew", confirmed)
+          owner.safeUntil = leaseUntil - settings.skewMs
+          owner.clockAnchor = sampled
+          return next
+        }),
+      ),
+    )
+
+  const pause = (
+    owner: Owner,
+    recovery: Ticket,
+    suspended?: { readonly failed: boolean; readonly data: Schema.Json },
+    block = false,
+  ) => {
+    const name = block ? "Block" : suspended ? "Park" : "Yield"
+    return operation(
+      name,
+      target(owner.key),
+      conflicts(
+        name,
+        target(owner.key),
+        Effect.gen(function* () {
+          const { h, current, margin, now } = yield* ownedSnapshot(name, owner, recovery)
+          const park =
+            suspended !== undefined &&
+            h.cancel === "none" &&
+            h.pending !== "explicit" &&
+            (h.pending !== "automatic" || suspended.failed)
+          const next = storage.ticket("run", owner.key, now, { revision: h.handlerRevision })
+          const committed = yield* commit(
+            name,
+            target(owner.key),
+            [
+              storage.hreplace(
+                h,
+                {
+                  ...withoutRevision(h),
+                  state: park ? "parked" : "ready",
+                  owner: undefined,
+                  leaseUntil: undefined,
+                  pending: "none",
+                  failedPark: park && suspended.failed,
+                },
+                owner,
+                margin,
+              ),
+              ...(park
+                ? [
+                    e.RunResult.put({
+                      ...owner.key,
+                      wire,
+                      kind: "suspended",
+                      data: suspended.data,
+                    }),
+                    storage.tdelete(current),
+                  ]
+                : [storage.tmove(current, next)]),
+            ],
+            {
+              ...(park && { payload: { entity: "RunResult", field: "data" } }),
+              reconciled: readRun(name, owner.key).pipe(
+                Effect.map(
+                  ([actual, due]) =>
+                    actual?.epoch === h.epoch &&
+                    (park ? actual?.state === "parked" : due?.generation === next.generation),
+                ),
+              ),
+            },
+          )
+          if (!committed) return undefined
+          if (!park) yield* notify(next)
+          return true
+        }),
+      ),
+    )
+  }
+
+  const enterCleanup = (owner: Owner, suspending: boolean) =>
+    operation(
+      "EnterCooperativeCleanup",
+      target(owner.key),
+      conflicts(
+        "EnterCooperativeCleanup",
+        target(owner.key),
+        Effect.gen(function* () {
+          const h = yield* confirmOwner(owner, "EnterCooperativeCleanup")
+          if (h.cancel === "delivering") return true
+          if (!suspending || h.cancel !== "cooperative") return false
+          const margin = yield* sampleOwner(owner, settings, "EnterCooperativeCleanup")
+          if (
+            !(yield* commit(
+              "EnterCooperativeCleanup",
+              target(owner.key),
+              [storage.hreplace(h, { ...withoutRevision(h), cancel: "delivering" }, owner, margin)],
+              {
+                reconciled: storage
+                  .header("EnterCooperativeCleanup", owner.key)
+                  .pipe(
+                    Effect.map(
+                      (row) =>
+                        Option.isSome(row) &&
+                        row.value.cancel === "delivering" &&
+                        hasOwner(row.value, owner, margin),
+                    ),
+                  ),
+              },
+            ))
+          )
+            return undefined
+          return true
+        }),
+      ),
+    )
+
+  const finish = (
+    key: ExecutionKey,
+    recovery: Ticket,
+    kind: Exclude<ResultRow["kind"], "suspended">,
+    data: Schema.Json,
+    ownership?: { readonly owner: Owner; readonly interrupted: boolean },
+  ) => {
+    const name = ownership ? "Finish" : "SettleHardStop"
+    return operation(
+      name,
+      target(key),
+      conflicts(
+        name,
+        target(key),
+        Effect.gen(function* () {
+          const [row, current] = yield* readRun(name, key)
+          if (current?.generation !== recovery.generation) {
+            if (ownership) return yield* lost(ownership.owner, name)
+            return false
+          }
+          const margin = Option.getOrUndefined(yield* sourceMargin(ownership?.owner, name))
+          const now =
+            margin === undefined ? yield* Clock.currentTimeMillis : margin - settings.skewMs
+          if (ownership) {
+            if (!hasOwner(row, ownership.owner, margin!)) return yield* lost(ownership.owner, name)
+            if (row?.cancel === "delivering" && !ownership.interrupted)
+              return yield* badWire(name, "Execution")
+          } else {
+            if (row?.state !== "hardStop" || row.epoch !== recovery.revocationEpoch)
+              return yield* badWire(name, "Execution")
+            if (current.due > now) return false
+          }
+          const h = yield* activeHeader(row!, name)
+          const forgetAt =
+            settings.retentionMs === undefined
+              ? undefined
+              : yield* checkedInt(now + settings.retentionMs, "forgetAt")
+          const inbound = storage.ticket("in", key, now)
+          const outbound = storage.ticket("out", key, now)
+          const forget =
+            forgetAt === undefined
+              ? undefined
+              : storage.ticket(
+                  "forget",
+                  key,
+                  yield* checkedInt(forgetAt + settings.skewMs, "forgetDue"),
+                )
+          const changed = yield* commit(
+            name,
+            target(key),
+            [
+              storage.hreplace(
+                h,
+                {
+                  ...withoutRevision(h),
+                  state: "terminal",
+                  terminalKind: kind,
+                  settledAt: now,
+                  forgetAt,
+                  owner: undefined,
+                  leaseUntil: undefined,
+                  pending: "none",
+                  cancel: "none",
+                  failedPark: false,
+                  inDone: false,
+                  outDone: false,
+                  cancelChildren: ownership?.interrupted ?? false,
+                },
+                ownership?.owner,
+                margin,
+                ownership ? undefined : { revocation: h.epoch },
+              ),
+              e.RunResult.put({ ...key, wire, kind, data }),
+              storage.tdelete(current, ownership ? undefined : now),
+              e.DueWork.create(inbound),
+              e.DueWork.create(outbound),
+              ...(forget ? [e.DueWork.create(forget)] : []),
+            ],
+            {
+              payload: { entity: "RunResult", field: "data" },
+              reconciled: snapshot(
+                name,
+                target(key),
+                e.Execution.get(key),
+                e.RunResult.get(key).offloaded("lazy"),
+              ).pipe(
+                Effect.map(
+                  ([actual, result]) =>
+                    actual?.state === "terminal" &&
+                    actual.epoch === h.epoch &&
+                    actual.terminalKind === kind &&
+                    result?.kind === kind,
+                ),
+              ),
+            },
+          )
+          if (!changed) return undefined
+          yield* notify(inbound)
+          yield* notify(outbound)
+          if (forget && forget.due <= now) yield* notify(forget)
+          return true
+        }),
+      ),
+    )
+  }
+
+  const settle = (key: ExecutionKey, ticket: Ticket) =>
+    finish(key, ticket, "interruptedHard", hardStopExit)
+
+  const recordActivity = (
+    owner: Owner,
+    activityName: string,
+    attempt: number,
+    exit: Schema.Json,
+  ) => {
+    const key = { ...owner.key, activityName, attempt }
+    return operation(
+      "RecordActivity",
+      target(owner.key),
+      conflicts(
+        "RecordActivity",
+        target(owner.key),
+        Effect.gen(function* () {
+          const [row, recorded] = yield* snapshot(
+            "RecordActivity",
+            target(owner.key),
+            e.Execution.get(owner.key),
+            e.ActivityExit.get(key),
+          )
+          const margin = yield* sampleOwner(owner, settings, "RecordActivity")
+          if (!hasOwner(row, owner, margin)) return yield* lost(owner, "RecordActivity")
+          if (recorded) {
+            yield* requireWire(recorded.wire, "ActivityExit")
+            return recorded.exit
+          }
+          const created = yield* commit(
+            "RecordActivity",
+            target(owner.key),
+            [storage.scheck(owner, margin), e.ActivityExit.create({ ...key, wire, exit })],
+            {
+              payload: { entity: "ActivityExit", field: "exit" },
+              reconciled: snapshot(
+                "RecordActivity",
+                target(owner.key),
+                e.Execution.get(owner.key),
+                e.ActivityExit.get(key),
+              ).pipe(Effect.map(([h, a]) => hasOwner(h, owner, margin) && a !== undefined)),
+            },
+          )
+          if (!created) return undefined
+          const [committedHeader, winner] = yield* snapshot(
+            "RecordActivity",
+            target(owner.key),
+            e.Execution.get(owner.key),
+            e.ActivityExit.get(key),
+          )
+          if (
+            !hasOwner(committedHeader, owner, yield* sampleOwner(owner, settings, "RecordActivity"))
+          ) {
+            return yield* lost(owner, "RecordActivity")
+          }
+          if (!winner) return yield* badWire("RecordActivity", "ActivityExit")
+          yield* requireWire(winner.wire, "ActivityExit")
+          return winner.exit
+        }),
+      ),
+    )
+  }
+
+  const readActivity = Effect.fnUntraced(function* (
+    owner: Owner,
+    activityName: string,
+    attempt: number,
+  ) {
+    yield* component(activityName, 256, "activityName")
+    yield* checkedInt(attempt, "attempt", 1)
+    const [row, cached] = yield* snapshot(
+      "Activity",
+      target(owner.key),
+      e.Execution.get(owner.key),
+      e.ActivityExit.get({ ...owner.key, activityName, attempt }),
+    )
+    if (!hasOwner(row, owner, yield* sampleOwner(owner, settings, "Activity")))
+      return yield* lost(owner, "Activity")
+    if (cached) yield* requireWire(cached.wire, "ActivityExit")
+    return { h: yield* activeHeader(row!, "Activity"), cached }
+  })
+
+  return {
+    admit,
+    confirmOwner,
+    readResult,
+    wake,
+    missingHeader,
+    guard,
+    sourceMargin,
+    signal,
+    claim,
+    renew,
+    pause,
+    enterCleanup,
+    finish,
+    settle,
+    recordActivity,
+    readActivity,
+    pair,
+  }
+}
+
+export type Execution = ReturnType<typeof execution>

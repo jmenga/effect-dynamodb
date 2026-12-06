@@ -1,0 +1,272 @@
+import { it } from "@effect/vitest"
+import { Effect, Exit, Layer, Option, Schema } from "effect"
+import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
+import {
+  BlobStore,
+  ConsumedCapacity,
+  DynamoClient,
+  DynamoError,
+  DynamoValidationError,
+  ValidationError,
+} from "effect-dynamodb"
+import { expect } from "vitest"
+import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
+import { isSizeRefusal } from "../src/internal/Storage.js"
+import { config, entity, memory, route } from "./helpers/Memory.js"
+
+const Task = Workflow.make("Task", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+const rejected = (message: string) =>
+  new DynamoValidationError({
+    operation: "TransactWriteItems",
+    cause: Object.assign(new Error(message), { name: "ValidationException" }),
+  })
+const sizeError = rejected("Item size has exceeded the maximum allowed size")
+
+it("recognizes only the ORM's confirmed payload-size diagnosis", () => {
+  const prefix =
+    "transactWrite: DynamoDB rejected the write because an item exceeds its limit of 409600 bytes (400 KB) for one item — "
+  const message = `${prefix}the item of put (Wf1RunResult), at a key, 410000 bytes by DynamoDB's item-size rules. Nothing was written.`
+  const diagnose = (message: string, cause: unknown = sizeError, entityType = "Wf1RunResult") =>
+    new ValidationError({
+      operation: "transactWrite",
+      entityType,
+      cause: new Error(message, { cause }),
+    })
+  expect(isSizeRefusal(diagnose(message), "RunResult")).toBe(true)
+  expect(isSizeRefusal(diagnose(message, sizeError, "Wf1Invocation"), "RunResult")).toBe(false)
+  expect(
+    isSizeRefusal(diagnose(message.replace("the item of", "most likely the item of")), "RunResult"),
+  ).toBe(false)
+  expect(isSizeRefusal(diagnose(message, new Error("timeout")), "RunResult")).toBe(false)
+  expect(
+    isSizeRefusal(diagnose("transactWrite: the transaction exceeds its 4 MB limit"), "RunResult"),
+  ).toBe(false)
+  expect(isSizeRefusal(rejected("ValidationException"), "RunResult")).toBe(false)
+})
+
+it.effect("blocks only a confirmed oversized owner result, then resumes explicitly", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  let large = true
+  const live = Task.toLayer(() => Effect.sync(() => (large ? "x".repeat(420_000) : "small"))).pipe(
+    Layer.provideMerge(env.backend),
+  )
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Task.execute({ id: "size" }, { discard: true })
+    env.faults.beforeWrite = (items) =>
+      items.some((item) => entity(item) === "Wf1RunResult" && item.kind?.S === "complete")
+        ? Effect.fail(sizeError)
+        : Effect.void
+    expect(yield* driver.drive(env.ticket("run", id)).pipe(Effect.flip)).toMatchObject({
+      _tag: "WorkflowPayloadTooLarge",
+      operation: "Finish",
+      entity: "RunResult",
+      field: "data",
+    })
+    const parked = Option.getOrThrow(yield* Task.poll(id))
+    expect(parked).toMatchObject({ _tag: "Suspended", failed: true })
+    expect(env.run(id).failedPark?.BOOL).toBe(true)
+    expect(env.rows("DueWork")).toHaveLength(0)
+    const callback = DurableDeferred.make("unrelated")
+    yield* DurableDeferred.done(callback, {
+      token: DurableDeferred.tokenFromExecutionId(callback, { workflow: Task, executionId: id }),
+      exit: Exit.void,
+    })
+    expect(env.run(id).state?.S).toBe("parked")
+    env.faults.beforeWrite = undefined
+    large = false
+    yield* Task.resume(id)
+    expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+    expect(yield* Task.execute({ id: "size" })).toBe("small")
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+it.effect(
+  "keeps storage and activity codec failures out of suspended or terminal business results",
+  () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const Failures = Task.annotate(Workflow.SuspendOnFailure, true)
+    const live = Failures.toLayer(({ id }) =>
+      Activity.make({
+        name: "persist",
+        success: Schema.String,
+        execute: Effect.succeed(id === "codec" ? (7 as unknown as string) : "valid"),
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const transient = yield* Task.execute({ id: "transport" }, { discard: true })
+      env.faults.beforeWrite = (items) =>
+        items.some((item) => entity(item) === "Wf1ActivityExit")
+          ? Effect.fail(
+              new DynamoError({ operation: "TransactWriteItems", cause: new Error("lost") }),
+            )
+          : Effect.void
+      expect(yield* driver.drive(env.ticket("run", transient)).pipe(Effect.flip)).toMatchObject({
+        _tag: "WorkflowStorageError",
+        operation: "RecordActivity",
+        uncertain: true,
+      })
+      env.faults.beforeWrite = undefined
+      const invalid = yield* Task.execute({ id: "codec" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", invalid)).pipe(Effect.flip)).toMatchObject({
+        _tag: "WorkflowWireError",
+        entity: "ActivityExit",
+      })
+      expect(env.rows("ActivityExit")).toHaveLength(0)
+      expect(env.rows("RunResult")).toHaveLength(0)
+      expect(yield* Task.poll(transient)).toEqual(Option.none())
+      expect(yield* Task.poll(invalid)).toEqual(Option.none())
+    }).pipe(Effect.provide(live, { local: true }))
+  },
+)
+
+it.effect(
+  "collects through offloaded rows without hydrating them and isolates hydration failures",
+  () => {
+    const routes = { ...config, retentionMs: 0, routes: { Task: route } }
+    const env = memory(routes)
+    const store = DynamoWorkflow.makeStore({ shards: 1, slices: 1, external: { threshold: 16 } })
+    let unreadable = false
+    let readsDuringCollection = 0
+    const blobs = BlobStore.memory({
+      failures: ({ action }) => {
+        if (action === "get" && unreadable) {
+          readsDuringCollection++
+          return { _tag: "Fail", reason: "Unavailable" }
+        }
+      },
+    })
+    const services = Layer.mergeAll(
+      Layer.succeed(DynamoClient, env.client),
+      store.table.layer({ name: "workflow" }),
+      BlobStore.layer(blobs),
+    )
+    const live = Task.toLayer(() =>
+      Effect.gen(function* () {
+        const engine = yield* WorkflowEngine.WorkflowEngine
+        const instance = yield* WorkflowEngine.WorkflowInstance
+        yield* engine.scheduleClock(Task, {
+          executionId: instance.executionId,
+          clock: DurableClock.make({ name: "unfired", duration: 5000 }),
+        })
+        yield* engine.scheduleClock(Task, {
+          executionId: instance.executionId,
+          clock: DurableClock.make({ name: "infinite", duration: Infinity }),
+        })
+        return yield* Activity.make({
+          name: "blob",
+          success: Schema.String,
+          execute: Effect.succeed("payload".repeat(64)),
+        })
+      }),
+    ).pipe(Layer.provideMerge(store.layer(routes).pipe(Layer.provide(services))))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "blob" }, { discard: true })
+      const callback = DurableDeferred.make("blob-callback", { success: Schema.String })
+      const token = DurableDeferred.tokenFromExecutionId(callback, {
+        workflow: Task,
+        executionId: id,
+      })
+      yield* DurableDeferred.done(callback, { token, exit: Exit.succeed("first".repeat(64)) })
+      env.faults.afterWrite = (items) => items.some((item) => entity(item) === "Wf1RunResult")
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(blobs.inspect().versions.length).toBeGreaterThanOrEqual(2)
+      expect(yield* Task.execute({ id: "blob" })).toBe("payload".repeat(64))
+      unreadable = true
+      yield* DurableDeferred.done(callback, { token, exit: Exit.succeed("duplicate") })
+      expect(readsDuringCollection).toBe(0)
+      const result = yield* Effect.exit(Task.poll(id))
+      expect(Exit.isFailure(result) && result.cause.reasons[0]).toMatchObject({
+        _tag: "Die",
+        defect: { _tag: "WorkflowStorageError" },
+      })
+      expect(readsDuringCollection).toBeGreaterThan(0)
+      readsDuringCollection = 0
+      yield* driver.drive(env.ticket("in", id))
+      yield* driver.drive(env.ticket("out", id))
+      expect(yield* driver.forget({ workflowName: "Task", executionId: id })).toBe("marked")
+      for (let i = 0; i < 15; i++) {
+        if (!env.rows("DueWork").some((item) => item.kind?.S === "collect")) break
+        yield* driver.drive(env.ticket("collect", id))
+      }
+      expect(env.rows("DueWork")).toHaveLength(0)
+      expect(env.rows("Invocation")).toHaveLength(0)
+      expect(env.rows("ActivityExit")).toHaveLength(0)
+      expect(env.rows("DeferredExit")).toHaveLength(0)
+      expect(env.rows("ClockEntry")).toHaveLength(0)
+      expect(readsDuringCollection).toBe(0)
+      expect(blobs.inspect().versions.length).toBeGreaterThanOrEqual(2)
+    }).pipe(Effect.provide(live, { local: true }))
+  },
+)
+
+it.effect(
+  "attributes public transaction requests to workflow operations and honors disabled reporting",
+  () => {
+    const reports: ConsumedCapacity.OperationReport[] = []
+    const env = memory({ ...config, routes: { Task: route } })
+    const live = Task.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(env.backend))
+    const observe = ConsumedCapacity.layer({
+      level: "indexes",
+      onOperation: (report) =>
+        Effect.sync(() => {
+          reports.push(report)
+        }),
+    })
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "capacity" }, { discard: true })
+      yield* driver.drive(env.ticket("run", id))
+      const report = reports.find(({ operation }) => operation === "Workflow.StartJoin")
+      expect(report?.requestsByCommand.TransactWriteItems).toBe(1)
+      expect(
+        report?.nested.some(({ operation }) => operation === "Transaction.transactWrite"),
+      ).toBe(true)
+      expect(reports.some(({ operation }) => operation === "Workflow.Claim")).toBe(true)
+      expect(reports.some(({ operation }) => operation === "Workflow.Finish")).toBe(true)
+      expect(
+        env.table.requests.some(({ input }) => input.ReturnConsumedCapacity === "INDEXES"),
+      ).toBe(true)
+      const count = reports.length
+      yield* Task.poll(id).pipe(Effect.provide(ConsumedCapacity.disabled, { local: true }))
+      expect(reports).toHaveLength(count)
+    }).pipe(Effect.provide(live, { local: true }), Effect.provide(observe, { local: true }))
+  },
+)
+
+it.effect(
+  "pins the physical layout and rejects a mismatched cold worker without rewriting it",
+  () => {
+    const options = { ...config, routes: {} }
+    const env = memory(options)
+    return Effect.gen(function* () {
+      yield* Effect.provide(WorkflowDriver, env.backend, { local: true })
+      const stored = env.rows("Layout")[0]!
+      expect(stored.shards?.N).toBe("1")
+      expect(stored.slices?.N).toBe("1")
+      const incompatible = DynamoWorkflow.makeStore({ shards: 2, slices: 1, external: false })
+      const dependencies = Layer.merge(
+        Layer.succeed(DynamoClient, env.client),
+        incompatible.table.layer({ name: "workflow" }),
+      )
+      const competing = incompatible.layer(options).pipe(Layer.provide(dependencies))
+      expect(
+        yield* Effect.provide(WorkflowDriver, competing, { local: true }).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "WorkflowConfigError",
+        setting: "layout",
+      })
+      expect(env.rows("Layout")).toEqual([stored])
+      expect(() => DynamoWorkflow.makeStore({ shards: 17 })).toThrow(
+        expect.objectContaining({ _tag: "WorkflowConfigError" }),
+      )
+      expect(() => DynamoWorkflow.makeStore({ external: { threshold: 0 } })).not.toThrow()
+    })
+  },
+)

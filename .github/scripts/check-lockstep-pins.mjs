@@ -12,6 +12,7 @@ const LOCKSTEP = new Set([
   "effect-dynamodb",
   "@effect-dynamodb/schema",
   "@effect-dynamodb/geo",
+  "@effect-dynamodb/workflow",
   "@effect-dynamodb/language-service",
 ])
 const FIELDS = ["dependencies", "peerDependencies", "optionalDependencies"]

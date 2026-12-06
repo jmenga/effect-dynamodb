@@ -141,8 +141,12 @@ export const makeRecordingTable = (options?: {
   const slots = new Map<string, Map<string | undefined, Item>>()
   const textOf = (key: Item) => keyText(key[tableKeys.pk]!.S!, key[tableKeys.sk]!.S!)
   const requests: Array<Request> = []
-  /** Run before each request is answered — another writer landing just before it. */
-  const hooks: { onRequest?: ((request: Request) => void) | undefined } = {}
+  const hooks: {
+    /** Run before each request is answered to model another writer landing first. */
+    onRequest?: ((request: Request) => void) | undefined
+    /** Restrict a query's view of a secondary index without altering the base table. */
+    visibleOnIndex?: ((indexName: string, item: Item) => boolean) | undefined
+  } = {}
   /**
    * Every table's key attributes, one name or none: a request naming no table is refused as
    * DynamoDB Local refuses it (`checkTableName`) before any key is read against these.
@@ -312,8 +316,11 @@ export const makeRecordingTable = (options?: {
         record("Query", input)
         return answering(() => {
           const schema = schemaOf(input.TableName)
+          const index = input.IndexName
+          const visible = hooks.visibleOnIndex
           const rows = rowsOf(input.TableName!).map(([, item]) => item)
-          return Effect.succeed(query(input as never, rows, schema, indexes) as never)
+          const view = index && visible ? rows.filter((item) => visible(index, item)) : rows
+          return Effect.succeed(query(input as never, view, schema, indexes) as never)
         }, failure("Query"))
       }),
     scan: (input) =>

@@ -23,6 +23,7 @@ const packages = fileURLToPath(new URL("../../", import.meta.url))
 const roots = [
   join(packages, "effect-dynamodb", "src"),
   join(packages, "effect-dynamodb-geo", "src"),
+  join(packages, "effect-dynamodb-workflow", "src"),
 ]
 
 /** The files that may resolve the raw client (design §4.1). */
