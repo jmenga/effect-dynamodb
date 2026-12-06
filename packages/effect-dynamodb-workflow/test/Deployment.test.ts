@@ -45,14 +45,8 @@ it("documents run on the WorkflowDriver service instance", () => {
   expect(readme).toContain("WorkflowDriver.use((driver) => driver.run())")
 })
 
-it("lets the changeset gate accept a new package while rejecting unchanged existing manifests", () => {
+it("applies both release gates to a new package even when existing versions are unchanged", () => {
   const ci = readFileSync(new URL(".github/workflows/ci.yml", root), "utf8")
-  const gate = ci
-    .split("- name: Require changeset or version bump\n")[1]!
-    .split(/\n\s*(?:# `release.yml`|- name:)/)[0]!
-    .replace(/^ {8}run: \|\n/, "")
-    .replace(/^ {10}/gm, "")
-    .replaceAll("$" + "{{ github.base_ref }}", "main")
   const stub = [
     "function git() {",
     '  if [ "$1" = fetch ]; then return 0; fi',
@@ -66,15 +60,51 @@ it("lets the changeset gate accept a new package while rejecting unchanged exist
     "  return 2",
     "}",
     "function ls() { return 1; }",
+    "function gh() {",
+    '  if [[ "$*" == *"--json labels"* ]]; then return 0; fi',
+    '  if [ "$2" = list ]; then',
+    "    echo 295",
+    '    if [ "$RELEASE_WORK" = true ]; then echo 294; fi',
+    "    return 0",
+    "  fi",
+    '  if [[ "$*" == *"--json files"* ]]; then echo packages/effect-dynamodb-workflow/src/index.ts; return 0; fi',
+    '  if [[ "$*" == *"--json title"* ]]; then echo "Pending release work"; return 0; fi',
+    "  return 2",
+    "}",
   ].join("\n")
-  const run = (isNew: boolean) =>
-    spawnSync("bash", ["-c", `NEW_PACKAGE=${isNew}\n${stub}\n${gate}`], {
-      cwd: root,
-      encoding: "utf8",
-    })
-  expect(run(false).status).toBe(1)
-  expect(run(true)).toMatchObject({
+  const run = (step: string, isNew: boolean, releaseWork = false) => {
+    const gate = ci
+      .split(`- name: ${step}\n`)[1]!
+      .split("        run: |\n")[1]!
+      .split(/\n(?= {0,9}\S)/)[0]!
+      .replace(/^ {10}/gm, "")
+      .replaceAll("$" + "{{ github.base_ref }}", "main")
+      .replaceAll("$" + "{{ github.event.pull_request.number }}", "295")
+    return spawnSync(
+      "bash",
+      ["-c", `set -e\nNEW_PACKAGE=${isNew}\nRELEASE_WORK=${releaseWork}\n${stub}\n${gate}`],
+      { cwd: root, encoding: "utf8" },
+    )
+  }
+
+  const changeset = "Require changeset or version bump"
+  expect(run(changeset, false).status).toBe(1)
+  expect(run(changeset, true)).toMatchObject({
     status: 0,
     stdout: expect.stringContaining("Version bump detected"),
   })
-})
+
+  const mergeOrder = "Version bump must merge last"
+  expect(run(mergeOrder, false, true)).toMatchObject({
+    status: 0,
+    stdout: expect.stringContaining("ordering gate does not apply"),
+  })
+  expect(run(mergeOrder, true, true)).toMatchObject({
+    status: 1,
+    stdout: expect.stringContaining("#294  Pending release work"),
+  })
+  expect(run(mergeOrder, true)).toMatchObject({
+    status: 0,
+    stdout: expect.stringContaining("No other open release work"),
+  })
+}, 20_000)

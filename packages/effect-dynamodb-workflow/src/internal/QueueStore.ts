@@ -236,12 +236,17 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
                         refund: true,
                         delay: Duration.zero,
                       })
+                      return
                     } else if (attempts >= options.maxAttempts) {
                       yield* durable.settle(claim, { state: "failed", reason: "exhausted" })
                     } else {
                       const delay = yield* options.retryDelay(attempts)
                       yield* durable.settle(claim, { state: "pending", refund: false, delay })
+                      return
                     }
+                    yield* found.checkpoint.pipe(
+                      Effect.catch((error) => signalMetrics("QueueOrder", error._tag)),
+                    )
                   })
                   const worker = yield* Effect.forkDetach(Effect.interruptible(complete))
                   const left = leaseRemaining(claim.gate, yield* sampleTime, settings.skewMs)

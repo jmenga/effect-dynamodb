@@ -173,13 +173,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Does THIS PR bump a publishable package?
+          # Does THIS PR bump or introduce a publishable package?
           BUMPS=false
           for PKG_FILE in packages/effect-dynamodb/package.json packages/schema/package.json packages/effect-dynamodb-geo/package.json packages/effect-dynamodb-workflow/package.json packages/language-service/package.json; do
             [ -f "$PKG_FILE" ] || continue
             CURRENT=$(node -p "require('./$PKG_FILE').version")
-            BASE=$({ git show origin/${{ github.base_ref }}:$PKG_FILE 2>/dev/null || true; } \
-              | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{process.stdout.write(JSON.parse(d).version)}catch{process.stdout.write('')}})")
+            if ! BASE_MANIFEST=$(git show origin/${{ github.base_ref }}:$PKG_FILE 2>/dev/null); then
+              echo "New package in $PKG_FILE: $CURRENT"
+              BUMPS=true
+              continue
+            fi
+            BASE=$(printf '%s' "$BASE_MANIFEST" | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{process.stdout.write(JSON.parse(d).version)}catch{process.stdout.write('')}})")
             if [ -n "$BASE" ] && [ "$CURRENT" != "$BASE" ]; then BUMPS=true; fi
           done
 

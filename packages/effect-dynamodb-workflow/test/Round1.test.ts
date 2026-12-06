@@ -119,7 +119,7 @@ it.live("finite queue consumes eligible work behind an indefinitely pending retr
         return Effect.sync(() => readIds.push(pk)).pipe(Effect.andThen(Effect.sleep(10)))
       return Effect.void
     }
-    for (let i = 0; i < 8 && calls === 0; i++) {
+    for (let i = 0; i < 3 && calls === 0; i++) {
       yield* Lambda.scheduled(
         {},
         { getRemainingTimeInMillis: () => config.handoffReserveMs + 25 },

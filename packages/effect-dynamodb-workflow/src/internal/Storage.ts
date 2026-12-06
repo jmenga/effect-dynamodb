@@ -2,6 +2,7 @@ import { Clock, Context, Data, Duration, Effect, Fiber, Metric, Option, Schedule
 import {
   ConsumedCapacity,
   DynamoClient,
+  DynamoError,
   Expression,
   type TableConfig,
   Transaction,
@@ -11,6 +12,7 @@ import {
   type DriverError,
   type ExecutionKey,
   WorkflowConfigError,
+  type WorkflowDeadline,
   WorkflowOwnershipLost,
   WorkflowPayloadTooLarge,
   WorkflowStorageError,
@@ -47,6 +49,10 @@ type PayloadField = {
   readonly value: unknown
   readonly internal?: boolean
 }
+
+class ClaimNotSent extends Data.TaggedError("WorkflowClaimNotSent")<{
+  readonly deadline: WorkflowDeadline
+}> {}
 
 export type Owner = {
   readonly key: ExecutionKey
@@ -300,6 +306,38 @@ export const bindStorage: (
     options?: CommitOptions,
   ): Effect.Effect<boolean, DriverError> {
     const payload = options?.payload
+    // The ORM owns planning, retries and instrumentation. Gate the client's
+    // planner reads and each transaction send without replacing those paths.
+    const budget = options?.requireBudget?.pipe(
+      Effect.mapError(
+        (deadline) =>
+          new DynamoError({
+            operation: name,
+            cause: new ClaimNotSent({ deadline }),
+          }),
+      ),
+    )
+    const write = Transaction.transactWrite(items)
+    const guarded = budget
+      ? write.pipe(
+          Effect.updateService(
+            DynamoClient,
+            (client) =>
+              Object.create(client, {
+                getItem: {
+                  writable: true,
+                  value: (input: Parameters<typeof client.getItem>[0]) =>
+                    budget.pipe(Effect.andThen(() => client.getItem(input))),
+                },
+                transactWriteItems: {
+                  writable: true,
+                  value: (input: Parameters<typeof client.transactWriteItems>[0]) =>
+                    budget.pipe(Effect.andThen(() => client.transactWriteItems(input))),
+                },
+              }) as typeof client,
+          ),
+        )
+      : write
     const limit =
       payload && !payload.internal
         ? settings.payloadLimits[payloadClass[payload.entity]]
@@ -324,11 +362,15 @@ export const bindStorage: (
           })
     return validate.pipe(
       Effect.andThen(
-        Transaction.transactWrite(items).pipe(
+        guarded.pipe(
           Effect.provide(context),
           Effect.as(true),
           Effect.catch(
             Effect.fnUntraced(function* (error): Effect.fn.Return<boolean, DriverError> {
+              // A local veto never reached DynamoDB. An error from a sent
+              // transaction still goes through ordinary reconciliation.
+              if (error instanceof DynamoError && error.cause instanceof ClaimNotSent)
+                return yield* error.cause.deadline
               if (isConflict(error)) {
                 yield* signalMetrics(name, "conflict")
                 return false
@@ -545,6 +587,7 @@ export type Storage = {
 type CommitOptions = {
   readonly payload?: PayloadField
   readonly reconciled?: Effect.Effect<boolean, DriverError>
+  readonly requireBudget?: Effect.Effect<void, WorkflowDeadline> | undefined
 }
 
 type HeaderGuard = {

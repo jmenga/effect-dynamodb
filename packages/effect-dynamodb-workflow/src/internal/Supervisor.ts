@@ -206,9 +206,19 @@ export function supervisor(
       return payload
     })
     const replay = Effect.gen(function* () {
-      const loaded = yield* Effect.result(load)
-      if (loaded._tag === "Failure") return { kind: "problem", error: loaded.failure } as const
-      const payload = loaded.success
+      const loaded = yield* Effect.exit(load)
+      if (Exit.isFailure(loaded)) {
+        if (Cause.hasInterruptsOnly(loaded.cause)) {
+          return yield* Effect.failCause(
+            Cause.fromReasons(loaded.cause.reasons.filter(Cause.isInterruptReason)),
+          )
+        }
+        const error = Option.getOrElse(Cause.findErrorOption(loaded.cause), () =>
+          badWire("Replay", "Invocation", { _tag: "WireFailure" }),
+        )
+        return { kind: "problem", error } as const
+      }
+      const payload = loaded.value
       const body = Effect.withFiber((fiber) => {
         run.bodyFiber = fiber.id
         return run.deferredState.trackRun(
@@ -320,7 +330,10 @@ export function supervisor(
                   interrupted: instance.interrupted,
                 })
               } else {
-                if (exit.value.kind === "problem") return yield* exit.value.error
+                if (exit.value.kind === "problem") {
+                  yield* stopBody
+                  return yield* stop(exit.value)
+                }
                 const { result } = exit.value
                 const data = yield* registration.result
                   .encode(result)

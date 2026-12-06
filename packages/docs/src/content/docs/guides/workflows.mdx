@@ -349,7 +349,40 @@ Attempts can be exhausted before a deferred is completed. Inspect failures and e
 
 Enforce HTTP body and per-principal rate limits at callback ingress. Set per-tenant quotas for admissions, handler fan-out, concurrent queue work, and outstanding early callbacks. Alarm on callback volume, combined queue backlog and oldest due age. Restrict who can write to the hint queue and use a recurring sweep to maintain recovery independently of hint delivery.
 
-The `effect_dynamodb.workflow.open_pins` histogram samples an execution's durable pin count on acquisition, release and delivery reads. The `effect_dynamodb.workflow.delivery_backlog` histogram samples unfinished inbound and outbound jobs per terminal execution on enqueue, completion and delivery reads. A cold worker resumes these observations from persisted headers. For exact fleet totals, reconcile from the table in a separate administrative job. Process metrics report samples and can undercount transitions when a worker dies before export. The workflow events counter includes `conflict-retry`, activity `replay`, and sweep `poison` outcomes. Workflow targets in exported diagnostics are domain-separated SHA-256 digests.
+The `effect_dynamodb.workflow.open_pins` histogram samples an execution's durable pin count on acquisition, release and delivery reads. The `effect_dynamodb.workflow.delivery_backlog` histogram samples unfinished inbound and outbound jobs per terminal execution on enqueue, completion and delivery reads. A cold worker resumes these observations from persisted headers. For exact fleet totals, reconcile from the table in a separate administrative job. Process metrics report samples and can undercount transitions when a worker dies before export. The workflow events counter includes `conflict-retry`, activity `replay`, and sweep `poison` outcomes.
+
+### Trace export
+
+Backend spans use domain-separated SHA-256 digests as their `workflow.target` attributes. Effect 4.2.0 attaches the actual durable ID as `executionId` on the public `<WorkflowName>.execute`, `.poll`, `.interrupt`, and `.resume` spans. Effect derives that ID from the workflow name and idempotency key, and the attribute can correlate a trace directly with a stored execution.
+
+When your telemetry must omit durable IDs, filter `executionId` before export. This OTLP/HTTP JSON configuration uses `Effect` and `Layer` from `effect` and `OtlpSerialization` and `OtlpTracer` from `effect/observability`. Supply the collector's traces URL and an HTTP client layer such as `FetchHttpClient.layer` from `effect/http`. Install the resulting tracer alongside your workflow layer in the runtime that calls `execute` and `poll`. The filter applies to span attributes in the outgoing trace batches.
+
+```typescript region="trace-redaction" example="guide-workflow.ts"
+const redactedTraceJson = Layer.effect(
+  OtlpSerialization.OtlpSerialization,
+  OtlpSerialization.OtlpSerialization.use((json) =>
+    Effect.succeed({
+      ...json,
+      traces: (data) =>
+        json.traces({
+          resourceSpans: data.resourceSpans.map((resource) => ({
+            ...resource,
+            scopeSpans: resource.scopeSpans.map((scope) => ({
+              ...scope,
+              spans: scope.spans.map((span) => ({
+                ...span,
+                attributes: span.attributes.filter(({ key }) => key !== "executionId"),
+              })),
+            })),
+          })),
+        }),
+    }),
+  ),
+).pipe(Layer.provide(OtlpSerialization.layerJson))
+
+export const redactedWorkflowTracing = (url: string, serviceName: string) =>
+  OtlpTracer.layer({ url, resource: { serviceName } }).pipe(Layer.provide(redactedTraceJson))
+```
 
 ## Run locally
 

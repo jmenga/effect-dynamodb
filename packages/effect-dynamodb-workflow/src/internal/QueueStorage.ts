@@ -1,7 +1,7 @@
-import { Duration, Effect, Option } from "effect"
+import { Array, Duration, Effect, Fiber, Option } from "effect"
 import type { PersistedQueue } from "effect/persistence"
 import { Expression, Transaction } from "effect-dynamodb"
-import type { WorkflowDeadline } from "../Errors.js"
+import type { DriverError, WorkflowDeadline } from "../Errors.js"
 import type { Ticket } from "./Definitions.js"
 import type { Execution } from "./Execution.js"
 import { currentSource } from "./Live.js"
@@ -168,7 +168,12 @@ export function queueStorage(
     const seqKey = { queueName: key.queueName }
     const [prior] = yield* snapshot(name, itemId(key), e.QueueSequence.get(seqKey))
     const seq = yield* checkedInt((prior?.lastSequence ?? 0) + 1, "queueSequence", 1)
-    const value = { ...seqKey, lastSequence: seq, walkAfter: prior?.walkAfter }
+    const value = {
+      ...seqKey,
+      lastSequence: seq,
+      walkAfter: prior?.walkAfter,
+      walkThrough: prior?.walkThrough,
+    }
     return {
       seq,
       write: prior
@@ -303,6 +308,7 @@ export function queueStorage(
       | { readonly wall: number; readonly cutoff: number },
     sample: Effect.Success<typeof sampleTime>,
     name: string,
+    requireBudget?: Effect.Effect<void, WorkflowDeadline>,
   ) {
     const id = itemId(row)
     const base = { ...stripRevision(row), owner: undefined, leaseUntil: undefined }
@@ -364,6 +370,7 @@ export function queueStorage(
         moved ? storage.tmove(ticket, moved, at) : storage.tdelete(ticket, at),
       ],
       {
+        requireBudget,
         reconciled: read(name, row).pipe(
           Effect.map(
             ([current, actual]) =>
@@ -380,17 +387,26 @@ export function queueStorage(
     return saved
   })
 
+  const readCandidate = (order: Order) => {
+    const key = queueKey(order.queueName, order.itemId)
+    return validateQueueKey(key).pipe(Effect.andThen(read("QueueClaim", key)))
+  }
+
+  type Candidate = Effect.Success<ReturnType<typeof readCandidate>>
+
   const tryClaim = Effect.fnUntraced(function* (
     order: Order,
     maxAttempts: number,
     restore: Restore,
-    requireBudget: Effect.Effect<void, WorkflowDeadline>,
+    requireBudget?: Effect.Effect<void, WorkflowDeadline>,
+    observation?: Fiber.Fiber<Candidate, DriverError>,
   ) {
     const name = "QueueClaim"
     const key = queueKey(order.queueName, order.itemId)
     const id = itemId(key)
-    yield* validateQueueKey(key)
-    const [row, ticket] = yield* restore(read(name, key))
+    const [row, ticket] = yield* restore(
+      observation ? Fiber.join(observation) : readCandidate(order),
+    )
     if (
       !row ||
       row.incarnation !== order.incarnation ||
@@ -404,7 +420,7 @@ export function queueStorage(
     yield* checkTicket(row, ticket)
     const sample = yield* sampleTime
     if (!eligible(row, ticket, sample.wall)) return false
-    yield* requireBudget
+    if (requireBudget) yield* requireBudget
     const cutoff =
       row.state === "processing" ? sample.wall - settings.skewMs : pendingCutoff(row, sample.wall)
     if (row.attempts >= maxAttempts) {
@@ -415,6 +431,7 @@ export function queueStorage(
         { wall: sample.wall, cutoff },
         sample,
         "QueueExhausted",
+        requireBudget,
       )
       return saved ? false : undefined
     }
@@ -468,6 +485,7 @@ export function queueStorage(
         storage.tmove(ticket, recovery, sample.wall),
       ],
       {
+        requireBudget,
         reconciled: Effect.gen(function* () {
           const [current, actual] = yield* read(name, key)
           const margin = yield* claimMargin(claim, storage, name)
@@ -492,12 +510,15 @@ export function queueStorage(
     const sequenceKey = { queueName }
     const readProgress = snapshot(name, lane, e.QueueSequence.get(sequenceKey))
     let [progress] = requireBudget ? yield* restore(readProgress) : []
-    const after = progress?.walkAfter
+    if (requireBudget && !progress) return
 
-    const saveProgress = Effect.fnUntraced(function* (walkAfter: number | undefined) {
-      if (!progress || progress.walkAfter === walkAfter) return
+    const saveProgress = Effect.fnUntraced(function* (after?: number, through?: number) {
+      const walkAfter = after === through ? undefined : after
+      const walkThrough = walkAfter === undefined ? undefined : through
+      if (!progress || (progress.walkAfter === walkAfter && progress.walkThrough === walkThrough))
+        return
       const revision = progress.revision + 1
-      const value = { queueName, lastSequence: progress.lastSequence, walkAfter }
+      const value = { queueName, lastSequence: progress.lastSequence, walkAfter, walkThrough }
       const saved = yield* operation(
         name,
         lane,
@@ -508,7 +529,10 @@ export function queueStorage(
           {
             reconciled: readProgress.pipe(
               Effect.map(
-                ([current]) => current?.revision === revision && current.walkAfter === walkAfter,
+                ([current]) =>
+                  current?.revision === revision &&
+                  current.walkAfter === walkAfter &&
+                  current.walkThrough === walkThrough,
               ),
             ),
           },
@@ -519,32 +543,85 @@ export function queueStorage(
       progress = saved ? { ...value, revision } : undefined
     })
 
-    let position: string | undefined
-    do {
-      const ordered = e.QueueOrder.primary(sequenceKey).consistentRead().limit(32)
-      let query = after === undefined ? ordered : ordered.where((t, op) => op.gt(t.seq, after))
-      if (position) query = query.startFrom(position)
-      const page = yield* restore(operation(name, lane, storage.read(name, lane, query.fetch())))
-      for (const order of page.items) {
-        yield* restore(Effect.void)
-        const id = itemId(order)
-        const result = yield* operation(
-          "QueueClaim",
-          id,
-          conflicts(
+    const walk = Effect.fnUntraced(function* (after: number, through?: number) {
+      const visit = Effect.fnUntraced(function* (
+        orders: readonly Order[],
+        observations: readonly Fiber.Fiber<Candidate, DriverError>[] = [],
+      ) {
+        for (const [index, order] of orders.entries()) {
+          yield* restore(Effect.void)
+          let observation = observations[index]
+          const id = itemId(order)
+          const result = yield* operation(
             "QueueClaim",
             id,
-            tryClaim(order, maxAttempts, restore, requireBudget ?? Effect.void),
-          ),
-        )
-        if (result) return result
-        yield* saveProgress(order.seq)
-      }
-      const next = Option.getOrUndefined(page.cursor)
-      if (next !== undefined && next === position) return yield* badWire(name, name)
-      position = next
-    } while (position !== undefined)
-    yield* saveProgress(undefined)
+            conflicts(
+              "QueueClaim",
+              id,
+              Effect.suspend(() => {
+                const attempt = tryClaim(order, maxAttempts, restore, requireBudget, observation)
+                observation = undefined
+                return attempt
+              }),
+            ),
+          )
+          const checkpoint = saveProgress(order.seq, through)
+          // Advance on terminal settlement. A refunded claim keeps its place in line.
+          if (result) return { ...result, checkpoint }
+          yield* checkpoint
+        }
+      })
+
+      let position: string | undefined
+      do {
+        const ordered = e.QueueOrder.primary(sequenceKey).consistentRead().limit(32)
+        let query =
+          through === undefined
+            ? ordered
+            : ordered.where((t, op) => op.between(t.seq, after + 1, through))
+        if (position) query = query.startFrom(position)
+        const page = yield* restore(operation(name, lane, storage.read(name, lane, query.fetch())))
+        if (requireBudget) {
+          // Overlap a small batch of strong reads. Decisions still follow
+          // queue order, and a losing claim replans from a new snapshot.
+          for (const orders of Array.chunksOf(page.items, 4)) {
+            yield* requireBudget
+            const observations = yield* Effect.forEach(orders, (order) =>
+              Effect.forkScoped(
+                restore(operation("QueueOrder", itemId(order), readCandidate(order))),
+              ),
+            )
+            const result = yield* visit(orders, observations).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  for (const fiber of observations) fiber.interruptUnsafe()
+                }),
+              ),
+            )
+            if (result) return result
+          }
+        } else {
+          const result = yield* visit(page.items)
+          if (result) return result
+        }
+        const next = Option.getOrUndefined(page.cursor)
+        if (next !== undefined && next === position) return yield* badWire(name, name)
+        position = next
+      } while (position !== undefined)
+      yield* saveProgress()
+    })
+
+    if (!progress) return yield* walk(0)
+    const { lastSequence, walkAfter, walkThrough } = progress
+    const savedThrough = walkThrough ?? lastSequence
+    const after =
+      walkAfter !== undefined && walkAfter < savedThrough && savedThrough <= lastSequence
+        ? walkAfter
+        : 0
+    const result = yield* walk(after, after === 0 ? lastSequence : savedThrough)
+    if (result || after === 0) return result
+    // Revisit the earlier rows and include offers seen in this take's snapshot.
+    return yield* walk(0, lastSequence)
   })
 
   const renew = Effect.fnUntraced(function* (claim: Claim) {

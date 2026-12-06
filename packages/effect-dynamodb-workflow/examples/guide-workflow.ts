@@ -5,6 +5,7 @@
 import { argv } from "node:process"
 import { pathToFileURL } from "node:url"
 import { Config, ConfigProvider, Console, Data, Effect, Layer, ManagedRuntime, Option, Schedule, Schema } from "effect"
+import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { DynamoClient, Table } from "effect-dynamodb"
 import {
@@ -137,6 +138,33 @@ const runWorker = Effect.scoped(
     yield* DurableQueue.makeWorker(Index, indexFile)
   }),
 )
+// #endregion
+
+// #region trace-redaction
+const redactedTraceJson = Layer.effect(
+  OtlpSerialization.OtlpSerialization,
+  OtlpSerialization.OtlpSerialization.use((json) =>
+    Effect.succeed({
+      ...json,
+      traces: (data) =>
+        json.traces({
+          resourceSpans: data.resourceSpans.map((resource) => ({
+            ...resource,
+            scopeSpans: resource.scopeSpans.map((scope) => ({
+              ...scope,
+              spans: scope.spans.map((span) => ({
+                ...span,
+                attributes: span.attributes.filter(({ key }) => key !== "executionId"),
+              })),
+            })),
+          })),
+        }),
+    }),
+  ),
+).pipe(Layer.provide(OtlpSerialization.layerJson))
+
+export const redactedWorkflowTracing = (url: string, serviceName: string) =>
+  OtlpTracer.layer({ url, resource: { serviceName } }).pipe(Layer.provide(redactedTraceJson))
 // #endregion
 
 class ExampleTimeout extends Data.TaggedError("ExampleTimeout") {}

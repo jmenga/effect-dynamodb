@@ -295,6 +295,7 @@ export function definitions(shards: number, external?: { readonly threshold: num
         revision: integer,
         lastSequence: integer,
         walkAfter: optional(integer),
+        walkThrough: optional(integer),
       }),
       primaryKey: {
         pk: { field: "pk", composite: ["queueName"] },

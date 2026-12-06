@@ -422,6 +422,7 @@ export function execution(storage: Storage) {
               storage.tmove(current, recovery, now),
             ],
             {
+              requireBudget,
               reconciled: readRun("Claim", key).pipe(
                 Effect.flatMap(([actual, due]) =>
                   wallMillis.pipe(
