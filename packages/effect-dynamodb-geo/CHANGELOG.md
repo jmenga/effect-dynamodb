@@ -1,5 +1,7 @@
 # @effect-dynamodb/geo
 
+## 1.49.0
+
 ## 1.48.0
 
 ### Minor Changes
