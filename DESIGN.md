@@ -210,7 +210,7 @@ The Entity reads the `immutable` flag from the configured model's attributes and
 
 ### Field Names `Object.prototype` Holds, and the Caller's Objects (#239)
 
-**The library requires `effect@4.1.3`. Under it, a field whose name is also an `Object.prototype` member (`toString`, `constructor`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`, `__proto__` …) is read from a payload only when it is the payload's own property. Given through a prototype (`Object.create`), a class getter or a proxy without own-key traps, it is not seen: an optional field is left out, and a required one fails with `Missing key`. On Effect 4.1.2 it was read.** Effect's struct parser decides this (`requiresOwnProperty`), at any depth; every other declared name it reads where the payload holds it or answers `in` for it. The library hands the parser each payload as given, but on four paths, where it adds to the payload first and hands the parser a copy made exactly as 1.40.0 made it (the same construct, reading the same properties as often, in the same order): a write filling a decoding default an index key needs (`{ ...payload, ...defaults }`: `put`, `create`, `upsert`, a transaction's or a batch's put, a time-series `put`, and an `append` whose `.remove()` names such a field), an aggregate's stamped dates (`{ ...object, ...stamps }` at each object stamped), an aggregate's `create` fetching ids (a copy of the whole input's own enumerable properties, the fetched items and renamed lists put into it), and a `GeoIndex`'s `put` and `enrich` (`{ ...input, cells }`). A spread copies own properties alone, so on those paths an input given by `Object.create`, a class with getters or a proxy loses its fields there, as on 1.40.0. `test/connected.copy-paths.test.ts` and geo's `connected.inherited-shapes.test.ts` hold each to 1.40.0 on Effect 4.1.3 under counting getters, getters that throw on a second read, a proxy recording its traps in order, a proxy whose `has` trap throws, and an object inheriting each name the library fills from a throwing getter, at every depth.
+**The library requires `effect@4.1.3` from 1.41.0, and `effect@4.2.0` from 1.48.0. Under either, a field whose name is also an `Object.prototype` member (`toString`, `constructor`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`, `__proto__` …) is read from a payload only when it is the payload's own property. Given through a prototype (`Object.create`), a class getter or a proxy without own-key traps, it is not seen: an optional field is left out, and a required one fails with `Missing key`. On Effect 4.1.2 it was read.** Effect's struct parser decides this (`requiresOwnProperty`), at any depth; every other declared name it reads where the payload holds it or answers `in` for it. The library hands the parser each payload as given, but on four paths, where it adds to the payload first and hands the parser a copy made exactly as 1.40.0 made it (the same construct, reading the same properties as often, in the same order): a write filling a decoding default an index key needs (`{ ...payload, ...defaults }`: `put`, `create`, `upsert`, a transaction's or a batch's put, a time-series `put`, and an `append` whose `.remove()` names such a field), an aggregate's stamped dates (`{ ...object, ...stamps }` at each object stamped), an aggregate's `create` fetching ids (a copy of the whole input's own enumerable properties, the fetched items and renamed lists put into it), and a `GeoIndex`'s `put` and `enrich` (`{ ...input, cells }`). A spread copies own properties alone, so on those paths an input given by `Object.create`, a class with getters or a proxy loses its fields there, as on 1.40.0. `test/connected.copy-paths.test.ts` and geo's `connected.inherited-shapes.test.ts` hold each to 1.40.0 on Effect 4.1.3 under counting getters, getters that throw on a second read, a proxy recording its traps in order, a proxy whose `has` trap throws, and an object inheriting each name the library fills from a throwing getter, at every depth.
 
 A declared own getter that throws while the parser reads it is a defect, as it was on 1.40.0. Where the library asks whether a payload gives a name before filling it (a default, a date) and the payload answers for it by inheritance with a getter that throws, the write fails with a `ValidationError` saying so, as reading such a name fails on every other path (1.40.0 died with a defect there).
 
@@ -6538,12 +6538,75 @@ holding one it's inside, which marshalling follows until the stack runs out (an 
 `finishingInstances` looks through the marshalled output for a cookie's marker and a
 zone's. It writes the expiry of each of Effect's cookies (by prototype) as ISO text,
 where a `Date` marshals to an empty map, finding the cookie by descriptors and calling
-no getter; and a named zone's map as Effect 4.1.2 held it (below), decided on the map
-marshalling made. It touches nothing else. A typed cookie reads the text back as the `Date`
+no getter; a named zone's map as Effect 4.1.2 held it (below), decided on the map
+marshalling made; and a jar's map with its cookies keyed by name, as Effect 4.1 held them
+("A jar's cookies on any Effect", below), decided on that map after its cookies are
+finished. It touches nothing else. A typed cookie reads the text back as the `Date`
 (`cookieOptions`). Cookies are held to the write-back check like every kind but a
 date, comparing an expiry as the marshaller writes it (`optionsWriteAs`), so a cookie
 1.39.0 wrote with an expiry (an empty map), one holding properties of its own inside
 it, and a jar keyed other than by its cookies' names stay the map.
+
+**A jar's cookies on any Effect (1.48.0).** Effect 4.2 changed a cookie jar. Its `cookies`
+became a list, in the order each cookie was last set, where 4.1 held a record keyed by
+name; and a jar now keeps two cookies of one name set for another domain or path, where
+4.1 kept the last. Every release up to 1.47.0 stored a jar on 4.1 as that record, the map
+of its cookies keyed by name. 1.47.0 allowed `^4.1.3`, so on 4.2 it stored a list. Since
+1.48.0 a jar is stored as 4.1 held it, whichever Effect is installed: one rule
+(`jarEntriesWritten`, `jarValuesWritten` in `internal/StoredForm.ts`) applied, as the
+zone rule is, to the entries each write obtained: the map marshalling made
+(`finishingInstances`, after the cookies inside are given their expiry, found through the
+list where the source holds them), a packed value (`written`, `libraryMap`) and the
+write-back check (`writtenProperties`, `asWrittenAgain`). The cookies are keyed in the
+order DynamoDB Local hands a map back (`inStoredOrder`) in a packed value; a native map is
+unordered. So a jar written on either Effect stores, compares and packs the same, and an
+equality condition or filter on it matches rows earlier releases wrote on 4.1, except a jar
+in which a cookie was set again: 4.2 moves that cookie to the end of the list, so where two
+names share a bucket its packed bytes order them otherwise than 4.1 did (a named limit; the
+value read back is the same). A jar that stays the map (a 1.39.0 cookie with a lost expiry,
+above) isn't a jar to Effect 4.2's `Cookies` functions, which read the list, so a
+transformation over it (`Schema.RecordFromCookies`) fails to read it (a named limit).
+A transformation over a jar (`Schema.RecordFromCookies`) reads the jar rebuilt: an
+aggregate's tolerant leaf decodes what's stored through `readingInstances` of its codec
+(`EntitySchemas.ts`), since the leaf hides the codec from the read schema's own wrap. That
+holds for every look-alike kind beneath such a transformation, not only a jar: a
+transformation over a `Duration`, a `BigDecimal` or a zone on an aggregate is handed the
+instance, where up to 1.47 it was handed the stored map, as entities have been since 1.41.
+A caller's value on `create` / `update` is still classified by the codec as declared
+(`decodeGiven`), so a write keeps what it kept (`AggregateTolerantInstances.test.ts`). A jar 4.1
+couldn't hold (`cookiesByName` refuses it: two cookies of one name, a name that isn't a
+string, or `__proto__`, which a stored map can't key) keeps 4.2's list, the one form
+that holds it. A read takes either form (`rebuildCookies`): a list stored by 1.47.0 on
+4.2 reads back as the jar it is and is written keyed by name the next time its item is;
+until then an equality condition or filter on that attribute doesn't match it. No
+`rekey` rewrites it. An aggregate's update compares jars in the stored form
+(`deepEqual`), so setting the same cookies in another order writes nothing. A jar's key
+text is printed as 4.1 printed it (`printedAsStored`, in `KeyComposer.serializeWith`),
+so 1.39.0's rows keyed by one are found where they were. The text follows the jar's own
+order, which isn't always 4.1's: 4.2 moves a cookie set again to the end of the list, where
+4.1 kept its place, so such a jar composes another key than 4.1 did (a named limit: a cookie
+is refused as a key composite on every write, `EDD-9128`, so only a read by such a key
+misses). A read hands a jar's cookies back in the order its stored map comes back, as on
+4.1, which may not be the order they were set in; every comparison the library makes of a
+jar (`deepEqual`, `sameValue`, the write-back check, `attributeValueEquals`) is by name. Pinned by `test/CookieJarForm.test.ts`, with the 1.39.0 and 1.40.0
+fixtures of the cookie and look-alike tests unchanged.
+
+**Effect's codec text, which the library doesn't rewrite (1.48.0).** Effect 4.2's
+`Schema.NumberFromString` and `Schema.FiniteFromString` encode `-0` as `"-0"`, where 4.1
+encoded `"0"`. The attribute holds what Effect's codec writes, as with the zone codecs, so
+`-0` written on 4.2 is stored as `"-0"`; the keys composed from it are the library's own
+numeric key text, and don't move (`Kept139.test.ts` and its connected twin compare the
+attribute with 4.2's text and everything else with the 1.39.0 fixture). A key composite whose
+encoded value holds the codec inside it (`Schema.Array(Schema.NumberFromString)`) composes
+from that text, so `[-0]` keys under `-0` on 4.2 and `0` on 4.1 (a named limit). The same
+holds for Effect's other codec changes the library passes through: `StringFromBase64`,
+`StringFromBase64Url` and `StringFromHex` refuse an unpaired surrogate (4.1 stored U+FFFD),
+`StringFromUriComponent` fails where it died, a date string is parsed as 4.2 parses it
+(`"0000"` is the year 0, not 2000; `"2024-1-15"` is UTC, not local time; a trailing `UTC`
+is read, not refused), and
+`Schema.toCodecIso(Schema.Cookies)` encodes a list where 4.1 encoded a record, so rows that
+codec wrote on 4.1 don't decode on 4.2. Each is Effect's, and documented in the upgrading
+guide.
 
 **What an untyped position doesn't keep (1.41.0, `EDD-9161`).** At a position no schema
 types (`Schema.Unknown`, `Schema.Any`, `Schema.ObjectKeyword` from 1.42.2, at any depth,

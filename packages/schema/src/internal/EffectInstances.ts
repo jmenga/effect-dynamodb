@@ -38,6 +38,7 @@ import {
   HOST_MARKER as HOST,
   IP_INTERFACE_MARKER as IP_INTERFACE,
   IP_NETWORK_MARKER as IP_NETWORK,
+  jarValuesWritten,
   NET_ADDRESS_MARKER as NET_ADDRESS,
   SEMVER_MARKER as SEMVER,
   SEMVER_RANGE_MARKER as SEMVER_RANGE,
@@ -369,10 +370,21 @@ const rebuildCookie = (value: unknown): Cookies.Cookie | undefined => {
   return Object.assign(Object.create(COOKIE_PROTO), fields) as Cookies.Cookie
 }
 
+/**
+ * A jar from its cookies as stored: keyed by name, as every release stored a jar on Effect 4.1 and
+ * stores one Effect 4.1 could hold, or a list, as 1.47.0 stored one on Effect 4.2 and this release
+ * stores one holding two cookies of a name ({@link jarValuesWritten}).
+ */
 const rebuildCookies = (value: unknown): Cookies.Cookies | undefined => {
-  if (!markedBy(value, COOKIES) || !isMap(value.cookies)) return undefined
+  if (!markedBy(value, COOKIES)) return undefined
+  const storedCookies: ReadonlyArray<unknown> | undefined = Array.isArray(value.cookies)
+    ? value.cookies
+    : isMap(value.cookies)
+      ? Object.values(value.cookies)
+      : undefined
+  if (storedCookies === undefined) return undefined
   const cookies: Array<Cookies.Cookie> = []
-  for (const stored of Object.values(value.cookies)) {
+  for (const stored of storedCookies) {
     const cookie = rebuildCookie(stored)
     if (cookie === undefined) return undefined
     cookies.push(cookie)
@@ -554,8 +566,9 @@ const REBUILDS: { readonly [K in InstanceKind]: (value: unknown) => unknown } = 
 }
 
 /**
- * What a native write stores of an object: its enumerable properties, its prototype's included, and
- * a named zone's holding `resolvedId` as 4.1.2 held them ({@link zoneEntriesWritten}).
+ * What a native write stores of an object: its enumerable properties, its prototype's included, a
+ * named zone's holding `resolvedId` as 4.1.2 held them ({@link zoneEntriesWritten}), and a jar's
+ * cookies keyed by name as 4.1 held them ({@link jarValuesWritten}).
  */
 const writtenProperties = (value: object): ReadonlyArray<readonly [string, unknown]> => {
   const properties: Array<readonly [string, unknown]> = []
@@ -563,27 +576,34 @@ const writtenProperties = (value: object): ReadonlyArray<readonly [string, unkno
     const property = (value as StoredMap)[key]
     if (property !== undefined && typeof property !== "function") properties.push([key, property])
   }
-  return zoneEntriesWritten(
-    properties,
-    ZONE_MARKER in value,
-    (property) => property,
-    (name) => name,
+  return jarValuesWritten(
+    zoneEntriesWritten(
+      properties,
+      ZONE_MARKER in value,
+      (property) => property,
+      (name) => name,
+    ),
+    COOKIES in value,
   )
 }
 
 /**
  * A stored map as a write stores it again: a named zone's holding `resolvedId` as 4.1.2 held it
- * ({@link zoneEntriesWritten}), anything else as it is.
+ * ({@link zoneEntriesWritten}), a jar's holding its cookies as a list keyed by name as 4.1 held them
+ * ({@link jarValuesWritten}), anything else as it is.
  */
 const asWrittenAgain = (kind: InstanceKind, value: StoredMap): StoredMap => {
-  if (kind !== "TimeZone") return value
+  if (kind !== "TimeZone" && kind !== "Cookies") return value
   const entries = Object.entries(value)
-  const written = zoneEntriesWritten(
-    entries,
-    true,
-    (entry) => entry,
-    (name) => name,
-  )
+  const written =
+    kind === "TimeZone"
+      ? zoneEntriesWritten(
+          entries,
+          true,
+          (entry) => entry,
+          (name) => name,
+        )
+      : jarValuesWritten(entries, true)
   return written === entries ? value : (Object.fromEntries(written) as StoredMap)
 }
 
@@ -711,9 +731,10 @@ const EXACT: { readonly [K in InstanceKind]: boolean } = {
  *
  * The instance carries every stored property its rebuild made no use of ({@link carrying}), so
  * writing it again stores what was read. Where it still wouldn't (a property the rebuild dropped
- * from inside the map), the value isn't rebuilt, and stays the map it always was. A named zone's
- * map holding `resolvedId` is the exception, and the one: it's read as the zone it names, and
- * written as 4.1.2 held it ({@link asWrittenAgain}).
+ * from inside the map), the value isn't rebuilt, and stays the map it always was. Two maps are the
+ * exceptions, and the only ones ({@link asWrittenAgain}): a named zone's holding `resolvedId` is read
+ * as the zone it names, and written as 4.1.2 held it; a jar's holding its cookies as a list (1.47.0
+ * on Effect 4.2) is read as the jar, and written keyed by name, as 4.1 held it, where it can be.
  */
 export const rebuildStored = (kind: InstanceKind, value: unknown): unknown => {
   const rebuilt = REBUILDS[kind](value)

@@ -24,7 +24,7 @@ import { judgeObjectKeyText } from "./internal/ObjectKeyText.js"
 // a caller's payload is (`given`), so a member every object inherits is no value (#239).
 import { given, PROTO_ENTRY, setOwn } from "./internal/OwnNames.js"
 import { MAX_SHARD_COUNT, ShardSourceError, shardMarker, shardOf } from "./internal/Shards.js"
-import { zonesAsStored } from "./internal/StoredForm.js"
+import { printedAsStored } from "./internal/StoredForm.js"
 import {
   concatBytes,
   interleave,
@@ -807,8 +807,9 @@ const serializeWith = (
   }
   // Native Date
   if (value instanceof Date) return value.toISOString()
-  // A named zone's text names it as 4.1.2 did, whichever Effect is installed
-  return String(zonesAsStored(value))
+  // A named zone's text names it as 4.1.2 did, and a jar's prints it as 4.1 did, whichever Effect is
+  // installed
+  return String(printedAsStored(value))
 }
 
 /**

@@ -53,8 +53,28 @@ export const fixture = JSON.parse(
 }
 
 /** A value as the fixture's generator wrote it: JSON, a bigint as its digits and `n`. */
+/**
+ * A value as the fixture's generator printed it, on Effect 4.1: a bigint as `5n`, and a `Result`'s
+ * success under `value`. Effect 4.2's `toJSON` prints it under `success`, the name of the property
+ * that holds it; the value, and what's stored of it, are the same.
+ */
 export const json = (value: unknown) =>
-  JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? `${v}n` : v))
+  JSON.stringify(value, (_key, v) => {
+    if (typeof v === "bigint") return `${v}n`
+    const printed = v as {
+      readonly _id?: unknown
+      readonly _tag?: unknown
+      readonly success?: unknown
+    }
+    return typeof v === "object" &&
+      v !== null &&
+      printed._id === "Result" &&
+      printed._tag === "Success" &&
+      Object.keys(v).length === 3 &&
+      Object.hasOwn(v, "success")
+      ? { _id: printed._id, _tag: printed._tag, value: printed.success }
+      : v
+  })
 
 // The fixture's definitions: they must stay what its generator declared.
 export const schema = DynamoSchema.make({ name: "hydrate", version: 1 })

@@ -105,7 +105,12 @@ import {
   storedBelowFields,
 } from "@effect-dynamodb/schema/internal/SchemaAccessors.js"
 import { refuseAggregateKeyInTableKey } from "@effect-dynamodb/schema/internal/SharedKeyAttribute.js"
-import { isZoneInstance, zoneEntriesWritten } from "@effect-dynamodb/schema/internal/StoredForm.js"
+import {
+  isJarInstance,
+  isZoneInstance,
+  jarValuesWritten,
+  zoneEntriesWritten,
+} from "@effect-dynamodb/schema/internal/StoredForm.js"
 import { givenZoneReading } from "@effect-dynamodb/schema/internal/ZoneKeyText.js"
 import * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
 import {
@@ -1702,7 +1707,8 @@ export const entityEdgeEncodedComposites = (
  * - A `Date` or `DateTime` by its instant (and a zoned `DateTime` by its zone too); bytes by their
  *   bytes; a `Redacted` by the value it holds.
  * - A set (and a `HashSet`) by its members, a map (and a `HashMap`) by its entries, whatever their
- *   order; an `Option` by its value; an array (and a `Chunk`) by its elements in order.
+ *   order; an `Option` by its value; an array (and a `Chunk`) by its elements in order; a cookie
+ *   jar by its cookies keyed by name, as it's stored.
  * - Anything else by its prototype and its own fields (a field holding `undefined`, which DynamoDB
  *   can't store, as no field), so a class instance is one only with one of its class.
  *
@@ -1764,6 +1770,12 @@ const sameValue = (a: unknown, b: unknown): boolean => {
   if (Chunk.isChunk(a) || Chunk.isChunk(b)) {
     if (!Chunk.isChunk(a) || !Chunk.isChunk(b)) return false
     return sameValue(Chunk.toReadonlyArray(a), Chunk.toReadonlyArray(b))
+  }
+  // A jar by what's stored of it, its cookies keyed by name (`jarStored`): a read hands its cookies
+  // back in the order the stored map comes back, not the order they were set in.
+  if (isJarInstance(a) || isJarInstance(b)) {
+    if (!isJarInstance(a) || !isJarInstance(b)) return false
+    return sameValue(jarStored(a), jarStored(b))
   }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
@@ -6996,6 +7008,15 @@ const deepEqual = (a: unknown, b: unknown): boolean => {
     )
   }
 
+  // A jar compares as it's stored: its cookies keyed by name, as Effect 4.1 held them
+  // (`jarValuesWritten`). Effect 4.2 holds them as a list in the order each was last set, so a jar
+  // read back (in the order DynamoDB hands its map back) and the same jar given would differ by order
+  // alone, and an update that sets the jar already stored would write it again.
+  if (isJarInstance(a) || isJarInstance(b)) {
+    if (!isJarInstance(a) || !isJarInstance(b)) return false
+    return deepEqual(jarStored(a), jarStored(b))
+  }
+
   const aObj = a as Record<string, unknown>
   const bObj = b as Record<string, unknown>
   // A decimal's cached normalized form holds itself, and isn't stored: compared, it never ended.
@@ -7018,6 +7039,18 @@ const zoneStored = (zone: object): ReadonlyArray<readonly [string, unknown]> => 
     (value) => value,
     (name) => name,
   )
+}
+
+/** What a write stores of a jar: its enumerable properties, its cookies as `jarValuesWritten` gives them. */
+const jarStored = (jar: object): Record<string, unknown> => {
+  const entries: Array<readonly [string, unknown]> = []
+  for (const key in jar) {
+    const value = (jar as Record<string, unknown>)[key]
+    if (value !== undefined && typeof value !== "function") entries.push([key, value])
+  }
+  const stored: Record<string, unknown> = Object.create(null)
+  for (const [key, value] of jarValuesWritten(entries, true)) stored[key] = value
+  return stored
 }
 
 const deepEqualGroups = (a: TransactionGroup, b: TransactionGroup): boolean =>

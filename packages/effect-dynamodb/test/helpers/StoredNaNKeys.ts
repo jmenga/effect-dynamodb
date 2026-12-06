@@ -85,6 +85,30 @@ const world = (position: keyof typeof positions, escapeKeys: boolean, kind: Kind
   return { Rows, MainTable }
 }
 
+/**
+ * A scenario's steps as this Effect writes them. Effect 4.2's `Schema.NumberFromString` encodes `-0`
+ * as `"-0"`, where Effect 4.1, which published 1.39.0's fixture was captured on, encoded `"0"`. The
+ * attribute holds the codec's text, which the library stores as Effect's codec writes it (as it does a
+ * zone codec's); the keys are the library's own text for `-0`, unchanged, and every path finds the
+ * row by them as 1.39.0 did. So only that attribute's text moves, in every row a step leaves.
+ */
+const asWrittenHere = (
+  steps: ReadonlyArray<Step>,
+  kind: Kind,
+  value: number | bigint,
+): ReadonlyArray<Step> => {
+  if (kind !== "NumberFromString" || !Object.is(value, -0)) return steps
+  const text = Schema.encodeSync(Schema.NumberFromString)(-0)
+  return steps.map((step) => ({
+    ...step,
+    rows: step.rows.map((row) =>
+      (row as { readonly level?: { readonly S?: string } }).level?.S === "0"
+        ? { ...row, level: { S: text } }
+        : row,
+    ),
+  }))
+}
+
 /** Every key-taking path, in the order the fixture was captured in. */
 const stepsOf = (db: any, value: unknown): ReadonlyArray<StepOf> => {
   const rows = db.entities.Rows
@@ -262,9 +286,10 @@ export const storedNaNKeySuite = (open: OpenTable) => {
             // 1.39.0 wrote the row, found it by its key on every path, and took it away again.
             expect(expected.every((step) => "ok" in step.outcome)).toBe(true)
             expect(expected.find((step) => step.step === "put")!.rows).toHaveLength(1)
+            const here = asWrittenHere(expected, kind, value)
             const steps = yield* replay(open, position, false, kind, value)
-            for (const [i, step] of steps.entries()) expect(step, step.step).toEqual(expected[i])
-            expect(steps).toEqual(expected)
+            for (const [i, step] of steps.entries()) expect(step, step.step).toEqual(here[i])
+            expect(steps).toEqual(here)
           }),
       )
     }
