@@ -1,0 +1,169 @@
+---
+title: Workflows
+description: Run durable Effect workflows on DynamoDB with scheduled recovery and optional event-driven delivery.
+---
+
+Install `@effect-dynamodb/workflow` with the matching release of `effect-dynamodb` and Effect 4.2. The package provides the backend for Effect's `Workflow`, `Activity`, `DurableDeferred`, `DurableClock`, and `DurableQueue` APIs. Import `DynamoWorkflow`, `WorkflowDriver`, and `Lambda` from `@effect-dynamodb/workflow` in your application.
+
+## Provision and configure
+
+Create a dedicated table from `Table.definition(store.table)`. It uses string keys `pk` and `sk`. The logical `byDue` GSI is physically named `workflowDue`, with string keys `duePk` and `dueSk` and projection `ALL`. Provision Streams with `NEW_AND_OLD_IMAGES` when using the Streams adapter. Provision a recurring trigger for scheduled sweeps even when using Streams and SQS. Becoming due does not generate a new stream event.
+
+Use one writer region and the same shard and slice layout on every worker. Set `skewMs` to bound clock skew between any pair of writers and keep `renewMs + 2 * skewMs < leaseMs`. Configure invocation slices and handoff reserve for your runtime budget. The local binding below uses dummy credentials. In deployment, use your region and workload credentials.
+
+```typescript region="bindings" example="guide-workflow.ts"
+const store = DynamoWorkflow.makeStore()
+const client = Layer.unwrap(
+  Config.String("DYNAMODB_ENDPOINT").pipe(
+    Config.withDefault("http://localhost:8000"),
+    Effect.map((endpoint) =>
+      DynamoClient.layer({
+        endpoint,
+        region: "us-east-1",
+        credentials: { accessKeyId: "local", secretAccessKey: "local" },
+      }),
+    ),
+  ),
+)
+const backend = store.layer({
+  routes: { Import: { current: "2", supported: ["1", "2"] } },
+  leaseMs: 45_000,
+  renewMs: 10_000,
+  skewMs: 2_000,
+}).pipe(Layer.provide(Layer.merge(client, store.table.layer({ name: tableName }))))
+```
+
+## Define and register
+
+The workflow's idempotency key determines its execution ID. The first accepted start fixes the payload and handler revision. Register each supported revision during rollout and drain old work before removing its handler. Change the revision when replay branches, activity or timer names, retry policy, or codecs change. Keep callback and result codecs compatible for clients of the same public workflow name.
+
+```typescript region="workflow" example="guide-workflow.ts"
+const Import = Workflow.make("Import", {
+  payload: { key: Schema.String },
+  success: Schema.String,
+  error: Schema.String,
+  idempotencyKey: ({ key }) => key,
+})
+const Approval = DurableDeferred.make("approved", { success: Schema.Boolean })
+const Index = DurableQueue.make({
+  name: "Index",
+  payload: { key: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ key }) => key,
+})
+```
+
+After a crash, the engine starts the pinned handler from the beginning and replays recorded exits. Activities have **at-least-once execution semantics**. A call can succeed externally and be retried if its result was never recorded. Pass the stable `Activity.idempotencyKey` to a downstream API that stores deduplication state durably. Use `includeAttempt: true` when different logical retry attempts should have distinct keys. The example's `importFile` is an in-process stand-in for that external API.
+
+Scheduled activity retry and positive durable sleeps persist deadlines. Replaying a completed activity skips its call. Keep names unique within their durable key spaces and reserve `Activity.retry/`, `DurableClock/`, and `DurableQueue/` for Effect's generated names.
+
+```typescript region="handler" example="guide-workflow.ts"
+const runImport = ({ key }: { readonly key: string }) =>
+  Effect.gen(function* () {
+    const approved = yield* DurableDeferred.await(Approval)
+    if (!approved) return "rejected"
+
+    const result = yield* Activity.make({
+      name: "import-file",
+      success: Schema.String,
+      error: Schema.String,
+      execute: Effect.gen(function* () {
+        const requestKey = yield* Activity.idempotencyKey("import-file")
+        return yield* importFile(key, requestKey)
+      }),
+    }).pipe(Activity.retry({ times: 2, schedule: Schedule.spaced("1 second") }))
+
+    yield* DurableClock.sleep({ name: "before-index", duration: "20 millis" })
+    const indexed = yield* DurableQueue.process(Index, { key })
+    return `${result} (${indexed})`
+  })
+
+const handlers = Layer.merge(
+  Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("1")),
+  Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("2")),
+)
+const live = Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
+  Layer.provideMerge(backend),
+)
+```
+
+## Start, complete callbacks, and poll
+
+Use discard mode to submit and return the execution ID immediately after admission. Pass a deferred token to the application that will complete the callback. Authenticate and authorize that request in your application. A token identifies the execution and deferred but provides no authentication. Complete it with a compatible deferred definition. The first eligible completion wins, including callbacks received before Start.
+
+```typescript region="admission" example="guide-workflow.ts"
+const submit = (key: string) =>
+  Effect.gen(function* () {
+    const executionId = yield* Import.execute({ key }, { discard: true })
+    const token = DurableDeferred.tokenFromExecutionId(Approval, {
+      workflow: Import,
+      executionId,
+    })
+    return { executionId, token }
+  })
+
+const approve = (token: DurableDeferred.Token) =>
+  DurableDeferred.succeed(Approval, { token, value: true })
+```
+
+Call `Import.poll(executionId)` to inspect an execution. It returns a suspension or a complete result when available, and `None` for missing, running, or forgotten executions. An escaping fault can reappear as a defect when reading the result. A failure-suspended workflow requires explicit resume or interruption. Cooperative interrupt can run fenced finalization, and normal completion can win the race. Unsafe interruption revokes ownership and allows a worker to settle without replaying the handler.
+
+## Drive work in Lambda or a long-running process
+
+Wrap the adapters in a managed runtime. The scheduled adapter drives work directly. The Streams adapter can drive eligible due-work images inline or forward hints through a supplied `Dispatcher`. A dispatcher is application-provided. The SQS adapter accepts versioned hints and drives them. Enable partial batch responses on both batch mappings. Budget enough time for handoff before the invocation deadline.
+
+```typescript region="lambda" example="guide-workflow.ts"
+const runtime = ManagedRuntime.make(live)
+export const scheduled = (event: unknown, context: Deadline) =>
+  runtime.runPromise(Lambda.scheduled(event, context))
+export const streams = (event: StreamsEvent, context: Deadline) =>
+  runtime.runPromise(Lambda.streams(event, context))
+export const sqs = (event: SqsEvent, context: Deadline) =>
+  runtime.runPromise(Lambda.sqs(event, context))
+```
+
+Scheduled events can run against cold runtimes. There is no need for worker memory from the previous invocation.
+
+```typescript region="cold-sweep" example="guide-workflow.ts"
+const worker = ManagedRuntime.make(live)
+const result = await worker.runPromise(
+  Lambda.scheduled({}, { getRemainingTimeInMillis: () => 15_000 }, {
+    maxPages: 40,
+    maxClaims: 32,
+  }).pipe(Effect.andThen(Import.poll(executionId))),
+).finally(() => worker.dispose())
+```
+
+A long-running process can instead fork the recurring driver in its worker scope. The driver and queue worker should be interrupted on shutdown and given time for handoff. Expired leases make abandoned work claimable again.
+
+```typescript region="worker" example="guide-workflow.ts"
+const runWorker = Effect.scoped(
+  Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    yield* driver.run().pipe(Effect.forkScoped)
+    yield* DurableQueue.makeWorker(Index, indexFile)
+  }),
+)
+```
+
+## Durable queues
+
+A workflow calls `DurableQueue.process` and suspends until the queue handler completes its deferred. Use `DynamoWorkflow.queueConsumer` to register a finite consumer for Lambda or `DurableQueue.makeWorker` for long-running consumers. Both use the factory supplied by the workflow backend. A crash between callback completion and queue acknowledgement can repeat the handler. Apply idempotency to its external operations as well.
+
+Attempts can be exhausted before a deferred is completed. Inspect failures and explicitly call `driver.redrive(queueName, itemId)` to reopen a failed item at the tail. Use `PersistedQueue.PersistedQueueStore.cleanup` to clean settled items according to your retention policy. Workflow-owned deduplication evidence is protected while the source execution is retained.
+
+## Operating limits
+
+- Recovery requires recurring sweeps, available DynamoDB, compatible registered handlers, and enough throughput to drain work. Timers have no hard latency SLA.
+- One hot execution, a heavily shared child's pin count, or one queue's sequence can contend. Distinct workflows can form dependency cycles. A finite Lambda slice cannot finish arbitrarily long uninterruptible work.
+- DynamoDB item and transaction limits apply. Optional `DynamoWorkflow.makeStore({ external: { threshold: 65_536 } })` requires a versioned BlobStore such as the S3 layer from `effect-dynamodb/blob/s3`. Use its BlobGc integration. Align pointer-capable readers, bucket, and keys across the fleet before enabling offload. Blob availability is required to hydrate offloaded data.
+- Optional `retentionMs` enables collection after delivery and pin release. A forgotten execution ID cannot be reused. Forgotten markers and callbacks for IDs that never start consume permanent storage. Application-managed names, counters, and absolute deadlines are bounded.
+
+## Run locally
+
+Start DynamoDB Local, build the core package, and run the example from the workspace root. It creates its own table and deletes it when finished.
+
+```sh
+pnpm --filter effect-dynamodb build
+DYNAMODB_ENDPOINT=http://localhost:8000 npx tsx packages/effect-dynamodb-workflow/examples/guide-workflow.ts
+```

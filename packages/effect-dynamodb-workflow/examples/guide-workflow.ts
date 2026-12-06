@@ -1,0 +1,191 @@
+/**
+ * From the workspace root, after building core:
+ * DYNAMODB_ENDPOINT=http://localhost:8000 npx tsx packages/effect-dynamodb-workflow/examples/guide-workflow.ts
+ */
+import { Config, Console, Data, Effect, Layer, ManagedRuntime, Schedule, Schema } from "effect"
+import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
+import { DynamoClient, Table } from "effect-dynamodb"
+import {
+  type Deadline,
+  DynamoWorkflow,
+  Lambda,
+  type SqsEvent,
+  type StreamsEvent,
+  WorkflowDriver,
+} from "../src/index.js"
+
+const tableName = `workflow-guide-${crypto.randomUUID()}`
+
+// #region bindings
+const store = DynamoWorkflow.makeStore()
+const client = Layer.unwrap(
+  Config.String("DYNAMODB_ENDPOINT").pipe(
+    Config.withDefault("http://localhost:8000"),
+    Effect.map((endpoint) =>
+      DynamoClient.layer({
+        endpoint,
+        region: "us-east-1",
+        credentials: { accessKeyId: "local", secretAccessKey: "local" },
+      }),
+    ),
+  ),
+)
+const backend = store.layer({
+  routes: { Import: { current: "2", supported: ["1", "2"] } },
+  leaseMs: 45_000,
+  renewMs: 10_000,
+  skewMs: 2_000,
+}).pipe(Layer.provide(Layer.merge(client, store.table.layer({ name: tableName }))))
+// #endregion
+
+// #region workflow
+const Import = Workflow.make("Import", {
+  payload: { key: Schema.String },
+  success: Schema.String,
+  error: Schema.String,
+  idempotencyKey: ({ key }) => key,
+})
+const Approval = DurableDeferred.make("approved", { success: Schema.Boolean })
+const Index = DurableQueue.make({
+  name: "Index",
+  payload: { key: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ key }) => key,
+})
+// #endregion
+
+// The guide's external service stand-in is idempotent in this process. A real
+// service must persist the key and result outside the workflow worker.
+const applied = new Map<string, string>()
+const importFile = (key: string, requestKey: string) =>
+  Effect.sync(() => {
+    const result = applied.get(requestKey) ?? `imported:${key}`
+    applied.set(requestKey, result)
+    return result
+  })
+const indexFile = ({ key }: { readonly key: string }) => Effect.succeed(`indexed:${key}`)
+
+// #region handler
+const runImport = ({ key }: { readonly key: string }) =>
+  Effect.gen(function* () {
+    const approved = yield* DurableDeferred.await(Approval)
+    if (!approved) return "rejected"
+
+    const result = yield* Activity.make({
+      name: "import-file",
+      success: Schema.String,
+      error: Schema.String,
+      execute: Effect.gen(function* () {
+        const requestKey = yield* Activity.idempotencyKey("import-file")
+        return yield* importFile(key, requestKey)
+      }),
+    }).pipe(Activity.retry({ times: 2, schedule: Schedule.spaced("1 second") }))
+
+    yield* DurableClock.sleep({ name: "before-index", duration: "20 millis" })
+    const indexed = yield* DurableQueue.process(Index, { key })
+    return `${result} (${indexed})`
+  })
+
+const handlers = Layer.merge(
+  Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("1")),
+  Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("2")),
+)
+const live = Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
+  Layer.provideMerge(backend),
+)
+// #endregion
+
+// #region admission
+const submit = (key: string) =>
+  Effect.gen(function* () {
+    const executionId = yield* Import.execute({ key }, { discard: true })
+    const token = DurableDeferred.tokenFromExecutionId(Approval, {
+      workflow: Import,
+      executionId,
+    })
+    return { executionId, token }
+  })
+
+const approve = (token: DurableDeferred.Token) =>
+  DurableDeferred.succeed(Approval, { token, value: true })
+// #endregion
+
+// #region lambda
+const runtime = ManagedRuntime.make(live)
+export const scheduled = (event: unknown, context: Deadline) =>
+  runtime.runPromise(Lambda.scheduled(event, context))
+export const streams = (event: StreamsEvent, context: Deadline) =>
+  runtime.runPromise(Lambda.streams(event, context))
+export const sqs = (event: SqsEvent, context: Deadline) =>
+  runtime.runPromise(Lambda.sqs(event, context))
+// #endregion
+
+// #region worker
+const runWorker = Effect.scoped(
+  Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    yield* driver.run().pipe(Effect.forkScoped)
+    yield* DurableQueue.makeWorker(Index, indexFile)
+  }),
+)
+// #endregion
+
+class ExampleTimeout extends Data.TaggedError("ExampleTimeout") {}
+
+const provision = Effect.gen(function* () {
+  const db = yield* DynamoClient
+  yield* db.createTable({
+    TableName: tableName,
+    BillingMode: "PAY_PER_REQUEST",
+    ...Table.definition(store.table),
+    StreamSpecification: { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
+  })
+  return db
+})
+
+type Services = Layer.Success<typeof live>
+
+const withRuntime = <A, E>(
+  effect: Effect.Effect<A, E, Services>,
+) => {
+  const worker = ManagedRuntime.make(live)
+  return worker.runPromise(effect).finally(() => worker.dispose())
+}
+
+const provisioning = ManagedRuntime.make(client)
+try {
+  const db = await provisioning.runPromise(provision)
+  try {
+    const { executionId, token } = await withRuntime(submit("report.csv"))
+    await withRuntime(approve(token))
+    for (let pass = 0; pass < 20; pass++) {
+      // #region cold-sweep
+      const worker = ManagedRuntime.make(live)
+      const result = await worker.runPromise(
+        Lambda.scheduled({}, { getRemainingTimeInMillis: () => 15_000 }, {
+          maxPages: 40,
+          maxClaims: 32,
+        }).pipe(Effect.andThen(Import.poll(executionId))),
+      ).finally(() => worker.dispose())
+      // #endregion
+      if (result._tag === "Some" && result.value._tag === "Complete") {
+        const value = await Effect.runPromise(result.value.exit)
+        if (value !== "imported:report.csv (indexed:report.csv)") {
+          throw new ExampleTimeout()
+        }
+        await Effect.runPromise(Console.log(value))
+        break
+      }
+      if (pass === 19) throw new ExampleTimeout()
+      await Effect.runPromise(Effect.sleep("150 millis"))
+    }
+  } finally {
+    await Effect.runPromise(db.deleteTable({ TableName: tableName }))
+  }
+} finally {
+  await runtime.dispose()
+  await provisioning.dispose()
+}
+
+// Use runtime.runPromise(runWorker) in a long-running worker.
+export { runWorker }

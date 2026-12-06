@@ -8,16 +8,14 @@
  *   pnpm --filter @effect-dynamodb/doctest test:connected
  */
 
-import { execSync } from "node:child_process"
-import { readdirSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { execFileSync } from "node:child_process"
 import { Config, Effect } from "effect"
 import { describe, it } from "vitest"
+import { examples } from "./examples.js"
 
 const ENDPOINT = Effect.runSync(
   Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8000")),
 )
-const EXAMPLES_DIR = resolve(import.meta.dirname, "../../effect-dynamodb/examples")
 
 // Skip all tests if DynamoDB Local is not available
 let dynamoAvailable = false
@@ -32,20 +30,14 @@ try {
 
 const describeConnected = dynamoAvailable ? describe : describe.skip
 
-// Discover all example files (exclude _walkthrough.ts which has different structure)
-const exampleFiles = readdirSync(EXAMPLES_DIR)
-  .filter((f) => f.endsWith(".ts") && !f.startsWith("_"))
-  .sort()
-
 describeConnected("Example runtime execution", () => {
-  for (const file of exampleFiles) {
-    it(`examples/${file} runs successfully`, () => {
-      const filePath = join(EXAMPLES_DIR, file)
+  for (const { name, cwd, file, path } of examples) {
+    it(`${name}/examples/${file} runs successfully`, () => {
       // Inherit parent env naturally — DYNAMODB_ENDPOINT (if set) flows through;
       // otherwise the child resolves its own Config.withDefault.
-      execSync(`npx tsx ${filePath}`, {
+      execFileSync("npx", ["tsx", path], {
         timeout: 30_000,
-        cwd: resolve(EXAMPLES_DIR, ".."),
+        cwd,
         stdio: "pipe",
       })
     })

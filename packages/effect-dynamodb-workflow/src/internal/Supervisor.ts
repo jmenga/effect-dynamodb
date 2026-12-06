@@ -284,39 +284,41 @@ export function supervisor(
               yield* stopBody
               return yield* stop(yield* Deferred.await(run.stop))
             }
-            if (Exit.isFailure(exit)) {
-              if (Cause.hasInterruptsOnly(exit.cause)) {
-                yield* execution.pause(owner, recovery)
-                return "yielded" as const
-              }
-              const data = yield* encodeExit(Exit.failCause(exit.cause), "RunResult", {
-                die: defectCodec,
-                fail: registration.error,
-              })
-              yield* execution.finish(key, recovery, "fault", data, {
-                owner,
-                interrupted: instance.interrupted,
-              })
-            } else {
-              if (exit.value.kind === "problem") return yield* exit.value.error
-              const { result } = exit.value
-              const data = yield* registration.result
-                .encode(result)
-                .pipe(Effect.flatMap((value) => jsonValue(value, "RunResult")))
-              if (result._tag === "Suspended") {
-                yield* execution.pause(owner, recovery, { failed: result.failed === true, data })
-              } else {
-                yield* execution.finish(key, recovery, "complete", data, {
+            return yield* Effect.gen(function* () {
+              if (Exit.isFailure(exit)) {
+                if (Cause.hasInterruptsOnly(exit.cause)) {
+                  yield* execution.pause(owner, recovery)
+                  return "yielded" as const
+                }
+                const data = yield* encodeExit(Exit.failCause(exit.cause), "RunResult", {
+                  die: defectCodec,
+                  fail: registration.error,
+                })
+                yield* execution.finish(key, recovery, "fault", data, {
                   owner,
                   interrupted: instance.interrupted,
                 })
+              } else {
+                if (exit.value.kind === "problem") return yield* exit.value.error
+                const { result } = exit.value
+                const data = yield* registration.result
+                  .encode(result)
+                  .pipe(Effect.flatMap((value) => jsonValue(value, "RunResult")))
+                if (result._tag === "Suspended") {
+                  yield* execution.pause(owner, recovery, { failed: result.failed === true, data })
+                } else {
+                  yield* execution.finish(key, recovery, "complete", data, {
+                    owner,
+                    interrupted: instance.interrupted,
+                  })
+                }
               }
-            }
-            yield* results.published(key)
-            return "advanced" as const
-          }).pipe(
-            Effect.catchTag("WorkflowPayloadTooLarge", (error) => stop({ kind: "block", error })),
-          ),
+              yield* results.published(key)
+              return "advanced" as const
+            }).pipe(
+              Effect.catchTag("WorkflowPayloadTooLarge", (error) => stop({ kind: "block", error })),
+            )
+          }),
         ).pipe(Effect.ensuring(cleanup))
       }),
     )

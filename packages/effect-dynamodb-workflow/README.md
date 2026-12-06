@@ -1,21 +1,30 @@
 # @effect-dynamodb/workflow
 
-Durable Effect workflows backed by DynamoDB. This package uses Effect 4.2 and
-the matching release of `effect-dynamodb`.
+A DynamoDB backend for Effect 4.2 workflows, activities, durable timers,
+callbacks, and queues. Install it with the matching release of
+`effect-dynamodb`.
 
-`DynamoWorkflow.makeStore()` defines the table and its due-work index.
-Provision the table from its definition, then supply its physical name through
-`store.table.layer({ name })`. Build the engine with `store.layer({ routes })`
-and install the workflow registrations before running a worker. Use
-`DynamoWorkflow.forRevision` to register handlers for draining revisions.
+```sh
+pnpm add @effect-dynamodb/workflow effect-dynamodb effect@^4.2.0
+```
 
-Fork `WorkflowDriver.run()` in your worker's scope, or call `sweep()` on a
-recurring trigger. A dispatcher can send hints to reduce latency. The sweep
-recovers durable work when hints are lost. Activities that call external
-systems should use an idempotency key.
+Create a dedicated table from `Table.definition(DynamoWorkflow.makeStore().table)`.
+Supply its name to `store.table.layer({ name })`, configure revision routes in
+`store.layer({ routes })`, and register handlers with `Workflow.toLayer`.
+Keep pinned revisions available while older executions drain.
 
-Keep durable names unique within each workflow. Reserve the `Activity.retry/`,
-`DurableClock/`, and `DurableQueue/` prefixes for Effect's generated names.
+Run `WorkflowDriver.run()` in a scoped worker or invoke `Lambda.scheduled`
+on a recurring trigger. Streams with `NEW_AND_OLD_IMAGES` and SQS can deliver
+hints to reduce latency. Scheduled sweeps recover dropped hints and clocks
+that become due. Use `DynamoWorkflow.queueConsumer` for bounded queue workers
+or Effect's `DurableQueue.makeWorker` for long-running workers.
 
-Engine infrastructure failures surface as defects through Effect's workflow
-API. Driver and management operations expose typed errors.
+Deploy writers in one region with bounded clock skew. Activities and queue
+handlers may repeat after process death. Use stable idempotency keys and a
+durable downstream deduplication mechanism for external effects. Optional
+versioned blob storage supports larger payloads. Workflow retention leaves a
+permanent marker for forgotten execution IDs.
+
+See the [workflow guide](https://jmenga.github.io/effect-dynamodb/guides/workflows/)
+for provisioning, configuration, Lambda wiring, and the runnable DynamoDB
+Local example.

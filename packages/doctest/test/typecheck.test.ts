@@ -3,16 +3,15 @@
  */
 
 import { execSync } from "node:child_process"
-import { resolve } from "node:path"
 import { describe, expect, it } from "vitest"
 
-const CORE_DIR = resolve(import.meta.dirname, "../../effect-dynamodb")
+import { examplePackages } from "./examples.js"
 
 describe("Example type-checking", () => {
-  it("all examples type-check via tsconfig.examples.json", () => {
+  it.each(examplePackages)("$name examples type-check", ({ cwd }) => {
     try {
       execSync("npx tsc --noEmit -p tsconfig.examples.json", {
-        cwd: CORE_DIR,
+        cwd,
         timeout: 120_000,
         stdio: "pipe",
       })
