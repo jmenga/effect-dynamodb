@@ -27,7 +27,7 @@ import { describe, expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import { workId } from "../src/internal/Protocol.js"
 import { describeConnected, fixture } from "./helpers/Connected.js"
-import { layout, lostReply, puts, reachable, timings } from "./helpers/ConnectedClient.js"
+import { layout, lostReply, puts, requireService, timings } from "./helpers/ConnectedClient.js"
 import { frozenAt } from "./helpers/ControlledClock.js"
 import { Job, routes } from "./helpers/WorkerWorkflows.js"
 
@@ -38,7 +38,12 @@ const config = Effect.runSync(
     secretAccessKey: Config.String("S3_SECRET_ACCESS_KEY").pipe(Config.withDefault("minioadmin")),
   }),
 )
-const describeBlobs = (await reachable(config.endpoint)) ? describeConnected : describe.skip
+const describeBlobs = (await requireService(
+  "MinIO",
+  new URL("/minio/health/live", config.endpoint).href,
+))
+  ? describeConnected
+  : describe.skip
 class BucketRequestFailed extends Data.TaggedError("BucketRequestFailed")<{
   readonly cause: unknown
 }> {}

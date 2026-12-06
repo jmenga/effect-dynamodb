@@ -9,28 +9,32 @@ Install `@effect-dynamodb/workflow` with the matching release of `effect-dynamod
 
 Create a dedicated table from `Table.definition(store.table)`. It uses string keys `pk` and `sk`. The logical `byDue` GSI is physically named `workflowDue`, with string keys `duePk` and `dueSk` and projection `ALL`. Provision Streams with `NEW_AND_OLD_IMAGES` when using the Streams adapter. Provision a recurring trigger for scheduled sweeps even when using Streams and SQS. Becoming due does not generate a new stream event.
 
-Use one writer region and the same shard and slice layout on every worker. Set `skewMs` to bound clock skew between any pair of writers and keep `renewMs + 2 * skewMs < leaseMs`. Configure invocation slices and handoff reserve for your runtime budget. The local binding below uses dummy credentials. In deployment, use your region and workload credentials.
+Use one writer region and the same shard and slice layout on every worker. Set `skewMs` to bound clock skew between any pair of writers and keep `renewMs + 2 * skewMs < leaseMs`. Configure invocation slices and handoff reserve for your runtime budget. When changing the skew setting, deploy readers that understand persisted queue deadlines first. New queue readers honor both the writer's persisted due time and their own safe cutoff. Set `WORKFLOW_TABLE_NAME` to the provisioned table for Lambda. The example uses dummy credentials when `DYNAMODB_ENDPOINT` points to Local. Set `AWS_REGION` for deployment and let the SDK use workload credentials.
 
 ```typescript region="bindings" example="guide-workflow.ts"
 const store = DynamoWorkflow.makeStore()
+const localClient = (endpoint: string) =>
+  DynamoClient.layer({
+    endpoint,
+    region: "us-east-1",
+    credentials: { accessKeyId: "local", secretAccessKey: "local" },
+  })
 const client = Layer.unwrap(
-  Config.String("DYNAMODB_ENDPOINT").pipe(
-    Config.withDefault("http://localhost:8000"),
+  Config.option(Config.String("DYNAMODB_ENDPOINT")).pipe(
     Effect.map((endpoint) =>
-      DynamoClient.layer({
-        endpoint,
-        region: "us-east-1",
-        credentials: { accessKeyId: "local", secretAccessKey: "local" },
+      Option.isSome(endpoint) ? localClient(endpoint.value) : DynamoClient.layerConfig({
+        region: Config.String("AWS_REGION").pipe(Config.withDefault("us-east-1")),
       }),
     ),
   ),
 )
-const backend = store.layer({
-  routes: { Import: { current: "2", supported: ["1", "2"] } },
-  leaseMs: 45_000,
-  renewMs: 10_000,
-  skewMs: 2_000,
-}).pipe(Layer.provide(Layer.merge(client, store.table.layer({ name: tableName }))))
+const backend = (tableName: string, database = client) =>
+  store.layer({
+    routes: { Import: { current: "2", supported: ["1", "2"] } },
+    leaseMs: 45_000,
+    renewMs: 10_000,
+    skewMs: 2_000,
+  }).pipe(Layer.provide(Layer.merge(database, store.table.layer({ name: tableName }))))
 ```
 
 ## Define and register
@@ -82,14 +86,15 @@ const handlers = Layer.merge(
   Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("1")),
   Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("2")),
 )
-const live = Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
-  Layer.provideMerge(backend),
-)
+const live = (tableName: string, database = client) =>
+  Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
+    Layer.provideMerge(backend(tableName, database)),
+  )
 ```
 
 ## Start, complete callbacks, and poll
 
-Use discard mode to submit and return the execution ID immediately after admission. Pass a deferred token to the application that will complete the callback. Authenticate and authorize that request in your application. A token identifies the execution and deferred but provides no authentication. Complete it with a compatible deferred definition. The first eligible completion wins, including callbacks received before Start.
+Use discard mode to submit and return the execution ID immediately after admission. Pass a deferred token to the application that will complete the callback. Tokens are unsigned, deterministic routing identifiers that a caller can construct. Treat them as public identifiers and authorize the exact workflow, execution, and deferred tuple for an authenticated caller. For delegated callbacks, wrap the token in an application-signed, expiring, audience-bound envelope and verify the signature, expiration, audience, and authorized tuple before completing it. Apply the matching deferred codec. The first eligible completion wins, including callbacks received before Start.
 
 ```typescript region="admission" example="guide-workflow.ts"
 const submit = (key: string) =>
@@ -110,10 +115,14 @@ Call `Import.poll(executionId)` to inspect an execution. It returns a suspension
 
 ## Drive work in Lambda or a long-running process
 
-Wrap the adapters in a managed runtime. The scheduled adapter drives work directly. The Streams adapter can drive eligible due-work images inline or forward hints through a supplied `Dispatcher`. A dispatcher is application-provided. The SQS adapter accepts versioned hints and drives them. Enable partial batch responses on both batch mappings. Budget enough time for handoff before the invocation deadline.
+Keep a module-owned managed runtime bound to the configured table so warm invocations can reuse it. The scheduled adapter drives work directly. The Streams adapter can drive eligible due-work images inline or forward hints through a supplied `Dispatcher`. A dispatcher is application-provided. The SQS adapter accepts versioned hints and drives them. Enable partial batch responses on both batch mappings. Budget enough time for handoff before the invocation deadline.
 
 ```typescript region="lambda" example="guide-workflow.ts"
-const runtime = ManagedRuntime.make(live)
+const runtime = ManagedRuntime.make(
+  Layer.unwrap(
+    Config.NonEmptyString("WORKFLOW_TABLE_NAME").pipe(Effect.map((name) => live(name))),
+  ).pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv()))),
+)
 export const scheduled = (event: unknown, context: Deadline) =>
   runtime.runPromise(Lambda.scheduled(event, context))
 export const streams = (event: StreamsEvent, context: Deadline) =>
@@ -125,7 +134,7 @@ export const sqs = (event: SqsEvent, context: Deadline) =>
 Scheduled events can run against cold runtimes. There is no need for worker memory from the previous invocation.
 
 ```typescript region="cold-sweep" example="guide-workflow.ts"
-const worker = ManagedRuntime.make(live)
+const worker = ManagedRuntime.make(local)
 const result = await worker.runPromise(
   Lambda.scheduled({}, { getRemainingTimeInMillis: () => 15_000 }, {
     maxPages: 40,
@@ -146,6 +155,185 @@ const runWorker = Effect.scoped(
 )
 ```
 
+### Batch retries and quarantine
+
+Use separate dead-letter queues for the SQS source and the Streams on-failure destination. Tune the retry limits and timeouts to your recovery targets. The following CloudFormation properties use a standard SQS hint queue, a 30-second Lambda timeout, and an existing workflow table and Lambda functions.
+
+```yaml
+Resources:
+  SqsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+  HintsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SqsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+  StreamsFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+  HintsMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt HintsQueue.Arn
+      FunctionName: !Ref HintsFunction
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]
+  StreamsMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt WorkflowTable.StreamArn
+      FunctionName: !Ref StreamsFunction
+      StartingPosition: TRIM_HORIZON
+      BatchSize: 100
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      MaximumRetryAttempts: 5
+      MaximumRecordAgeInSeconds: 3600
+      BisectBatchOnFunctionError: true
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt StreamsFailureQueue.Arn
+```
+
+Use a FIFO dead-letter queue with a FIFO source. Give the Streams mapping's role `sqs:SendMessage` on its failure queue. An SQS Streams destination receives failure metadata that identifies the affected range. Use the recurring sweep to recover durable work independently. [SQS event-source settings](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html), [Streams failure destinations](https://docs.aws.amazon.com/lambda/latest/dg/services-dynamodb-errors.html)
+
+Alarm on partial-batch failures using a custom metric for nonempty `batchItemFailures` responses. Also alarm on Lambda errors, Streams `IteratorAge`, and `ApproximateNumberOfMessagesVisible` above zero on both quarantine queues. Alert on source queue depth and age, workflow due age, and the workflow sweep's `poison` outcome. A poison sweep ticket stays in the table for investigation. Correlate its digest with candidate keys in a restricted repair tool. [SQS CloudWatch metrics](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html)
+
+The adapters accept AWS-managed event structures and cap each batch at 10,000 records. The SQS adapter checks each body against a 4 KiB UTF-8 limit before JSON parsing. If you expose a direct invocation endpoint, authenticate it and limit the serialized request body at the ingress before parsing the event envelope.
+
+### Runtime and deployment permissions
+
+Use a dedicated workflow table and bucket. Apply each IAM policy statement set to the role described below. The ARNs are examples for account `123456789012`, region `us-east-1`, table `workflows`, and the `workflow/` object prefix. Replace them with your exact resources. Assign the public callback endpoint an application identity that can invoke only the trusted callback service.
+
+**Workflow workers and sweepers.** Grant these table item operations and queries. DynamoDB authorizes transactional requests through their component item actions. [DynamoDB transaction IAM](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"],
+      "Resource": "arn:aws:dynamodb:us-east-1:123456789012:table/workflows"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "dynamodb:Query",
+      "Resource": [
+        "arn:aws:dynamodb:us-east-1:123456789012:table/workflows",
+        "arn:aws:dynamodb:us-east-1:123456789012:table/workflows/index/workflowDue"
+      ]
+    }
+  ]
+}
+```
+
+**Lambda event sources.** Attach only the compatible statements for each function. The Streams mapping uses the deployed stream ARN. `ListStreams` requires `Resource: "*"`. Scope the other stream actions to the deployed stream ARN. An encrypted SQS source may also need `kms:Decrypt` on its queue key. Grant CloudWatch logging permissions for the function's log group separately. [DynamoDB action resource scopes](https://docs.aws.amazon.com/service-authorization/latest/reference/list_dynamodb.html), [SQS event-source role](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html)
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator"],
+      "Resource": "arn:aws:dynamodb:us-east-1:123456789012:table/workflows/stream/2026-01-01T00:00:00.000"
+    },
+    { "Effect": "Allow", "Action": "dynamodb:ListStreams", "Resource": "*" },
+    {
+      "Effect": "Allow",
+      "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+      "Resource": "arn:aws:sqs:us-east-1:123456789012:workflow-hints"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "sqs:SendMessage",
+      "Resource": "arn:aws:sqs:us-east-1:123456789012:workflow-streams-failures"
+    }
+  ]
+}
+```
+
+**Dispatcher.** Give the sender only the following queue permission. Use SQS-managed encryption with this statement. For a customer-managed queue key, grant the sender the required KMS permissions on that key separately.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "sqs:SendMessage",
+    "Resource": "arn:aws:sqs:us-east-1:123456789012:workflow-hints"
+  }]
+}
+```
+
+**Blob runtime.** Use `prefix: "workflow/"` and SSE-KMS where appropriate. Give the runtime version-specific reads, uploads and multipart aborts. Write and multipart permissions use the object ARN. Allow the key in both IAM and the key policy. This example delegates all object deletion to GC, including collection of versions left when immediate rollback cannot delete them. [S3 API permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObjectVersion", "s3:PutObject", "s3:AbortMultipartUpload"],
+      "Resource": "arn:aws:s3:::workflow-blobs-123456789012/workflow/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
+      "Resource": "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555",
+      "Condition": { "StringEquals": { "kms:ViaService": "s3.us-east-1.amazonaws.com" } }
+    }
+  ]
+}
+```
+
+**Blob GC.** Use a separate service role for inventory, marking, and version deletion. Grant its DynamoDB checker only the read actions required by its chosen BlobGc traversal, scoped to the workflow table. Enable CloudTrail S3 data events for the dedicated bucket and alarm on unexpected version deletions.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucketVersions",
+      "Resource": "arn:aws:s3:::workflow-blobs-123456789012",
+      "Condition": { "StringLike": { "s3:prefix": "workflow/*" } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObjectVersion", "s3:GetObjectVersionTagging", "s3:PutObjectVersionTagging", "s3:DeleteObjectVersion"],
+      "Resource": "arn:aws:s3:::workflow-blobs-123456789012/workflow/*"
+    }
+  ]
+}
+```
+
+**Infrastructure deployment.** Use a separate role to provision the table, index, and stream and enforce versioning on the dedicated blob bucket. Make the deployment reject any bucket whose versioning status is other than `Enabled`.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["dynamodb:CreateTable", "dynamodb:DescribeTable", "dynamodb:UpdateTable"],
+      "Resource": "arn:aws:dynamodb:us-east-1:123456789012:table/workflows"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetBucketVersioning", "s3:PutBucketVersioning"],
+      "Resource": "arn:aws:s3:::workflow-blobs-123456789012"
+    }
+  ]
+}
+```
+
+
 ## Durable queues
 
 A workflow calls `DurableQueue.process` and suspends until the queue handler completes its deferred. Use `DynamoWorkflow.queueConsumer` to register a finite consumer for Lambda or `DurableQueue.makeWorker` for long-running consumers. Both use the factory supplied by the workflow backend. A crash between callback completion and queue acknowledgement can repeat the handler. Apply idempotency to its external operations as well.
@@ -156,12 +344,16 @@ Attempts can be exhausted before a deferred is completed. Inspect failures and e
 
 - Recovery requires recurring sweeps, available DynamoDB, compatible registered handlers, and enough throughput to drain work. Timers have no hard latency SLA.
 - One hot execution, a heavily shared child's pin count, or one queue's sequence can contend. Distinct workflows can form dependency cycles. A finite Lambda slice cannot finish arbitrarily long uninterruptible work.
-- DynamoDB item and transaction limits apply. Optional `DynamoWorkflow.makeStore({ external: { threshold: 65_536 } })` requires a versioned BlobStore such as the S3 layer from `effect-dynamodb/blob/s3`. Use its BlobGc integration. Align pointer-capable readers, bucket, and keys across the fleet before enabling offload. Blob availability is required to hydrate offloaded data.
+- DynamoDB item and transaction limits apply. Optional `DynamoWorkflow.makeStore({ external: { threshold: 65_536 } })` requires a versioned BlobStore such as the S3 layer from `effect-dynamodb/blob/s3`. Use its BlobGc integration. Align pointer-capable readers, bucket, and keys across the fleet before enabling offload. Blob availability is required to hydrate offloaded data. Configure `store.layer({ routes, payloadLimits })` to set maximum UTF-8 bytes of each JSON wire payload before packing or upload. With offload enabled, `invocation`, `result`, and `activity` default to 1 MiB each, and `deferred` and `queue` default to 256 KiB each. Inline-only stores apply configured limits and defer DynamoDB item-size enforcement to the service. Choose positive integer byte limits based on request memory, latency, and cost. Refusals report `WorkflowPayloadTooLarge`. An oversized owner activity or result write parks the execution for repair or explicit resume.
 - Optional `retentionMs` enables collection after delivery and pin release. A forgotten execution ID cannot be reused. Forgotten markers and callbacks for IDs that never start consume permanent storage. Application-managed names, counters, and absolute deadlines are bounded.
+
+Enforce HTTP body and per-principal rate limits at callback ingress. Set per-tenant quotas for admissions, handler fan-out, concurrent queue work, and outstanding early callbacks. Alarm on callback volume, combined queue backlog and oldest due age. Restrict who can write to the hint queue and use a recurring sweep to maintain recovery independently of hint delivery.
+
+The `effect_dynamodb.workflow.open_pins` histogram samples an execution's durable pin count on acquisition, release and delivery reads. The `effect_dynamodb.workflow.delivery_backlog` histogram samples unfinished inbound and outbound jobs per terminal execution on enqueue, completion and delivery reads. A cold worker resumes these observations from persisted headers. For exact fleet totals, reconcile from the table in a separate administrative job. Process metrics report samples and can undercount transitions when a worker dies before export. The workflow events counter includes `conflict-retry`, activity `replay`, and sweep `poison` outcomes. Workflow targets in exported diagnostics are domain-separated SHA-256 digests.
 
 ## Run locally
 
-Start DynamoDB Local, build the core package, and run the example from the workspace root. It creates its own table and deletes it when finished.
+Start DynamoDB Local, build the core package, and run the example from the workspace root. The CLI creates its own table and deletes it when finished. Importing the handler module leaves provisioning to the deployment.
 
 ```sh
 pnpm --filter effect-dynamodb build

@@ -112,13 +112,21 @@ describeConnected("Persisted queue on DynamoDB", () => {
           const newReturn = yield* Deferred.make<void>()
           const stale = yield* Deferred.make<Exit.Exit<void>>()
           let calls = 0
-          let firstClaim = false
+          const renewStarted = yield* Deferred.make<void>()
+          const releaseRenewal = yield* Deferred.make<void>()
+          let firstOwner: string | undefined
           env.faults.hook = (edge, request) => {
             const current = puts(request, "QueueItem")[0]
             if (current?.state?.S !== "processing" || current.claimEpoch?.N !== "1")
               return Effect.void
-            if (edge === "after") firstClaim = true
-            return edge === "before" && firstClaim ? Effect.never : Effect.void
+            const claiming = request.TransactItems?.some(({ ConditionCheck }) =>
+              ConditionCheck?.Key?.pk?.S?.includes("Wf1QueueOrder"),
+            )
+            if (edge === "after" && claiming) firstOwner = current.owner?.S
+            if (edge !== "before" || claiming || current.owner?.S !== firstOwner) return Effect.void
+            return Deferred.succeed(renewStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseRenewal)),
+            )
           }
 
           // Stall the watchdog independently of wall time and renewal. This
@@ -154,9 +162,21 @@ describeConnected("Persisted queue on DynamoDB", () => {
               }),
             { concurrency: 2 },
           ).pipe(Effect.provideService(Clock.Clock, stalled), Effect.forkScoped)
-          yield* Deferred.await(first)
+          yield* Effect.addFinalizer(() =>
+            Effect.all(
+              [
+                Deferred.succeed(releaseRenewal, undefined),
+                Deferred.succeed(oldReturn, undefined),
+                Deferred.succeed(newReturn, undefined),
+              ],
+              { discard: true },
+            ),
+          )
+          yield* Deferred.await(first).pipe(Effect.timeout("5 seconds"))
           expect((yield* env.rows("QueueItem"))[0]?.claimEpoch?.N).toBe("1")
-          yield* Deferred.await(second)
+          yield* Deferred.await(renewStarted).pipe(Effect.timeout("5 seconds"))
+          yield* Deferred.await(second).pipe(Effect.timeout("10 seconds"))
+          yield* Deferred.succeed(releaseRenewal, undefined)
           yield* Deferred.succeed(oldReturn, undefined)
           const refused = yield* Deferred.await(stale)
           expect(Exit.isFailure(refused) && Cause.hasDies(refused.cause)).toBe(true)

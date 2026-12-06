@@ -31,7 +31,7 @@ import {
 import { supervisor } from "./internal/Supervisor.js"
 import { WorkflowDriver } from "./WorkflowDriver.js"
 
-export type { Layout, Options, Route } from "./internal/Protocol.js"
+export type { Layout, Options, PayloadLimits, Route } from "./internal/Protocol.js"
 export { queueConsumer } from "./internal/QueueConsumer.js"
 export { forRevision } from "./internal/Registration.js"
 
@@ -115,7 +115,7 @@ export function makeStore(
     layer: (options) =>
       Layer.effectContext(
         Effect.gen(function* () {
-          const resolved = yield* settings(options)
+          const resolved = yield* settings(options, threshold !== undefined)
           if (threshold !== undefined) yield* BlobStore
           const storage = yield* bindStorage(table, resolved, layout.slices)
           yield* validateLayout(storage, layout)

@@ -15,7 +15,7 @@ import { keyOf, validateKey } from "./Protocol.js"
 import { jsonValue, type Registrations } from "./Registration.js"
 import type { Results } from "./Results.js"
 import type { Signals } from "./Signals.js"
-import type { Storage } from "./Storage.js"
+import { digestTarget, type Storage, target } from "./Storage.js"
 import type { Supervisor } from "./Supervisor.js"
 import { badWire, encodeExit } from "./Wire.js"
 
@@ -54,7 +54,7 @@ export function makeEngine(
               if (revision === undefined)
                 return yield* new WorkflowRevisionError({
                   operation: "Start",
-                  workflowName: key.workflowName,
+                  target: yield* digestTarget(target(key)),
                 })
               const registration = yield* registrations.require(key.workflowName, revision)
               const encoded = yield* registration.payload.encode(options.payload)
@@ -65,7 +65,10 @@ export function makeEngine(
             return undefined as Discard extends true ? undefined : Workflow.Result<unknown, unknown>
           const observation = yield* results.get(key)
           if (observation.kind === "forgotten")
-            return yield* new WorkflowExpired({ operation: "StartJoin", ...key })
+            return yield* new WorkflowExpired({
+              operation: "StartJoin",
+              target: yield* digestTarget(target(key)),
+            })
           if (observation.kind === "fault") return yield* Effect.die(observation.cause)
           let result =
             observation.kind === "result" ? observation.result : new Workflow.Suspended({})
@@ -160,8 +163,11 @@ export function makeEngine(
       Effect.gen(function* () {
         const key = keyOf(workflow._tag, id)
         yield* validateKey(key)
-        yield* execution.signal(name, key, yield* currentSource)
-        if (name === "HardInterrupt") yield* supervisor.revoked(key)
+        const changed = yield* execution.signal(name, key, yield* currentSource)
+        if (changed !== true) {
+          if (changed.displaced) yield* supervisor.revoked(key, changed.displaced)
+          yield* storage.notify(changed.ticket)
+        }
       }),
     )
   }

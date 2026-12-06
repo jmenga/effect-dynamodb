@@ -9,6 +9,7 @@ import {
   Activation,
   abandon,
   makeLive,
+  markAbandoned,
   monitorMisses,
   requestStop,
   retireFlights,
@@ -18,6 +19,7 @@ import { jsonValue, type Registrations } from "./Registration.js"
 import type { Results } from "./Results.js"
 import type { Signals } from "./Signals.js"
 import {
+  digestTarget,
   leaseRemaining,
   observeMillis,
   operation,
@@ -47,10 +49,13 @@ export function supervisor(
         : Effect.void,
     )
 
-  const revoked = (key: ExecutionKey) =>
+  const revoked = (
+    key: ExecutionKey,
+    displaced: Pick<import("./Storage.js").Owner, "owner" | "epoch">,
+  ) =>
     Effect.sync(() => {
       const run = local.get(target(key))
-      if (!run) return
+      if (!run || run.owner.owner !== displaced.owner || run.owner.epoch !== displaced.epoch) return
       run.owner.open = false
       requestStop(run, { kind: "revoked" })
     })
@@ -76,10 +81,21 @@ export function supervisor(
         ),
       ),
     )
-    if ((yield* available) <= settings.handoffReserveMs) return "yielded" as const
+    const requireBudget = Effect.gen(function* () {
+      if ((yield* available) <= settings.handoffReserveMs)
+        return yield* new WorkflowDeadline({
+          operation: "Activate",
+          target: yield* digestTarget(id),
+          handoffKnown: false,
+        })
+    })
+    yield* requireBudget
     const claimed = yield* execution
-      .claim(ticket, key, (revision) =>
-        registrations.require(key.workflowName, revision).pipe(Effect.asVoid),
+      .claim(
+        ticket,
+        key,
+        (revision) => registrations.require(key.workflowName, revision).pipe(Effect.asVoid),
+        requireBudget,
       )
       .pipe(Effect.catchTag("WorkflowOwnershipLost", () => Effect.succeed(Option.none())))
     if (Option.isNone(claimed)) return "stale" as const
@@ -157,7 +173,11 @@ export function supervisor(
 
     const boundary = (exit: Exit.Exit<unknown, unknown>) =>
       Effect.gen(function* () {
-        if (!run.accepting || instance.abandoned) return
+        if (instance.abandoned) {
+          yield* abandon(instance)
+          return
+        }
+        if (!run.accepting) return
         const suspending =
           instance.suspended ||
           (Exit.isFailure(exit) &&
@@ -220,7 +240,7 @@ export function supervisor(
         const stopBody = Effect.gen(function* () {
           if (retiring) return
           retiring = true
-          instance.abandoned = true
+          markAbandoned(run)
           const producers = retireFlights(run)
           body.interruptUnsafe()
           const fibers: readonly Fiber.Fiber<unknown, unknown>[] = [body, ...producers]
@@ -255,6 +275,7 @@ export function supervisor(
             )
             run.accepting = false
             for (const worker of workers) worker.interruptUnsafe()
+            if (event.kind !== "body" || Deferred.isDoneUnsafe(run.stop)) yield* stopBody
             // A renewal that was already sent may win. Do not start another owner
             // transition until its fiber has returned or the budget is exhausted.
             const joined = yield* Fiber.await(renewing).pipe(
@@ -263,7 +284,7 @@ export function supervisor(
             if (Option.isNone(joined))
               return yield* new WorkflowDeadline({
                 operation: "Renew",
-                target: id,
+                target: yield* digestTarget(id),
                 handoffKnown: false,
               })
             const [actual] = yield* storage.snapshot(
@@ -375,6 +396,9 @@ export function supervisor(
   return {
     activate,
     checkHealth,
+    markUnhealthy: () => {
+      unhealthy = true
+    },
     revoked,
     deferredChanged,
     attach: (service: WorkflowEngine.WorkflowEngine["Service"]) => {

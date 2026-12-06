@@ -32,7 +32,14 @@ export const badWire = (operation: string, entity: string, cause?: unknown) =>
       ? {}
       : {
           // Schema issues can contain the full input or exit. Retain the failure class.
-          cause: Schema.isSchemaError(cause) ? { _tag: "SchemaError" } : cause,
+          cause: Schema.isSchemaError(cause)
+            ? { _tag: "SchemaError" }
+            : typeof cause === "object" &&
+                cause !== null &&
+                "_tag" in cause &&
+                cause._tag === "CodecDefect"
+              ? { _tag: "CodecDefect" }
+              : { _tag: "WireFailure" },
         }),
   })
 

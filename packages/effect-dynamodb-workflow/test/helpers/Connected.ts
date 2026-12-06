@@ -9,10 +9,15 @@ import {
   type Item,
   intercept,
   type Request,
-  reachable,
+  readConfig,
+  requireService,
 } from "./ConnectedClient.js"
 
-export const describeConnected = (await reachable(Effect.runSync(endpoint), "POST"))
+export const describeConnected = (await requireService(
+  "DynamoDB Local",
+  readConfig(endpoint),
+  "POST",
+))
   ? describe
   : describe.skip
 

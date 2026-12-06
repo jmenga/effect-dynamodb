@@ -1,8 +1,9 @@
-import { Context, Effect, Layer, Schema } from "effect"
+import { Cause, Context, Effect, Layer, Schema } from "effect"
 import { Workflow, type WorkflowEngine } from "effect/workflow"
 import { ConsumedCapacity } from "effect-dynamodb"
 import { WorkflowRevisionError } from "../Errors.js"
-import { type Settings, tuple } from "./Protocol.js"
+import { runLane, type Settings, tuple } from "./Protocol.js"
+import { digestTarget } from "./Storage.js"
 import { badWire, type ValueCodec } from "./Wire.js"
 
 export const RegistrationRevision = Context.Reference<string | undefined>(
@@ -27,6 +28,11 @@ export function codec(schema: Schema.Top, context: Context.Context<never>, entit
       Schema.decodeUnknownEffect(json)(value).pipe(
         Effect.provideContext(context as unknown as Context.Context<unknown>),
         Effect.mapError((error) => badWire("Decode", entity, error)),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) || !Cause.hasDies(cause)
+            ? Effect.failCause(cause)
+            : Effect.fail(badWire("Decode", entity, { _tag: "CodecDefect" })),
+        ),
       ),
   } satisfies ValueCodec
 }
@@ -57,12 +63,10 @@ export function registrations(settings: Settings) {
     const found = get(workflowName, revision)
     return found
       ? Effect.succeed(found)
-      : Effect.fail(
-          new WorkflowRevisionError({
-            operation: "Routing",
-            workflowName,
-            revision,
-          }),
+      : digestTarget(runLane(workflowName, revision)).pipe(
+          Effect.flatMap((target) =>
+            Effect.fail(new WorkflowRevisionError({ operation: "Routing", target })),
+          ),
         )
   }
 
@@ -73,8 +77,11 @@ export function registrations(settings: Settings) {
       return yield* Effect.die(
         new WorkflowRevisionError({
           operation: "Register",
-          workflowName: workflow._tag,
-          ...(revision === undefined ? {} : { revision }),
+          target: yield* digestTarget(
+            revision === undefined
+              ? tuple("workflow", workflow._tag)
+              : runLane(workflow._tag, revision),
+          ),
         }),
       )
     }
@@ -94,17 +101,15 @@ export function registrations(settings: Settings) {
       withdraw: new Set(),
     }
     yield* Effect.acquireRelease(
-      Effect.suspend(() => {
+      Effect.gen(function* () {
         if (live.has(key))
-          return Effect.die(
+          return yield* Effect.die(
             new WorkflowRevisionError({
               operation: "Register",
-              workflowName: workflow._tag,
-              revision,
+              target: yield* digestTarget(runLane(workflow._tag, revision)),
             }),
           )
         live.set(key, entry)
-        return Effect.void
       }),
       () =>
         Effect.sync(() => {

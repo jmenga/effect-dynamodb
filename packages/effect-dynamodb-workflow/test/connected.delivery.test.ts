@@ -362,7 +362,7 @@ describeConnected("Workflow delivery and retention on DynamoDB", () => {
           yield* driver.drive(yield* env.run(Versioned._tag, id)).pipe(Effect.flip),
         ).toMatchObject({
           _tag: "WorkflowRevisionError",
-          revision: "1",
+          target: expect.stringMatching(/^[a-f0-9]{64}$/),
         })
       }).pipe(Effect.provide(newOnly))
       const both = Layer.merge(v1, v2).pipe(Layer.provideMerge(replacement))

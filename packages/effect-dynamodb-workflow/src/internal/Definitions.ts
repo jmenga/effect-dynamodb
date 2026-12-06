@@ -53,7 +53,7 @@ const clock = Schema.Struct({
   state: Schema.Literals(["pending", "fired", "retired"]),
   deadline: optional(integer),
 })
-const due = Schema.Struct({
+const ticketSchema = Schema.Struct({
   workId: text,
   generation: text,
   kind: Schema.Literals([
@@ -85,7 +85,12 @@ const sweepCursor = Schema.Struct({
   cutoff: optional(integer),
   position: optional(text),
   buffer: optional(
-    Schema.Array(Schema.Struct({ v: Schema.Literal(1), workId: text, generation: text })),
+    Schema.Array(
+      Schema.Union([
+        Schema.Struct({ v: Schema.Literal(1), workId: text, generation: text }),
+        Schema.Struct({ poison: text }),
+      ]),
+    ),
   ),
   offset: optional(integer),
   pageEnd: optional(text),
@@ -122,7 +127,7 @@ export type ActiveHeader = Header &
 export type ResultRow = typeof result.Type
 export type DeferredRow = typeof deferred.Type
 export type ClockRow = typeof clock.Type
-export type Ticket = typeof due.Type
+export type Ticket = typeof ticketSchema.Type
 export type CursorRow = typeof sweepCursor.Type
 export type ParentRow = typeof parent.Type
 export type ChildRow = typeof child.Type
@@ -158,10 +163,18 @@ type DueIndexes = {
 
 function dueDefinition(
   shards: number,
-): Entity.Entity<typeof due, "Wf1DueWork", DueIndexes, undefined, undefined, undefined, undefined> {
+): Entity.Entity<
+  typeof ticketSchema,
+  "Wf1DueWork",
+  DueIndexes,
+  undefined,
+  undefined,
+  undefined,
+  undefined
+> {
   return Entity.make({
     entityType: "Wf1DueWork",
-    model: due,
+    model: ticketSchema,
     primaryKey: duePrimary,
     indexes: { byDue: { ...dueIndex, ...(shards === 1 ? {} : { shards }) } },
   })
@@ -277,7 +290,12 @@ export function definitions(shards: number, external?: { readonly threshold: num
     }),
     QueueSequence: Entity.make({
       entityType: "Wf1QueueSequence",
-      model: Schema.Struct({ queueName: text, revision: integer, lastSequence: integer }),
+      model: Schema.Struct({
+        queueName: text,
+        revision: integer,
+        lastSequence: integer,
+        walkAfter: optional(integer),
+      }),
       primaryKey: {
         pk: { field: "pk", composite: ["queueName"] },
         sk: { field: "sk", composite: [] },
@@ -297,6 +315,8 @@ export function definitions(shards: number, external?: { readonly threshold: num
         owner: optional(text),
         leaseUntil: optional(integer),
         visibleAt: optional(integer),
+        dueAt: optional(integer),
+        delayed: optional(flag),
         settledAt: optional(integer),
         lastFailureKind: optional(text),
         sourceX: optional(Schema.Struct(x)),

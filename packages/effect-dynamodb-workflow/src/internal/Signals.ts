@@ -5,7 +5,13 @@ import type { ExecutionKey } from "../Errors.js"
 import type { ClockRow, Ticket } from "./Definitions.js"
 import type { Execution } from "./Execution.js"
 import { checkedInt, component, uuid, wire } from "./Protocol.js"
-import { claimCheck, claimLost, claimUseMargin, currentClaim } from "./QueueClaim.js"
+import {
+  claimCheck,
+  claimLost,
+  claimUseMargin,
+  currentClaim,
+  currentClaimGuard,
+} from "./QueueClaim.js"
 import {
   activeHeader,
   conflicts,
@@ -95,7 +101,7 @@ export function signals(storage: Storage, execution: Execution) {
               ...plan.actions,
             ],
             {
-              payload: { entity: "DeferredExit", field: "exit" },
+              payload: { entity: "DeferredExit", field: "exit", value: exit },
               reconciled: read.pipe(Effect.map(([, d]) => d?.completionId === completionId)),
             },
           )
@@ -144,6 +150,7 @@ export function signals(storage: Storage, execution: Execution) {
         Effect.gen(function* () {
           yield* execution.confirmOwner(owner, name)
           const [, stored] = yield* read
+          const claimGuard = yield* currentClaimGuard(storage, name)
           if (stored) {
             if (stored.deferredName !== clock.deferred.name)
               return yield* badWire(name, "ClockEntry")
@@ -179,21 +186,23 @@ export function signals(storage: Storage, execution: Execution) {
           }
           const { row, ticket } = planned
           const margin = yield* sampleOwner(owner, settings, name)
-          if (
-            !(yield* commit(
-              name,
-              target(owner.key),
-              [
-                storage.scheck(owner, margin),
-                e.ClockEntry.create(row),
-                ...(ticket ? [e.DueWork.create(ticket)] : []),
-              ],
-              {
-                reconciled: read.pipe(Effect.map(([, actual]) => actual?.clockId === row.clockId)),
-              },
-            ))
+          const committed = yield* commit(
+            name,
+            target(owner.key),
+            [
+              ...claimGuard,
+              storage.scheck(owner, margin),
+              e.ClockEntry.create(row),
+              ...(ticket ? [e.DueWork.create(ticket)] : []),
+            ],
+            {
+              reconciled: read.pipe(Effect.map(([, actual]) => actual?.clockId === row.clockId)),
+            },
           )
+          if (!committed) {
+            yield* currentClaimGuard(storage, name)
             return undefined
+          }
           if (ticket && ticket.due <= (yield* wallMillis)) yield* storage.notify(ticket)
           return true
         }),

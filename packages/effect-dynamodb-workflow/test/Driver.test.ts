@@ -1,5 +1,5 @@
 import { it } from "@effect/vitest"
-import { Deferred, Effect, Fiber, Layer, Option, Schema } from "effect"
+import { Deferred, Effect, Fiber, Layer, Logger, Metric, Option, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { Workflow } from "effect/workflow"
 import { DynamoError } from "effect-dynamodb"
@@ -255,3 +255,57 @@ it.effect(
     })
   },
 )
+
+it.effect("skips a malformed indexed ticket and advances its durable cursor on cold calls", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+  const logs: ReturnType<typeof Logger.formatStructured.log>[] = []
+  return Effect.gen(function* () {
+    const poison = yield* Task.execute({ id: "poison" }, { discard: true }).pipe(
+      Effect.provide(live, { local: true }),
+    )
+    yield* TestClock.adjust(10)
+    const valid = yield* Task.execute({ id: "valid" }, { discard: true }).pipe(
+      Effect.provide(live, { local: true }),
+    )
+    const row = env
+      .rows("DueWork")
+      .find((row) => row.workId?.S === env.ticket("run", poison).workId)!
+    env.table.items.set(keyText(row.pk!.S!, row.sk!.S!), { ...row, target: { S: "malformed" } })
+    let errors = 0
+    for (let pass = 0; pass < 16 && env.run(valid).state?.S !== "terminal"; pass++) {
+      const stats = yield* WorkflowDriver.use((driver) =>
+        driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1, concurrency: 1 }),
+      ).pipe(Effect.provide(live, { local: true }), Effect.result)
+      if (stats._tag === "Success") errors += stats.success.errors
+    }
+    expect(env.run(valid).state?.S).toBe("terminal")
+    expect(env.run(poison).state?.S).toBe("ready")
+    expect(env.table.items.get(keyText(row.pk!.S!, row.sk!.S!))?.target).toEqual({ S: "malformed" })
+    expect(errors).toBeGreaterThan(0)
+    expect(yield* Metric.snapshot).toContainEqual(
+      expect.objectContaining({
+        id: "effect_dynamodb.workflow.events",
+        attributes: { operation: "SweepTarget", outcome: "poison" },
+        state: expect.objectContaining({ count: 1 }),
+      }),
+    )
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        message: "Malformed workflow due ticket",
+        annotations: { "workflow.target": expect.stringMatching(/^[a-f0-9]{64}$/) },
+      }),
+    )
+    expect(JSON.stringify(logs)).not.toContain(poison)
+    expect(JSON.stringify(logs)).not.toContain(row.workId!.S!)
+  }).pipe(
+    Effect.provide(
+      Logger.layer([
+        Logger.make((options) => {
+          logs.push(Logger.formatStructured.log(options))
+        }),
+      ]),
+    ),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
+  )
+})

@@ -2,7 +2,7 @@ import { Context, Effect, Option } from "effect"
 import { Expression, Transaction } from "effect-dynamodb"
 import { WorkflowOwnershipLost } from "../Errors.js"
 import { checkedInt, itemId, type QueueKey } from "./Protocol.js"
-import { leaseRemaining, type Storage, sampleTime } from "./Storage.js"
+import { digestTarget, leaseRemaining, type Storage, sampleTime } from "./Storage.js"
 
 export type Claim = {
   readonly key: QueueKey
@@ -32,9 +32,13 @@ export const claimIdentity = (claim: Claim) => ({
   owner: claim.owner,
 })
 
-export function claimLost(claim: Claim, operation: string) {
-  return new WorkflowOwnershipLost({ operation, target: itemId(claim.key), epoch: claim.epoch })
-}
+export const claimLost = Effect.fnUntraced(function* (claim: Claim, operation: string) {
+  return yield* new WorkflowOwnershipLost({
+    operation,
+    target: yield* digestTarget(itemId(claim.key)),
+    epoch: claim.epoch,
+  })
+})
 
 export const claimMargin = Effect.fnUntraced(function* (
   claim: Claim,

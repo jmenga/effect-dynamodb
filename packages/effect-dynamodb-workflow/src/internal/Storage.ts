@@ -1,4 +1,4 @@
-import { Clock, Context, Duration, Effect, Fiber, Metric, Option, Schedule } from "effect"
+import { Clock, Context, Data, Duration, Effect, Fiber, Metric, Option, Schedule } from "effect"
 import {
   ConsumedCapacity,
   DynamoClient,
@@ -10,6 +10,7 @@ import {
 import {
   type DriverError,
   type ExecutionKey,
+  WorkflowConfigError,
   WorkflowOwnershipLost,
   WorkflowPayloadTooLarge,
   WorkflowStorageError,
@@ -32,7 +33,20 @@ import { badWire, requireWire } from "./Wire.js"
 export type StoreTable = ReturnType<typeof definitions>
 export type Write = Transaction.TransactWriteOp | Transaction.TransactWriteUpdateOp
 type Get = Parameters<typeof Transaction.transactGet>[0][number]
-type PayloadField = { readonly entity: string; readonly field: string }
+const payloadClass = {
+  Invocation: "invocation",
+  RunResult: "result",
+  ActivityExit: "activity",
+  DeferredExit: "deferred",
+  QueueValue: "queue",
+} as const
+
+type PayloadField = {
+  readonly entity: keyof typeof payloadClass
+  readonly field: string
+  readonly value: unknown
+  readonly internal?: boolean
+}
 
 export type Owner = {
   readonly key: ExecutionKey
@@ -91,13 +105,34 @@ export const sameKey = (left: ExecutionKey, right: ExecutionKey) =>
 
 export const target = (key: ExecutionKey) => workId("run", key)
 
+const utf8 = new TextEncoder()
+
+export const digestTarget = (target: string, domain = "target") =>
+  Effect.tryPromise({
+    try: () =>
+      globalThis.crypto.subtle.digest(
+        "SHA-256",
+        utf8.encode(`effect-dynamodb/workflow/v1/${domain}\0${target}`),
+      ),
+    catch: () => new WorkflowConfigError({ operation: "Telemetry", setting: "SHA-256" }),
+  }).pipe(
+    Effect.map((bytes) =>
+      Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    ),
+    Effect.orDie,
+  )
+
 export function operation<A, E, R>(name: string, target: string, effect: Effect.Effect<A, E, R>) {
-  return effect.pipe(
-    ConsumedCapacity.withOperation(`Workflow.${name}`, { target }),
-    Effect.withSpan(
-      `Workflow.${name}`,
-      { attributes: { "workflow.target": target } },
-      { captureStackTrace: false },
+  return digestTarget(target).pipe(
+    Effect.flatMap((digest) =>
+      effect.pipe(
+        ConsumedCapacity.withOperation(`Workflow.${name}`, { target: digest }),
+        Effect.withSpan(
+          `Workflow.${name}`,
+          { attributes: { "workflow.target": digest } },
+          { captureStackTrace: false },
+        ),
+      ),
     ),
   )
 }
@@ -106,6 +141,19 @@ const transitions = Metric.counter("effect_dynamodb.workflow.events")
 const timing = Metric.histogram("effect_dynamodb.workflow.milliseconds", {
   boundaries: [1, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000, 300000],
 })
+
+const openPins = Metric.histogram("effect_dynamodb.workflow.open_pins", {
+  boundaries: [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024],
+})
+const deliveryBacklog = Metric.histogram("effect_dynamodb.workflow.delivery_backlog", {
+  boundaries: [0, 1, 2],
+})
+
+export const observePins = (transition: "acquire" | "release" | "observe", pins: number) =>
+  Metric.update(Metric.withAttributes(openPins, { transition }), pins)
+
+export const observeDelivery = (transition: "enqueue" | "complete" | "observe", pending: number) =>
+  Metric.update(Metric.withAttributes(deliveryBacklog, { transition }), pending)
 
 export const observeMillis = (operation: string, elapsed: number, kind?: TicketKind) =>
   Metric.update(
@@ -176,7 +224,17 @@ export function isSizeRefusal(error: unknown, entity: string) {
   )
 }
 
-function storageError(operation: string, target: string, cause: unknown, write = false) {
+// Internal classifiers can inspect the ORM error without exposing its keys,
+// request text or service messages on the workflow error.
+const rawCauses = new WeakMap<WorkflowStorageError, unknown>()
+export const storageCause = (error: WorkflowStorageError) => rawCauses.get(error)
+
+const storageError = Effect.fnUntraced(function* (
+  operation: string,
+  target: string,
+  cause: unknown,
+  write = false,
+) {
   const tag = tagOf(cause)
   const retryable =
     tag === "DynamoError" ||
@@ -185,8 +243,16 @@ function storageError(operation: string, target: string, cause: unknown, write =
     tag === "TransactionCancelled" ||
     tag === "BlobStoreError"
   const uncertain = write && (tag === "DynamoError" || tag === "InternalServerError")
-  return new WorkflowStorageError({ operation, target, cause, retryable, uncertain })
-}
+  const error = new WorkflowStorageError({
+    operation,
+    target: yield* digestTarget(target),
+    cause: typeof tag === "string" ? { _tag: tag } : { _tag: "StorageFailure" },
+    retryable,
+    uncertain,
+  })
+  rawCauses.set(error, cause)
+  return error
+})
 
 export const bindStorage: (
   table: StoreTable,
@@ -209,7 +275,11 @@ export const bindStorage: (
   )(yield* Effect.context<DynamoClient | TableConfig>())
   const entities: TypedClient<StoreTable["entities"]>["entities"] = db.entities
   function read<A, E>(name: string, target: string, effect: Effect.Effect<A, E>) {
-    return effect.pipe(Effect.mapError((cause) => storageError(name, target, cause)))
+    return effect.pipe(
+      Effect.catch((cause) =>
+        storageError(name, target, cause).pipe(Effect.flatMap((error) => Effect.fail(error))),
+      ),
+    )
   }
 
   function snapshot<const T extends readonly Get[]>(
@@ -229,30 +299,65 @@ export const bindStorage: (
     items: readonly Write[],
     options?: CommitOptions,
   ): Effect.Effect<boolean, DriverError> {
-    return Transaction.transactWrite(items).pipe(
-      Effect.provide(context),
-      Effect.as(true),
-      Effect.catch((error): Effect.Effect<boolean, DriverError> => {
-        if (isConflict(error)) return Effect.succeed(false)
-        const payload = options?.payload
-        if (payload && isSizeRefusal(error, payload.entity)) {
-          return Effect.fail(
-            new WorkflowPayloadTooLarge({ operation: name, ...payload, cause: error }),
-          )
-        }
-        const failure = storageError(name, key, error, true)
-        if (failure.uncertain && options?.reconciled) {
-          return options.reconciled.pipe(
-            Effect.orElseSucceed(() => false),
-            Effect.flatMap((committed) =>
-              committed
-                ? signalMetrics(name, "reconciled").pipe(Effect.as(true))
-                : Effect.fail(failure),
-            ),
-          )
-        }
-        return Effect.fail(failure)
-      }),
+    const payload = options?.payload
+    const limit =
+      payload && !payload.internal
+        ? settings.payloadLimits[payloadClass[payload.entity]]
+        : undefined
+    const validate =
+      limit === undefined || !payload
+        ? Effect.void
+        : Effect.gen(function* () {
+            const json = yield* Effect.try({
+              try: () => JSON.stringify(payload.value),
+              catch: () => badWire(name, payload.entity),
+            })
+            const bytes = json === undefined ? 0 : utf8.encode(json).byteLength
+            if (bytes > limit) {
+              return yield* new WorkflowPayloadTooLarge({
+                operation: name,
+                entity: payload.entity,
+                field: payload.field,
+                cause: { _tag: "EncodedPayloadLimit", bytes, limit },
+              })
+            }
+          })
+    return validate.pipe(
+      Effect.andThen(
+        Transaction.transactWrite(items).pipe(
+          Effect.provide(context),
+          Effect.as(true),
+          Effect.catch(
+            Effect.fnUntraced(function* (error): Effect.fn.Return<boolean, DriverError> {
+              if (isConflict(error)) {
+                yield* signalMetrics(name, "conflict")
+                return false
+              }
+              const payload = options?.payload
+              if (payload && isSizeRefusal(error, payload.entity)) {
+                return yield* new WorkflowPayloadTooLarge({
+                  operation: name,
+                  entity: payload.entity,
+                  field: payload.field,
+                  cause: { _tag: "DynamoDBItemSizeRefusal" },
+                })
+              }
+              const failure = yield* storageError(name, key, error, true)
+              if (failure.uncertain && options?.reconciled) {
+                return yield* options.reconciled.pipe(
+                  Effect.orElseSucceed(() => false),
+                  Effect.flatMap((committed) =>
+                    committed
+                      ? signalMetrics(name, "reconciled").pipe(Effect.as(true))
+                      : Effect.fail(failure),
+                  ),
+                )
+              }
+              return yield* failure
+            }),
+          ),
+        ),
+      ),
     )
   }
 
@@ -477,9 +582,13 @@ export const activeHeader = (
 
 export const withoutRevision = ({ revision: _, ...row }: Header) => row
 
-export function lost(owner: Owner, operation: string) {
-  return new WorkflowOwnershipLost({ operation, target: target(owner.key), epoch: owner.epoch })
-}
+export const lost = Effect.fnUntraced(function* (owner: Owner, operation: string) {
+  return yield* new WorkflowOwnershipLost({
+    operation,
+    target: yield* digestTarget(target(owner.key)),
+    epoch: owner.epoch,
+  })
+})
 
 export const hasOwner = (row: Header | undefined, owner: Owner, margin: number) =>
   row?.state === "running" &&
@@ -500,25 +609,20 @@ export const sampleOwner = Effect.fnUntraced(function* (
   return yield* checkedInt(sample.wall + settings.skewMs, "leaseMargin")
 })
 
+class ConditionalConflict extends Data.TaggedError("WorkflowConditionalConflict") {}
+
 export function conflicts<A, R>(
   name: string,
   target: string,
   attempt: Effect.Effect<A | undefined, DriverError, R>,
 ) {
-  return attempt.pipe(
-    Effect.flatMap((value) =>
-      value === undefined
-        ? Effect.fail(
-            new WorkflowStorageError({
-              operation: name,
-              target,
-              cause: "Conditional conflict",
-              retryable: true,
-              uncertain: false,
-            }),
-          )
-        : Effect.succeed(value),
-    ),
+  return Effect.gen(function* () {
+    const metadata = yield* Schedule.CurrentMetadata
+    if (metadata.attempt > 0) yield* signalMetrics(name, "conflict-retry")
+    const value = yield* attempt
+    if (value === undefined) return yield* new ConditionalConflict()
+    return value
+  }).pipe(
     Effect.retry({
       schedule: Schedule.exponential("50 millis").pipe(
         Schedule.jittered,
@@ -527,8 +631,18 @@ export function conflicts<A, R>(
         ),
       ),
       times: 6,
-      while: (error) =>
-        error._tag === "WorkflowStorageError" && error.cause === "Conditional conflict",
+      while: (error) => error._tag === "WorkflowConditionalConflict",
     }),
+    Effect.catchTag("WorkflowConditionalConflict", () =>
+      Effect.gen(function* () {
+        return yield* new WorkflowStorageError({
+          operation: name,
+          target: yield* digestTarget(target),
+          cause: "Conditional conflict",
+          retryable: true,
+          uncertain: false,
+        })
+      }),
+    ),
   )
 }

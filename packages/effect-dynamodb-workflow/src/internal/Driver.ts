@@ -1,4 +1,4 @@
-import { Cause, Clock, Duration, Effect, Exit, Fiber, Option, Schedule } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Option, Schedule, Schema } from "effect"
 import { Entity } from "effect-dynamodb"
 import {
   type DriverError,
@@ -40,11 +40,13 @@ import type { Results } from "./Results.js"
 import type { Signals } from "./Signals.js"
 import {
   conflicts,
+  digestTarget,
   observeMillis,
   operation,
   type Storage,
   type StoreTable,
   signalMetrics,
+  storageCause,
   target,
   wallMillis,
 } from "./Storage.js"
@@ -79,21 +81,25 @@ function timeBudget(options: DriveOptions, fallback: number) {
   )
 }
 
+const deadlineFor = Effect.fnUntraced(function* (operation: string, target: string) {
+  return yield* new WorkflowDeadline({
+    operation,
+    target: yield* digestTarget(target),
+    handoffKnown: false,
+  })
+})
+
 function within<A>(
   name: string,
   target: string,
   remaining: number,
   effect: Effect.Effect<A, DriverError>,
 ) {
-  if (remaining <= 0)
-    return Effect.fail(new WorkflowDeadline({ operation: name, target, handoffKnown: false }))
+  const deadline = deadlineFor(name, target)
+  if (remaining <= 0) return deadline
   return effect.pipe(
     Effect.timeoutOption(remaining),
-    Effect.flatMap((answer) =>
-      Option.isSome(answer)
-        ? Effect.succeed(answer.value)
-        : Effect.fail(new WorkflowDeadline({ operation: name, target, handoffKnown: false })),
-    ),
+    Effect.flatMap((answer) => (Option.isSome(answer) ? Effect.succeed(answer.value) : deadline)),
   )
 }
 
@@ -110,12 +116,27 @@ export const driver = Effect.fnUntraced(function* (
 ) {
   const { entities: e, settings, snapshot, commit } = storage
   const readTicket = (id: string) =>
-    snapshot("Drive", id, e.DueWork.get({ workId: id })).pipe(Effect.map(([ticket]) => ticket))
+    snapshot("Drive", id, e.DueWork.get({ workId: id })).pipe(
+      Effect.map(([ticket]) => ticket),
+      Effect.mapError((error) => {
+        const cause = storageCause(error)
+        return cause &&
+          typeof cause === "object" &&
+          "_tag" in cause &&
+          cause._tag === "ValidationError"
+          ? badWire("DecodeTicket", "DueWork")
+          : error
+      }),
+    )
   const consumers = new Map<string, Consume>()
+  const finiteWorkers = new Set<Fiber.Fiber<unknown, unknown>>()
   const register = Effect.fnUntraced(function* (queueName: string, consume: Consume) {
     yield* component(queueName, 128, "queueName")
     if (consumers.has(queueName)) {
-      return yield* new WorkflowRevisionError({ operation: "QueueConsumer", queueName })
+      return yield* new WorkflowRevisionError({
+        operation: "QueueConsumer",
+        target: yield* digestTarget(queueLane(queueName)),
+      })
     }
     consumers.set(queueName, consume)
     return () => {
@@ -154,43 +175,55 @@ export const driver = Effect.fnUntraced(function* (
   ): Effect.Effect<Disposition, DriverError> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        yield* supervisor.checkHealth()
+        const deadline = deadlineFor("QueueConsume", target)
         const total = Math.min(settings.activationSliceMs, remainingMillis())
         const active = total - settings.handoffReserveMs
-        if (active <= 0) return "yielded"
-        const budget: FiniteTake["Service"] = { expired: false }
+        if (active <= 0) return yield* deadline
+        const began = yield* Clock.monotonicTimeNanos
+        const requireBudget = Effect.gen(function* () {
+          const elapsed = elapsedMs(began, yield* Clock.monotonicTimeNanos)
+          if (budget.expired || elapsed >= active || remainingMillis() <= settings.handoffReserveMs)
+            return yield* deadline
+        })
+        const budget: FiniteTake["Service"] = { expired: false, claimed: false, requireBudget }
         const worker = yield* Effect.forkDetach(
           Effect.interruptible(consume.pipe(Effect.provideService(FiniteTake, budget))),
         )
-        const outcome = yield* restore(Fiber.await(worker).pipe(Effect.timeoutOption(active))).pipe(
-          Effect.onInterrupt(() =>
-            Effect.sync(() => {
-              stopTake(budget)
-              worker.interruptUnsafe()
-            }),
-          ),
-        )
-        if (Option.isSome(outcome)) return (yield* outcome.value) ? "advanced" : "queue-notified"
-        stopTake(budget)
-        worker.interruptUnsafe()
-        const joined = yield* restore(
-          Fiber.await(worker).pipe(
+        finiteWorkers.add(worker)
+        worker.addObserver(() => finiteWorkers.delete(worker))
+
+        const interruptWorker = Effect.sync(() => {
+          stopTake(budget)
+          worker.interruptUnsafe()
+        })
+        const awaitRetirement = Effect.gen(function* () {
+          const joined = yield* Effect.interruptible(Fiber.await(worker)).pipe(
             Effect.timeoutOption(
               Math.max(1, Math.min(settings.handoffReserveMs, remainingMillis())),
             ),
+          )
+          if (finiteWorkers.has(worker)) {
+            if (budget.active) budget.active.claim.gate.open = false
+            supervisor.markUnhealthy()
+            yield* signalMetrics("QueueConsume", "abandoned")
+          }
+          return joined
+        })
+        const outcome = yield* restore(Fiber.await(worker).pipe(Effect.timeoutOption(active))).pipe(
+          Effect.onInterrupt(() =>
+            interruptWorker.pipe(Effect.andThen(Effect.forkDetach(awaitRetirement)), Effect.asVoid),
           ),
         )
-        if (Option.isSome(joined)) {
-          const exit = joined.value
-          if (Exit.isSuccess(exit)) return exit.value ? "advanced" : "queue-notified"
-          if (Cause.hasInterruptsOnly(exit.cause)) return "yielded"
-          return yield* Effect.failCause(exit.cause)
-        }
-        if (budget.active) budget.active.claim.gate.open = false
-        return yield* new WorkflowDeadline({
-          operation: "QueueConsume",
-          target,
-          handoffKnown: false,
-        })
+        if (Option.isSome(outcome)) return (yield* outcome.value) ? "advanced" : "queue-notified"
+        yield* interruptWorker
+        const joined = yield* awaitRetirement
+        if (Option.isNone(joined)) return yield* deadline
+        const exit = joined.value
+        if (Exit.isSuccess(exit)) return exit.value ? "advanced" : "queue-notified"
+        if (!Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.failCause(exit.cause)
+        if (!budget.claimed) return yield* deadline
+        return "yielded"
       }),
     )
 
@@ -201,20 +234,13 @@ export const driver = Effect.fnUntraced(function* (
   ): Effect.Effect<Disposition, DriverError> =>
     Effect.gen(function* () {
       yield* parseHint(hint)
+      yield* supervisor.checkHealth()
       const remainingMillis = yield* timeBudget(
         options,
         Math.max(30000, settings.activationSliceMs),
       )
       const outOfTime = () =>
-        batch
-          ? Effect.fail(
-              new WorkflowDeadline({
-                operation: "Drive",
-                target: hint.workId,
-                handoffKnown: false,
-              }),
-            )
-          : Effect.succeed("yielded" as const)
+        batch ? deadlineFor("Drive", hint.workId) : Effect.succeed("yielded" as const)
       if (remainingMillis() <= settings.handoffReserveMs) return yield* outOfTime()
       const ticket = yield* within(
         "Drive",
@@ -239,7 +265,7 @@ export const driver = Effect.fnUntraced(function* (
         if (!row || !current || current.generation !== ticket.generation) return "stale"
         yield* queue.checkTicket(row, current)
         const now = yield* wallMillis
-        if (ticket.due > now) return "early"
+        if (!queue.eligible(row, current, now)) return "early"
         if (remainingMillis() <= settings.handoffReserveMs) return yield* outOfTime()
         yield* observeMillis("DueAge", now - ticket.due, ticket.kind)
         yield* queue.wake(key.queueName)
@@ -249,7 +275,7 @@ export const driver = Effect.fnUntraced(function* (
           : "queue-notified"
       }
       const key = keyOf(...ticket.target)
-      yield* validateKey(key)
+      yield* validateKey(key).pipe(Effect.mapError(() => badWire("DecodeTicket", "DueWork")))
       if ((ticket.kind === "clock") !== (ticket.clockName !== undefined))
         return yield* badWire("Drive", "DueWork")
       if (ticket.clockName !== undefined) yield* component(ticket.clockName, 256, "clockName")
@@ -425,6 +451,7 @@ export const driver = Effect.fnUntraced(function* (
       if (cutoff === undefined) return yield* badWire("Sweep", "SweepCursor")
       let query = e.DueWork.byDue(slot)
         .where((t, op) => op.lte(t.due, cutoff))
+        .select(["pk", "sk", "workId", "generation", "due"])
         .limit(size)
         .concurrency(2)
       if (current.position) query = query.startFrom(current.position)
@@ -446,15 +473,26 @@ export const driver = Effect.fnUntraced(function* (
         return 0
       }
       const now = yield* wallMillis
-      stats.oldestDueMs = Math.max(
-        stats.oldestDueMs,
-        ...read.value.items.map((row) => now - row.due),
+      const buffer = yield* Effect.forEach(read.value.items, (row) =>
+        Effect.gen(function* () {
+          const candidate = yield* parseHint({
+            v: 1,
+            workId: row.workId,
+            generation: row.generation,
+          }).pipe(Effect.result)
+          const due = yield* Schema.decodeUnknownEffect(Schema.Int)(row.due).pipe(Effect.result)
+          if (
+            candidate._tag === "Success" &&
+            due._tag === "Success" &&
+            due.success >= 0 &&
+            due.success <= cutoff
+          ) {
+            stats.oldestDueMs = Math.max(stats.oldestDueMs, now - due.success)
+            return candidate.success
+          }
+          return { poison: yield* digestTarget(JSON.stringify([row.pk, row.sk]), "sweep-poison") }
+        }),
       )
-      const buffer: readonly Hint[] = read.value.items.map(({ workId, generation }) => ({
-        v: 1,
-        workId,
-        generation,
-      }))
       current = yield* putCursor(slot, current, {
         ...base,
         cutoff,
@@ -467,6 +505,14 @@ export const driver = Effect.fnUntraced(function* (
       if (!current) return 0
     }
     const buffer = current.buffer!
+    const reportPoison = (digest: string) =>
+      signalMetrics("SweepTarget", "poison").pipe(
+        Effect.andThen(
+          Effect.logWarning("Malformed workflow due ticket").pipe(
+            Effect.annotateLogs({ "workflow.target": digest }),
+          ),
+        ),
+      )
     let progress: CursorRow = current
     let attempts = 0
     while (true) {
@@ -491,16 +537,28 @@ export const driver = Effect.fnUntraced(function* (
       if (attempts >= size || remainingMillis() <= settings.handoffReserveMs) return attempts
       attempts++
       stats.examined++
-      const disposition = yield* driveHint(buffer[offset]!, { remainingMillis }).pipe(
-        Effect.catch((error) => {
-          stats.errors++
-          return signalMetrics("SweepTarget", error._tag).pipe(Effect.as("error" as const))
-        }),
-      )
-      if (disposition !== "error") {
-        const field = disposition === "queue-notified" ? "queueNotified" : disposition
-        stats[field]++
-        yield* signalMetrics("SweepTarget", disposition)
+      const candidate = buffer[offset]!
+      if ("poison" in candidate) {
+        stats.errors++
+        yield* reportPoison(candidate.poison)
+      } else {
+        const disposition = yield* driveHint(candidate, { remainingMillis }).pipe(
+          Effect.catch((error) => {
+            stats.errors++
+            const report =
+              error._tag === "WorkflowWireError" && error.entity === "DueWork"
+                ? digestTarget(candidate.workId).pipe(
+                    Effect.flatMap((digest) => reportPoison(digest)),
+                  )
+                : signalMetrics("SweepTarget", error._tag)
+            return report.pipe(Effect.as("error" as const))
+          }),
+        )
+        if (disposition !== "error") {
+          const field = disposition === "queue-notified" ? "queueNotified" : disposition
+          stats[field]++
+          yield* signalMetrics("SweepTarget", disposition)
+        }
       }
       // A known yielded claim has handed off durably. A candidate we could
       // not start will be found again on wrap.
@@ -566,15 +624,10 @@ export const driver = Effect.fnUntraced(function* (
           (slot) =>
             page(slot, size, stats, remainingMillis).pipe(
               Effect.timeoutOption(Math.max(1, remainingMillis())),
-              Effect.map(
+              Effect.flatMap(
                 Option.match({
-                  onNone: () =>
-                    new WorkflowDeadline({
-                      operation: "SweepPage",
-                      target: slot.lane,
-                      handoffKnown: false,
-                    }),
-                  onSome: () => undefined,
+                  onNone: () => deadlineFor("SweepPage", slot.lane),
+                  onSome: () => Effect.succeed(undefined),
                 }),
               ),
               Effect.catch((error) => Effect.succeed(error)),

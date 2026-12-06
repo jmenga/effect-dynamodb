@@ -3,11 +3,18 @@ import { PersistedQueue } from "effect/persistence"
 import { ConsumedCapacity } from "effect-dynamodb"
 import { type DriverError, WorkflowDeadline } from "../Errors.js"
 import type { Execution } from "./Execution.js"
-import { currentActivation, requestStop } from "./Live.js"
+import { currentActivation, currentInstance, requestStop } from "./Live.js"
 import { checkedInt, component, itemId } from "./Protocol.js"
 import { type Claim, claimLost, QueueClaim } from "./QueueClaim.js"
 import { queueStorage } from "./QueueStorage.js"
-import { leaseRemaining, operation, type Storage, sampleTime, signalMetrics } from "./Storage.js"
+import {
+  digestTarget,
+  leaseRemaining,
+  operation,
+  type Storage,
+  sampleTime,
+  signalMetrics,
+} from "./Storage.js"
 import { badWire } from "./Wire.js"
 
 type Handoff = { claim?: Claim; failure?: PersistedQueue.PersistedQueueError }
@@ -18,6 +25,8 @@ class QueueHandoff extends Context.Service<QueueHandoff, Handoff>()(
 
 type TakeBudget = {
   expired: boolean
+  claimed: boolean
+  readonly requireBudget: Effect.Effect<void, WorkflowDeadline>
   active?: { readonly claim: Claim; readonly stopRenewal: () => void } | undefined
 }
 
@@ -37,6 +46,19 @@ export const isEmpty = (error: PersistedQueue.PersistedQueueError) => error.caus
 
 const queueError = (message: string, cause: unknown) =>
   new PersistedQueue.PersistedQueueError({ message, cause })
+
+const stopActivation = Effect.fnUntraced(function* (error: DriverError) {
+  const run = yield* currentActivation
+  if (!run) return false
+  const instance = yield* currentInstance
+  if (run.accepting) requestStop(run, { kind: "problem", error }, instance)
+  return true
+})
+
+const failQueue = Effect.fnUntraced(function* (message: string, error: DriverError) {
+  if (yield* stopActivation(error)) return yield* Effect.interrupt
+  return yield* queueError(message, error)
+})
 
 export const makeQueueFactory = Effect.gen(function* () {
   const factory = yield* PersistedQueue.makeFactory
@@ -59,9 +81,7 @@ export const makeQueueFactory = Effect.gen(function* () {
                     (): Effect.Effect<A, E | PersistedQueue.PersistedQueueError, R> => {
                       const claim = handoff.claim
                       if (!claim)
-                        return Effect.fail(
-                          queueError("Missing queue claim", badWire("QueueTake", "QueueItem")),
-                        )
+                        return failQueue("Missing queue claim", badWire("QueueTake", "QueueItem"))
                       return Effect.suspend(() => f(value, metadata)).pipe(
                         Effect.provideService(QueueClaim, claim),
                       )
@@ -97,6 +117,7 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
     Effect.sync(() => {
       if (handoff) handoff.failure = queueError("Queue settlement was not confirmed", error)
     }).pipe(
+      Effect.andThen(stopActivation(error)),
       Effect.andThen(signalMetrics("QueueSettlement", error._tag)),
       Effect.andThen(
         handoff ? Effect.void : Effect.logWarning("Queue settlement failed", error._tag),
@@ -105,16 +126,7 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
 
   const store = PersistedQueue.PersistedQueueStore.of({
     offer: (options) =>
-      durable.offer(options).pipe(
-        Effect.catch((error) =>
-          Effect.gen(function* () {
-            const run = yield* currentActivation
-            if (!run) return yield* queueError("Queue offer failed", error)
-            if (run.accepting) requestStop(run, { kind: "problem", error })
-            return yield* Effect.interrupt
-          }),
-        ),
-      ),
+      durable.offer(options).pipe(Effect.catch((error) => failQueue("Queue offer failed", error))),
 
     take: (options) =>
       Effect.uninterruptibleMask((restore) =>
@@ -136,23 +148,25 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
               const waiter = waiting.get(options.name) ?? { latch: Latch.makeUnsafe(), count: 0 }
               waiting.set(options.name, waiter)
               waiter.count++
-              const found = yield* durable.find(options.name, options.maxAttempts, restore).pipe(
-                Effect.flatMap((found) =>
-                  found || finite
-                    ? Effect.succeed(found)
-                    : restore(waiter.latch.await.pipe(Effect.timeoutOption("1 second"))).pipe(
-                        Effect.as(undefined),
-                      ),
-                ),
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    waiter.count--
-                    if (waiter.count === 0 && waiting.get(options.name) === waiter)
-                      waiting.delete(options.name)
-                  }),
-                ),
-                Effect.mapError((error) => queueError("Queue claim failed", error)),
-              )
+              const found = yield* durable
+                .find(options.name, options.maxAttempts, restore, finite?.requireBudget)
+                .pipe(
+                  Effect.flatMap((found) =>
+                    found || finite
+                      ? Effect.succeed(found)
+                      : restore(waiter.latch.await.pipe(Effect.timeoutOption("1 second"))).pipe(
+                          Effect.as(undefined),
+                        ),
+                  ),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      waiter.count--
+                      if (waiter.count === 0 && waiting.get(options.name) === waiter)
+                        waiting.delete(options.name)
+                    }),
+                  ),
+                  Effect.catch((error) => failQueue("Queue claim failed", error)),
+                )
               if (!found) {
                 if (finite) return yield* queueError("Queue has no eligible item", empty)
                 continue
@@ -170,13 +184,20 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
                       if (!retiring && claim.gate.open) yield* durable.renew(claim)
                     }
                   }).pipe(
-                    Effect.tapError((error) => signalMetrics("QueueRenew", error._tag)),
+                    Effect.tapError((error) =>
+                      stopActivation(error).pipe(
+                        Effect.andThen(signalMetrics("QueueRenew", error._tag)),
+                      ),
+                    ),
                     Effect.ignore,
                     Effect.updateContext<never, never>(ConsumedCapacity.detachContext),
                   ),
                 ),
               )
-              if (finite) finite.active = { claim, stopRenewal: () => heartbeat.interruptUnsafe() }
+              if (finite) {
+                finite.claimed = true
+                finite.active = { claim, stopRenewal: () => heartbeat.interruptUnsafe() }
+              }
               const watchdog = yield* Effect.forkDetach(
                 Effect.interruptible(
                   Effect.gen(function* () {
@@ -236,7 +257,7 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
                       handoff,
                       new WorkflowDeadline({
                         operation: "QueueSettlement",
-                        target: itemId(claim.key),
+                        target: yield* digestTarget(itemId(claim.key)),
                         handoffKnown: false,
                       }),
                     )
@@ -263,7 +284,7 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
                     unavailable = true
                   }),
                 ),
-                Effect.mapError((error) => queueError("Queue value unavailable", error)),
+                Effect.catch((error) => failQueue("Queue value unavailable", error)),
               )
               return { id: claim.key.itemId, attempts, element }
             }
@@ -273,7 +294,7 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
 
     cleanup: (options) =>
       operation("QueueCleanup", "queue", durable.cleanup(options)).pipe(
-        Effect.mapError((error) => queueError("Queue cleanup failed", error)),
+        Effect.catch((error) => failQueue("Queue cleanup failed", error)),
       ),
   })
 

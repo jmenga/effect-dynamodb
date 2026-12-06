@@ -298,8 +298,15 @@ it.effect(
       expect(env.rows("DeferredExit")).toHaveLength(0)
       expect(only(env.rows("QueueItem")).state?.S).toBe("processing")
       expect(only(env.rows("QueueItem")).attempts?.N).toBe("2")
+      const acknowledged = yield* Deferred.make<void>()
+      env.faults.afterWrite = (items) => {
+        if (items.some((item) => item.state?.S === "completed")) {
+          Deferred.doneUnsafe(acknowledged, Effect.void)
+        }
+        return false
+      }
       yield* Deferred.succeed(newReturn, undefined)
-      yield* TestClock.adjust(1)
+      yield* Deferred.await(acknowledged)
       expect(only(env.rows("QueueItem")).state?.S).toBe("completed")
       expect(env.rows("DeferredExit")).toHaveLength(1)
       yield* driver.drive(env.ticket("run", id))
@@ -550,10 +557,15 @@ it.effect(
       // The first pass skips the lane when its cutoff is before the Unix epoch.
       expect(queryCount()).toBe(before)
       yield* TestClock.adjust(1)
+      const cleaned = yield* Deferred.make<void>()
+      env.faults.afterWrite = () => {
+        if (env.rows("QueueItem").length === 1) Deferred.doneUnsafe(cleaned, Effect.void)
+        return false
+      }
       yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Layer.build(PersistedQueue.layerCleanup({ interval: "1 day" }))
-          yield* Effect.yieldNow
+          yield* Deferred.await(cleaned)
         }),
       )
       expect(only(env.rows("QueueItem")).itemId?.S).toBe("failed")

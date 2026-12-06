@@ -1,6 +1,7 @@
 import { Duration, Effect, Option } from "effect"
 import type { PersistedQueue } from "effect/persistence"
 import { Expression, Transaction } from "effect-dynamodb"
+import type { WorkflowDeadline } from "../Errors.js"
 import type { Ticket } from "./Definitions.js"
 import type { Execution } from "./Execution.js"
 import { currentSource } from "./Live.js"
@@ -137,12 +138,24 @@ export function queueStorage(
       ticket.kind !== kind ||
       ticket.workId !== itemId(row) ||
       time === undefined ||
-      (row.state === "processing" && ticket.due !== time + settings.skewMs) ||
-      (settled(row.state) && ticket.due !== time) ||
-      (row.state === "pending" && ticket.due !== time && ticket.due !== time + settings.skewMs)
+      ticket.due < time ||
+      (row.dueAt !== undefined && ticket.due !== row.dueAt) ||
+      ((settled(row.state) || (row.delayed === false && row.state === "pending")) &&
+        ticket.due !== time)
     )
       return yield* badWire("QueueTicket", "DueWork")
   })
+
+  // A legacy immediate offer and a delayed offer written with zero skew
+  // have the same evidence. Apply the reader margin to both.
+  const pendingCutoff = (row: Item, wall: number) =>
+    wall - (row.delayed === false ? 0 : settings.skewMs)
+
+  const eligible = (row: Item, ticket: Ticket, wall: number) =>
+    ticket.due <= wall &&
+    (row.state === "processing"
+      ? row.leaseUntil! <= wall - settings.skewMs
+      : row.visibleAt! <= pendingCutoff(row, wall))
 
   const notification = (ticket: Ticket) =>
     Effect.gen(function* () {
@@ -155,7 +168,7 @@ export function queueStorage(
     const seqKey = { queueName: key.queueName }
     const [prior] = yield* snapshot(name, itemId(key), e.QueueSequence.get(seqKey))
     const seq = yield* checkedInt((prior?.lastSequence ?? 0) + 1, "queueSequence", 1)
-    const value = { ...seqKey, lastSequence: seq }
+    const value = { ...seqKey, lastSequence: seq, walkAfter: prior?.walkAfter }
     return {
       seq,
       write: prior
@@ -239,6 +252,8 @@ export function queueStorage(
             claimEpoch: row?.claimEpoch ?? 0,
             attempts: 0,
             visibleAt,
+            dueAt: proposed.due,
+            delayed: Duration.isPositive(delay),
             sourceX: source?.key,
             wire,
           }
@@ -257,7 +272,7 @@ export function queueStorage(
               ticket ? storage.tmove(ticket, proposed) : e.DueWork.create(proposed),
             ],
             {
-              payload: { entity: "QueueValue", field: "element" },
+              payload: { entity: "QueueValue", field: "element", value: data.element },
               reconciled: read(name, key).pipe(
                 Effect.map(
                   ([saved]) => saved?.incarnation === incarnation && saved.seq === next.seq,
@@ -309,12 +324,16 @@ export function queueStorage(
           state: outcome.state,
           attempts: row.attempts - Number(outcome.refund),
           visibleAt,
+          dueAt: due,
+          delayed: visibleAt === undefined ? undefined : Duration.isPositive(delay),
         }
       : {
           ...base,
           state: outcome.state,
           visibleAt: undefined,
           settledAt: now,
+          dueAt: now,
+          delayed: undefined,
           lastFailureKind: outcome.reason,
         }
     const moved = release
@@ -333,7 +352,7 @@ export function queueStorage(
           ? [op.eq(t.owner, authority.claim.owner), op.gt(t.leaseUntil, authority.margin)]
           : row.state === "processing"
             ? [op.eq(t.owner, row.owner), op.lte(t.leaseUntil, authority.cutoff)]
-            : [op.lte(t.visibleAt, authority.wall)]),
+            : [op.lte(t.visibleAt, authority.cutoff)]),
       ),
     )
     const saved = yield* commit(
@@ -365,6 +384,7 @@ export function queueStorage(
     order: Order,
     maxAttempts: number,
     restore: Restore,
+    requireBudget: Effect.Effect<void, WorkflowDeadline>,
   ) {
     const name = "QueueClaim"
     const key = queueKey(order.queueName, order.itemId)
@@ -377,16 +397,18 @@ export function queueStorage(
       row.seq !== order.seq ||
       settled(row.state)
     )
-      return
+      return false
     yield* requireWire(row.wire, "QueueItem")
-    if (!ticket && row.state === "pending" && row.visibleAt === undefined) return
+    if (!ticket && row.state === "pending" && row.visibleAt === undefined) return false
     if (!ticket) return yield* badWire(name, "DueWork")
     yield* checkTicket(row, ticket)
     const sample = yield* sampleTime
-    const cutoff = sample.wall - settings.skewMs
-    if (ticket.due > sample.wall || (row.state === "processing" && row.leaseUntil! > cutoff)) return
+    if (!eligible(row, ticket, sample.wall)) return false
+    yield* requireBudget
+    const cutoff =
+      row.state === "processing" ? sample.wall - settings.skewMs : pendingCutoff(row, sample.wall)
     if (row.attempts >= maxAttempts) {
-      yield* applySettlement(
+      const saved = yield* applySettlement(
         row,
         ticket,
         { state: "failed", reason: "exhausted" },
@@ -394,7 +416,7 @@ export function queueStorage(
         sample,
         "QueueExhausted",
       )
-      return
+      return saved ? false : undefined
     }
     const epoch = yield* checkedInt(row.claimEpoch + 1, "queueEpoch", 1)
     const attempts = yield* checkedInt(row.attempts + 1, "queueAttempts", 1)
@@ -430,6 +452,8 @@ export function queueStorage(
           attempts,
           visibleAt: undefined,
           leaseUntil,
+          dueAt: recovery.due,
+          delayed: undefined,
         }).condition((t, op) =>
           op.and(
             op.eq(t.revision, row.revision),
@@ -438,7 +462,7 @@ export function queueStorage(
             op.eq(t.state, row.state),
             ...(row.state === "processing"
               ? [op.eq(t.owner, row.owner), op.lte(t.leaseUntil, cutoff)]
-              : [op.lte(t.visibleAt, sample.wall)]),
+              : [op.lte(t.visibleAt, cutoff)]),
           ),
         ),
         storage.tmove(ticket, recovery, sample.wall),
@@ -461,28 +485,66 @@ export function queueStorage(
     queueName: string,
     maxAttempts: number,
     restore: Restore,
+    requireBudget?: Effect.Effect<void, WorkflowDeadline>,
   ) {
+    const lane = queueLane(queueName)
+    const name = "QueueOrder"
+    const sequenceKey = { queueName }
+    const readProgress = snapshot(name, lane, e.QueueSequence.get(sequenceKey))
+    let [progress] = requireBudget ? yield* restore(readProgress) : []
+    const after = progress?.walkAfter
+
+    const saveProgress = Effect.fnUntraced(function* (walkAfter: number | undefined) {
+      if (!progress || progress.walkAfter === walkAfter) return
+      const revision = progress.revision + 1
+      const value = { queueName, lastSequence: progress.lastSequence, walkAfter }
+      const saved = yield* operation(
+        name,
+        lane,
+        commit(
+          name,
+          lane,
+          [e.QueueSequence.put(value).condition({ revision: progress.revision })],
+          {
+            reconciled: readProgress.pipe(
+              Effect.map(
+                ([current]) => current?.revision === revision && current.walkAfter === walkAfter,
+              ),
+            ),
+          },
+        ),
+      )
+      // Another walk or offer won the CAS. Keep scanning locally, and let
+      // the next invocation pick up the committed position.
+      progress = saved ? { ...value, revision } : undefined
+    })
+
     let position: string | undefined
     do {
-      let query = e.QueueOrder.primary({ queueName }).consistentRead().limit(32)
+      const ordered = e.QueueOrder.primary(sequenceKey).consistentRead().limit(32)
+      let query = after === undefined ? ordered : ordered.where((t, op) => op.gt(t.seq, after))
       if (position) query = query.startFrom(position)
-      const lane = queueLane(queueName)
-      const page = yield* restore(
-        operation("QueueOrder", lane, storage.read("QueueOrder", lane, query.fetch())),
-      )
+      const page = yield* restore(operation(name, lane, storage.read(name, lane, query.fetch())))
       for (const order of page.items) {
         yield* restore(Effect.void)
+        const id = itemId(order)
         const result = yield* operation(
           "QueueClaim",
-          itemId(order),
-          tryClaim(order, maxAttempts, restore),
+          id,
+          conflicts(
+            "QueueClaim",
+            id,
+            tryClaim(order, maxAttempts, restore, requireBudget ?? Effect.void),
+          ),
         )
         if (result) return result
+        yield* saveProgress(order.seq)
       }
       const next = Option.getOrUndefined(page.cursor)
-      if (next !== undefined && next === position) return yield* badWire("QueueOrder", "QueueOrder")
+      if (next !== undefined && next === position) return yield* badWire(name, name)
       position = next
     } while (position !== undefined)
+    yield* saveProgress(undefined)
   })
 
   const renew = Effect.fnUntraced(function* (claim: Claim) {
@@ -512,15 +574,16 @@ export function queueStorage(
               name,
               id,
               [
-                e.QueueItem.put({ ...stripRevision(row), leaseUntil }).condition((t, op) =>
-                  op.and(
-                    op.eq(t.revision, row.revision),
-                    op.eq(t.state, "processing"),
-                    op.eq(t.incarnation, claim.incarnation),
-                    op.eq(t.claimEpoch, claim.epoch),
-                    op.eq(t.owner, claim.owner),
-                    op.gt(t.leaseUntil, margin),
-                  ),
+                e.QueueItem.put({ ...stripRevision(row), leaseUntil, dueAt: moved.due }).condition(
+                  (t, op) =>
+                    op.and(
+                      op.eq(t.revision, row.revision),
+                      op.eq(t.state, "processing"),
+                      op.eq(t.incarnation, claim.incarnation),
+                      op.eq(t.claimEpoch, claim.epoch),
+                      op.eq(t.owner, claim.owner),
+                      op.gt(t.leaseUntil, margin),
+                    ),
                 ),
                 storage.tmove(ticket, moved),
               ],
@@ -616,6 +679,8 @@ export function queueStorage(
             state: "pending" as const,
             attempts: 0,
             visibleAt: now,
+            dueAt: now,
+            delayed: false,
             settledAt: undefined,
             lastFailureKind: undefined,
           }
@@ -721,5 +786,17 @@ export function queueStorage(
     }
   })
 
-  return { offer, find, renew, settle, load, redrive, cleanup, validateTicket, checkTicket, read }
+  return {
+    offer,
+    find,
+    renew,
+    settle,
+    load,
+    redrive,
+    cleanup,
+    validateTicket,
+    checkTicket,
+    eligible,
+    read,
+  }
 }

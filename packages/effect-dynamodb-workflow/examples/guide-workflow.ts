@@ -2,7 +2,9 @@
  * From the workspace root, after building core:
  * DYNAMODB_ENDPOINT=http://localhost:8000 npx tsx packages/effect-dynamodb-workflow/examples/guide-workflow.ts
  */
-import { Config, Console, Data, Effect, Layer, ManagedRuntime, Schedule, Schema } from "effect"
+import { argv } from "node:process"
+import { pathToFileURL } from "node:url"
+import { Config, ConfigProvider, Console, Data, Effect, Layer, ManagedRuntime, Option, Schedule, Schema } from "effect"
 import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { DynamoClient, Table } from "effect-dynamodb"
 import {
@@ -14,28 +16,30 @@ import {
   WorkflowDriver,
 } from "../src/index.js"
 
-const tableName = `workflow-guide-${crypto.randomUUID()}`
-
 // #region bindings
 const store = DynamoWorkflow.makeStore()
+const localClient = (endpoint: string) =>
+  DynamoClient.layer({
+    endpoint,
+    region: "us-east-1",
+    credentials: { accessKeyId: "local", secretAccessKey: "local" },
+  })
 const client = Layer.unwrap(
-  Config.String("DYNAMODB_ENDPOINT").pipe(
-    Config.withDefault("http://localhost:8000"),
+  Config.option(Config.String("DYNAMODB_ENDPOINT")).pipe(
     Effect.map((endpoint) =>
-      DynamoClient.layer({
-        endpoint,
-        region: "us-east-1",
-        credentials: { accessKeyId: "local", secretAccessKey: "local" },
+      Option.isSome(endpoint) ? localClient(endpoint.value) : DynamoClient.layerConfig({
+        region: Config.String("AWS_REGION").pipe(Config.withDefault("us-east-1")),
       }),
     ),
   ),
 )
-const backend = store.layer({
-  routes: { Import: { current: "2", supported: ["1", "2"] } },
-  leaseMs: 45_000,
-  renewMs: 10_000,
-  skewMs: 2_000,
-}).pipe(Layer.provide(Layer.merge(client, store.table.layer({ name: tableName }))))
+const backend = (tableName: string, database = client) =>
+  store.layer({
+    routes: { Import: { current: "2", supported: ["1", "2"] } },
+    leaseMs: 45_000,
+    renewMs: 10_000,
+    skewMs: 2_000,
+  }).pipe(Layer.provide(Layer.merge(database, store.table.layer({ name: tableName }))))
 // #endregion
 
 // #region workflow
@@ -90,9 +94,10 @@ const handlers = Layer.merge(
   Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("1")),
   Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("2")),
 )
-const live = Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
-  Layer.provideMerge(backend),
-)
+const live = (tableName: string, database = client) =>
+  Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
+    Layer.provideMerge(backend(tableName, database)),
+  )
 // #endregion
 
 // #region admission
@@ -111,7 +116,11 @@ const approve = (token: DurableDeferred.Token) =>
 // #endregion
 
 // #region lambda
-const runtime = ManagedRuntime.make(live)
+const runtime = ManagedRuntime.make(
+  Layer.unwrap(
+    Config.NonEmptyString("WORKFLOW_TABLE_NAME").pipe(Effect.map((name) => live(name))),
+  ).pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv()))),
+)
 export const scheduled = (event: unknown, context: Deadline) =>
   runtime.runPromise(Lambda.scheduled(event, context))
 export const streams = (event: StreamsEvent, context: Deadline) =>
@@ -132,7 +141,7 @@ const runWorker = Effect.scoped(
 
 class ExampleTimeout extends Data.TaggedError("ExampleTimeout") {}
 
-const provision = Effect.gen(function* () {
+const provision = Effect.fnUntraced(function* (tableName: string) {
   const db = yield* DynamoClient
   yield* db.createTable({
     TableName: tableName,
@@ -143,49 +152,55 @@ const provision = Effect.gen(function* () {
   return db
 })
 
-type Services = Layer.Success<typeof live>
+async function walkthrough() {
+  const tableName = `workflow-guide-${crypto.randomUUID()}`
+  const endpoint = await Effect.runPromise(
+    Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8000")),
+  )
+  const database = localClient(endpoint)
+  const local = live(tableName, database)
+  type Services = Layer.Success<typeof local>
+  const withRuntime = <A, E>(effect: Effect.Effect<A, E, Services>) => {
+    const worker = ManagedRuntime.make(local)
+    return worker.runPromise(effect).finally(() => worker.dispose())
+  }
 
-const withRuntime = <A, E>(
-  effect: Effect.Effect<A, E, Services>,
-) => {
-  const worker = ManagedRuntime.make(live)
-  return worker.runPromise(effect).finally(() => worker.dispose())
-}
-
-const provisioning = ManagedRuntime.make(client)
-try {
-  const db = await provisioning.runPromise(provision)
+  const provisioning = ManagedRuntime.make(database)
   try {
-    const { executionId, token } = await withRuntime(submit("report.csv"))
-    await withRuntime(approve(token))
-    for (let pass = 0; pass < 20; pass++) {
-      // #region cold-sweep
-      const worker = ManagedRuntime.make(live)
-      const result = await worker.runPromise(
-        Lambda.scheduled({}, { getRemainingTimeInMillis: () => 15_000 }, {
-          maxPages: 40,
-          maxClaims: 32,
-        }).pipe(Effect.andThen(Import.poll(executionId))),
-      ).finally(() => worker.dispose())
-      // #endregion
-      if (result._tag === "Some" && result.value._tag === "Complete") {
-        const value = await Effect.runPromise(result.value.exit)
-        if (value !== "imported:report.csv (indexed:report.csv)") {
-          throw new ExampleTimeout()
+    const db = await provisioning.runPromise(provision(tableName))
+    try {
+      const { executionId, token } = await withRuntime(submit("report.csv"))
+      await withRuntime(approve(token))
+      for (let pass = 0; pass < 20; pass++) {
+        // #region cold-sweep
+        const worker = ManagedRuntime.make(local)
+        const result = await worker.runPromise(
+          Lambda.scheduled({}, { getRemainingTimeInMillis: () => 15_000 }, {
+            maxPages: 40,
+            maxClaims: 32,
+          }).pipe(Effect.andThen(Import.poll(executionId))),
+        ).finally(() => worker.dispose())
+        // #endregion
+        if (result._tag === "Some" && result.value._tag === "Complete") {
+          const value = await Effect.runPromise(result.value.exit)
+          if (value !== "imported:report.csv (indexed:report.csv)") {
+            throw new ExampleTimeout()
+          }
+          await Effect.runPromise(Console.log(value))
+          break
         }
-        await Effect.runPromise(Console.log(value))
-        break
+        if (pass === 19) throw new ExampleTimeout()
+        await Effect.runPromise(Effect.sleep("150 millis"))
       }
-      if (pass === 19) throw new ExampleTimeout()
-      await Effect.runPromise(Effect.sleep("150 millis"))
+    } finally {
+      await Effect.runPromise(db.deleteTable({ TableName: tableName }))
     }
   } finally {
-    await Effect.runPromise(db.deleteTable({ TableName: tableName }))
+    await provisioning.dispose()
   }
-} finally {
-  await runtime.dispose()
-  await provisioning.dispose()
 }
+
+if (argv[1] && pathToFileURL(argv[1]).href === import.meta.url) await walkthrough()
 
 // Use runtime.runPromise(runWorker) in a long-running worker.
 export { runWorker }

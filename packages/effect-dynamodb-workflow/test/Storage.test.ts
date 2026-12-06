@@ -1,5 +1,6 @@
 import { it } from "@effect/vitest"
 import { Effect, Exit, Layer, Logger, Option, Schema } from "effect"
+import { PersistedQueue } from "effect/persistence"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import {
   BlobStore,
@@ -371,3 +372,104 @@ for (const suspend of [false, true]) {
     )
   }
 }
+
+it.effect(
+  "redacts the execution and reversible work ID in serialized storage errors and spans",
+  () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const id = yield* Task.execute({ id: "sensitive" }, { discard: true })
+      const ticket = env.ticket("run", id)
+      const attributes: unknown[] = []
+      env.faults.beforeSnapshot = () =>
+        Effect.gen(function* () {
+          const span = yield* Effect.currentSpan
+          attributes.push(Object.fromEntries(span.attributes))
+          return yield* new DynamoError({ operation: "read", cause: { id, workId: ticket.workId } })
+        }).pipe(Effect.catchTag("NoSuchElementError", () => Effect.die("missing workflow span")))
+      const failure = yield* WorkflowDriver.use((driver) => driver.drive(ticket)).pipe(Effect.flip)
+      expect(failure).toMatchObject({ target: expect.stringMatching(/^[a-f0-9]{64}$/) })
+      expect(attributes).toContainEqual(
+        expect.objectContaining({ "workflow.target": expect.stringMatching(/^[a-f0-9]{64}$/) }),
+      )
+      const serialized = JSON.stringify([failure, attributes])
+      expect(serialized).not.toContain(id)
+      expect(serialized).not.toContain(ticket.workId)
+    }).pipe(Effect.provide(live, { local: true }))
+  },
+)
+
+it.effect("enforces each encoded payload limit before an offload upload", () => {
+  const env = memory({ ...config, routes: {} })
+  const store = DynamoWorkflow.makeStore({ external: { threshold: 1_024 } })
+  const blobs = BlobStore.memory()
+  const options = {
+    ...config,
+    routes: { Limited: route },
+    payloadLimits: {
+      invocation: 1_000,
+      result: 1_000,
+      activity: 1_000,
+      deferred: 1_000,
+      queue: 1_000,
+    },
+  }
+  const Limited = Workflow.make("Limited", {
+    payload: { id: Schema.String, value: Schema.String },
+    success: Schema.String,
+    idempotencyKey: ({ id }) => id,
+  })
+  const big = "é".repeat(550)
+  const callback = DurableDeferred.make("limited", { success: Schema.String })
+  const services = Layer.mergeAll(
+    Layer.succeed(DynamoClient, env.client),
+    store.table.layer({ name: "workflow" }),
+    Layer.succeed(BlobStore, blobs),
+  )
+  const live = Limited.toLayer(({ id }) =>
+    id === "activity"
+      ? Activity.make({ name: "large", success: Schema.String, execute: Effect.succeed(big) })
+      : Effect.succeed(big),
+  ).pipe(Layer.provideMerge(store.layer(options).pipe(Layer.provide(services))))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const refused = (entity: string) => ({ _tag: "WorkflowPayloadTooLarge", entity })
+    const invocation = yield* Limited.execute(
+      { id: "invocation", value: big },
+      { discard: true },
+    ).pipe(Effect.exit)
+    expect(Exit.isFailure(invocation) && invocation.cause.reasons[0]).toMatchObject({
+      defect: refused("Invocation"),
+    })
+    for (const [id, entity] of [
+      ["result", "RunResult"],
+      ["activity", "ActivityExit"],
+    ]) {
+      const executionId = yield* Limited.execute({ id: id!, value: "" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", executionId)).pipe(Effect.flip)).toMatchObject(
+        refused(entity!),
+      )
+      expect(env.run(executionId).state?.S).toBe("parked")
+    }
+    const token = DurableDeferred.tokenFromExecutionId(callback, {
+      workflow: Limited,
+      executionId: "not-admitted",
+    })
+    const completion = yield* DurableDeferred.succeed(callback, { token, value: big }).pipe(
+      Effect.exit,
+    )
+    expect(Exit.isFailure(completion) && completion.cause.reasons[0]).toMatchObject({
+      defect: refused("DeferredExit"),
+    })
+    const queued = yield* PersistedQueue.PersistedQueueStore.use((store) =>
+      store.offer({ name: "limits", id: "queue", element: big, isCustomId: true }),
+    ).pipe(Effect.flip)
+    expect(queued.cause).toMatchObject(refused("QueueValue"))
+    expect(env.rows("Execution")).toHaveLength(2)
+    expect(env.rows("ActivityExit")).toHaveLength(0)
+    expect(env.rows("DeferredExit")).toHaveLength(0)
+    expect(env.rows("QueueValue")).toHaveLength(0)
+    expect(blobs.inspect().versions).toHaveLength(0)
+  }).pipe(Effect.provide(live, { local: true }))
+})

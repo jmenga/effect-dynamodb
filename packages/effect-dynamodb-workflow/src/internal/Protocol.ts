@@ -17,6 +17,19 @@ export type Route = {
   readonly supported: readonly string[]
 }
 
+/** Maximum UTF-8 bytes of each JSON wire payload, before packing or upload. */
+export type PayloadLimits = Readonly<
+  Partial<Record<"invocation" | "result" | "activity" | "deferred" | "queue", number>>
+>
+
+const offloadLimits = {
+  invocation: 1024 * 1024,
+  result: 1024 * 1024,
+  activity: 1024 * 1024,
+  deferred: 256 * 1024,
+  queue: 256 * 1024,
+} satisfies PayloadLimits
+
 export type Options = {
   readonly routes: Readonly<Record<string, Route>>
   readonly leaseMs?: number
@@ -26,6 +39,7 @@ export type Options = {
   readonly activationSliceMs?: number
   readonly handoffReserveMs?: number
   readonly retentionMs?: number
+  readonly payloadLimits?: PayloadLimits
   readonly dispatcher?: Dispatcher
 }
 
@@ -46,7 +60,7 @@ export function layoutOf(layout: Layout) {
   return { shards, slices }
 }
 
-export const settings = Effect.fnUntraced(function* (options: Options) {
+export const settings = Effect.fnUntraced(function* (options: Options, external = false) {
   const {
     leaseMs = 45000,
     renewMs = 10000,
@@ -74,6 +88,11 @@ export const settings = Effect.fnUntraced(function* (options: Options) {
   if (!options.routes || typeof options.routes !== "object" || Array.isArray(options.routes)) {
     return yield* configError("routes")
   }
+  const payloadLimits = { ...(external ? offloadLimits : {}), ...options.payloadLimits }
+  for (const [key, limit] of Object.entries(payloadLimits)) {
+    if (!Object.hasOwn(offloadLimits, key) || !integer(limit, 1))
+      return yield* configError(`payloadLimits.${key}`)
+  }
   const routes = new Map<string, Route>()
   for (const [name, route] of Object.entries(options.routes)) {
     if (
@@ -98,6 +117,7 @@ export const settings = Effect.fnUntraced(function* (options: Options) {
     handoffReserveMs,
     retentionMs,
     dispatcher,
+    payloadLimits,
   }
 })
 

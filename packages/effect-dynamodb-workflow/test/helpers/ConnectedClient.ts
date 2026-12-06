@@ -1,16 +1,34 @@
 import type { AttributeValue, TransactWriteItemsCommandInput } from "@aws-sdk/client-dynamodb"
-import { Config, Data, Effect, Layer } from "effect"
+import { Config, ConfigProvider, Data, Effect, Layer } from "effect"
 import { DynamoClient, type DynamoClientError, DynamoError } from "effect-dynamodb"
+
+export const readConfig = <A>(config: Config.Config<A>) =>
+  Effect.runSync(
+    config.pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv())),
+  )
 
 export const endpoint = Config.String("DYNAMODB_ENDPOINT").pipe(
   Config.withDefault("http://localhost:8000"),
 )
 
-export function reachable(url: string, method = "GET") {
-  return fetch(url, { method, signal: AbortSignal.timeout(1000) }).then(
-    () => true,
+export class ConnectedServiceUnavailable extends Data.TaggedError("ConnectedServiceUnavailable")<{
+  readonly service: string
+}> {}
+
+export async function requireService(service: string, url: string, method = "GET") {
+  const available = await fetch(url, { method, signal: AbortSignal.timeout(1000) }).then(
+    (response) => response.ok || (method === "POST" && response.status === 400),
     () => false,
   )
+  if (available) return true
+  const { ci, skip } = readConfig(
+    Config.all({
+      ci: Config.String("CI").pipe(Config.withDefault("false")),
+      skip: Config.Boolean("WORKFLOW_SKIP_UNAVAILABLE_LOCAL").pipe(Config.withDefault(false)),
+    }),
+  )
+  if (skip && ci !== "true" && ci !== "1") return false
+  throw new ConnectedServiceUnavailable({ service })
 }
 
 export const clientLayer = Layer.unwrap(

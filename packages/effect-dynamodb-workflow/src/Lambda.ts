@@ -1,4 +1,4 @@
-import { Effect, Option } from "effect"
+import { Cause, Effect, Exit, Option } from "effect"
 import { type DriverError, WorkflowDeadline, WorkflowInputError } from "./Errors.js"
 import { bridgeOf, type StreamRecord } from "./internal/DriverBridge.js"
 import { parseHint } from "./internal/Protocol.js"
@@ -20,6 +20,10 @@ const remaining = (ctx: Deadline, caller?: () => number) => () => {
   return Number.isNaN(time) ? 0 : time
 }
 
+const maxRecords = 10_000
+const maxBodyBytes = 4096
+const utf8 = new TextEncoder()
+
 const input = (operation: string, field: string) => new WorkflowInputError({ operation, field })
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0
@@ -37,14 +41,15 @@ export const streams = (event: StreamsEvent, ctx: Deadline, dispatcher?: Dispatc
       const driver = yield* WorkflowDriver
       const bound = bridgeOf(driver)
       const remainingMillis = remaining(ctx)
-      if (!Array.isArray(event?.Records)) return yield* input("Streams", "Records")
+      if (!Array.isArray(event?.Records) || event.Records.length > maxRecords)
+        return yield* input("Streams", "Records")
       const records: readonly StreamRecord[] = event.Records
       for (const record of records) {
         const id = record?.dynamodb?.SequenceNumber
         if (!identifier(id)) return yield* input("Streams", "SequenceNumber")
         const available = remainingMillis() - bound.reserveMs
         if (available <= 0) return { batchItemFailures: [{ itemIdentifier: id }] }
-        const result = yield* Effect.result(
+        const result = yield* Effect.exit(
           Effect.gen(function* () {
             const hint = yield* bound.streamHint(record)
             if (Option.isNone(hint)) return
@@ -63,7 +68,10 @@ export const streams = (event: StreamsEvent, ctx: Deadline, dispatcher?: Dispatc
               return yield* new WorkflowDeadline({ operation: "Streams", handoffKnown: false })
           }),
         )
-        if (result._tag === "Failure") return { batchItemFailures: [{ itemIdentifier: id }] }
+        if (Exit.isFailure(result)) {
+          if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt
+          return { batchItemFailures: [{ itemIdentifier: id }] }
+        }
       }
       return { batchItemFailures: [] }
     }),
@@ -75,7 +83,8 @@ export const sqs = (event: SqsEvent, ctx: Deadline) =>
       const driver = yield* WorkflowDriver
       const bound = bridgeOf(driver)
       const remainingMillis = remaining(ctx)
-      if (!Array.isArray(event?.Records)) return yield* input("SQS", "Records")
+      if (!Array.isArray(event?.Records) || event.Records.length > maxRecords)
+        return yield* input("SQS", "Records")
       const records: readonly SqsRecord[] = event.Records
       for (const [offset, record] of records.entries()) {
         const result = yield* Effect.result(
@@ -86,7 +95,12 @@ export const sqs = (event: SqsEvent, ctx: Deadline) =>
                 operation: "SQS",
                 handoffKnown: false,
               })
-            if (typeof record.body !== "string") return yield* input("SQS", "body")
+            if (
+              typeof record.body !== "string" ||
+              record.body.length > maxBodyBytes ||
+              utf8.encode(record.body).byteLength > maxBodyBytes
+            )
+              return yield* input("SQS", "body")
             const body: unknown = yield* Effect.try({
               try: () => JSON.parse(record.body) as unknown,
               catch: () => input("SQS", "body"),

@@ -5,6 +5,7 @@ import { TestClock } from "effect/testing"
 import { Activity, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import { DynamoValidationError } from "effect-dynamodb"
 import { expect } from "vitest"
+import { makeRecordingTable } from "../../effect-dynamodb/test/helpers/RecordingTable.js"
 import { WorkflowDriver } from "../src/index.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 
@@ -15,6 +16,28 @@ const waiting = DurableDeferred.make("hold")
 const key = (workflowName: string, executionId: string) => ({ workflowName, executionId })
 const columns = (op: { readonly ExpressionAttributeNames?: Record<string, string> | undefined }) =>
   Object.values(op.ExpressionAttributeNames ?? {})
+
+function predicates(
+  op:
+    | {
+        readonly ConditionExpression?: string | undefined
+        readonly ExpressionAttributeNames?: Record<string, string> | undefined
+        readonly ExpressionAttributeValues?: Record<string, AttributeValue> | undefined
+      }
+    | undefined,
+) {
+  return (op?.ConditionExpression ?? "")
+    .replace(/[#:]\w+/g, (alias) => {
+      if (alias.startsWith("#")) return op?.ExpressionAttributeNames?.[alias] ?? alias
+      const value = op?.ExpressionAttributeValues?.[alias]
+      if (value?.N !== undefined) return value.N
+      return JSON.stringify(value?.S ?? value?.BOOL ?? value)
+    })
+    .replace(/[()]/g, "")
+    .split(/\s+AND\s+/)
+    .map((part) => part.trim())
+    .sort()
+}
 
 function actions(env: ReturnType<typeof memory>) {
   return env.table
@@ -67,23 +90,66 @@ it.effect("pins exact admission, Park, Wake, Finish, delivery, Forget and Collec
     expect(parked).toHaveLength(2)
     expect(parked[0]?.map(({ Put }) => entity(Put?.Item))).toEqual(["Wf1Execution", "Wf1DueWork"])
     expect(parked[0]?.[0]?.Put?.Item?.epoch?.N).toBe("1")
-    expect(columns(parked[0]?.[0]?.Put ?? {})).toEqual(
-      expect.arrayContaining(["revision", "state"]),
+    const claimHeader = parked[0]?.[0]?.Put
+    const claimTicket = parked[0]?.[1]?.Put
+    expect(predicates(claimHeader)).toEqual(
+      expect.arrayContaining(["revision = 1", 'state = "ready"']),
     )
-    expect(columns(parked[0]?.[1]?.Put ?? {})).toEqual(
-      expect.arrayContaining(["due", "kind", "generation"]),
+    expect(predicates(claimTicket)).toEqual(
+      ["due <= 0", `generation = ${JSON.stringify(old.generation)}`, 'kind = "run"'].sort(),
     )
     expect(parked[1]?.map(({ Put }) => entity(Put?.Item))).toEqual([
       "Wf1Execution",
       "Wf1RunResult",
       undefined,
     ])
-    expect(columns(parked[1]?.[0]?.Put ?? {})).toEqual(
-      expect.arrayContaining(["revision", "owner", "epoch", "leaseUntil"]),
+    const park = parked[1]?.[0]?.Put
+    const deleteRecovery = parked[1]?.[2]?.Delete
+    const owner = JSON.stringify(claimHeader?.Item?.owner?.S)
+    const recovery = JSON.stringify(claimTicket?.Item?.generation?.S)
+    expect(predicates(park)).toEqual(
+      expect.arrayContaining([
+        "revision = 2",
+        "epoch = 1",
+        "leaseUntil > 0",
+        `owner = ${owner}`,
+        'state = "running"',
+      ]),
     )
-    expect(columns(parked[1]?.[2]?.Delete ?? {})).toEqual(
-      expect.arrayContaining(["generation", "kind"]),
-    )
+    expect(predicates(deleteRecovery)).toEqual([`generation = ${recovery}`, 'kind = "run"'].sort())
+    expect(recovery).not.toBe(JSON.stringify(old.generation))
+
+    // Reapply the recorded guards to stored images with exactly one changed
+    // field at a time. The old owner loses at the strict lease boundary.
+    const admitted = claimHeader!.Item!
+    const readyTicket = claimTicket!.Item!
+    const claims = makeRecordingTable()
+    const check = (
+      write: NonNullable<TransactWriteItem["Put"]> | NonNullable<TransactWriteItem["Delete"]>,
+      Key: Record<string, AttributeValue>,
+    ) => ({
+      ConditionCheck: {
+        TableName: write.TableName,
+        Key,
+        ConditionExpression: write.ConditionExpression,
+        ExpressionAttributeNames: write.ExpressionAttributeNames,
+        ExpressionAttributeValues: write.ExpressionAttributeValues,
+      },
+    })
+    const hKey = { pk: admitted.pk!, sk: admitted.sk! }
+    const tKey = { pk: readyTicket.pk!, sk: readyTicket.sk! }
+    const send = (item: TransactWriteItem) =>
+      claims.client.transactWriteItems({ TransactItems: [item] }).pipe(Effect.result)
+    claims.seed("workflow", admitted)
+    claims.seed("workflow", readyTicket)
+    expect((yield* send(check(park!, hKey)))._tag).toBe("Success")
+    expect((yield* send(check(deleteRecovery!, tKey)))._tag).toBe("Success")
+    claims.seed("workflow", { ...admitted, leaseUntil: { N: "0" } })
+    expect((yield* send(check(park!, hKey)))._tag).toBe("Failure")
+    claims.seed("workflow", { ...admitted, epoch: { N: "2" } })
+    expect((yield* send(check(park!, hKey)))._tag).toBe("Failure")
+    claims.seed("workflow", { ...readyTicket, generation: { S: old.generation } })
+    expect((yield* send(check(deleteRecovery!, tKey)))._tag).toBe("Failure")
     expect(yield* driver.drive(old)).toBe("stale")
     const token = DurableDeferred.tokenFromExecutionId(waiting, { workflow: Plan, executionId: id })
     yield* DurableDeferred.done(waiting, { token, exit: Exit.void })
@@ -298,6 +364,7 @@ it.effect(
     const env = memory({ ...config, routes: { Plan: route } })
     let compensated = 0
     let released = 0
+    const entered = Deferred.makeUnsafe<void>()
     const live = Plan.toLayer(() =>
       Effect.gen(function* () {
         const instance = yield* WorkflowEngine.WorkflowInstance
@@ -311,6 +378,7 @@ it.effect(
             released++
           }),
         ).pipe(Effect.provideService(Scope.Scope, instance.scope))
+        yield* Deferred.succeed(entered, undefined)
         yield* Effect.never
       }),
     ).pipe(Layer.provideMerge(env.backend))
@@ -318,6 +386,7 @@ it.effect(
       const driver = yield* WorkflowDriver
       const id = yield* Plan.execute({ id: "resources" }, { discard: true })
       const running = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      yield* Deferred.await(entered)
       yield* TestClock.adjust(config.activationSliceMs - config.handoffReserveMs)
       expect(yield* Fiber.join(running)).toBe("yielded")
       expect(released).toBe(1)

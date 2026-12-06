@@ -16,11 +16,7 @@ export class WorkflowConfigError extends Data.TaggedError("WorkflowConfigError")
 }
 
 export class WorkflowRevisionError extends Data.TaggedError("WorkflowRevisionError")<
-  Operation & {
-    readonly workflowName?: string
-    readonly revision?: string
-    readonly queueName?: string
-  }
+  Operation & { readonly target: string }
 > {
   readonly code = "EDD-9188"
 }
@@ -36,7 +32,9 @@ export class WorkflowWireError extends Data.TaggedError("WorkflowWireError")<
   readonly code = "EDD-9189"
 }
 
-export class WorkflowExpired extends Data.TaggedError("WorkflowExpired")<Operation & ExecutionKey> {
+export class WorkflowExpired extends Data.TaggedError("WorkflowExpired")<
+  Operation & { readonly target: string }
+> {
   readonly code = "EDD-9190"
 }
 

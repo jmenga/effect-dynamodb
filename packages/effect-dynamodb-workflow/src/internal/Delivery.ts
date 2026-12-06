@@ -1,16 +1,19 @@
 import { Effect, Option } from "effect"
 import { Expression, Transaction } from "effect-dynamodb"
-import type { ExecutionKey } from "../Errors.js"
+import { type ExecutionKey, WorkflowStorageError } from "../Errors.js"
 import type { ActiveHeader, Ticket } from "./Definitions.js"
 import type { Execution } from "./Execution.js"
 import { checkedInt, keyOf, uuid, validateKey, workId } from "./Protocol.js"
 import {
   activeHeader,
   conflicts,
+  observeDelivery,
+  observePins,
   operation,
   type Storage,
   sameKey,
   signalMetrics,
+  storageCause,
   target,
   type Write,
   wallMillis,
@@ -19,8 +22,8 @@ import {
 import { badWire } from "./Wire.js"
 
 export function invalidCursor(error: unknown) {
-  if (!error || typeof error !== "object" || !("cause" in error)) return false
-  const cause = error.cause
+  if (!(error instanceof WorkflowStorageError)) return false
+  const cause = storageCause(error)
   if (!cause || typeof cause !== "object" || !("cause" in cause) || !("_tag" in cause)) return false
   if (
     cause._tag !== "ValidationError" ||
@@ -167,6 +170,7 @@ export function delivery(storage: Storage, execution: Execution) {
       ],
       hint: plan.hint,
       continuation,
+      pins: c.pins - 1,
     }
   })
 
@@ -185,6 +189,9 @@ export function delivery(storage: Storage, execution: Execution) {
           if (job?.generation !== candidate.generation || job.due > now) return false
           if (row?.state !== "terminal" || row[flag]) return yield* badWire(name, "Execution")
           const h = yield* activeHeader(row, name)
+          const backlog = Number(!h.inDone) + Number(!h.outDone)
+          yield* observeDelivery("observe", backlog)
+          yield* observePins("observe", h.pins)
           const plan = yield* flag === "inDone" ? inbound(h, job, now) : outbound(h, job, now)
           const outer: readonly Write[] = plan.continuation
             ? [storage.hcheck(h), storage.tmove(job, plan.continuation, now)]
@@ -198,6 +205,9 @@ export function delivery(storage: Storage, execution: Execution) {
             }))
           )
             return undefined
+          if ("pins" in plan && typeof plan.pins === "number")
+            yield* observePins("release", plan.pins)
+          if (!plan.continuation) yield* observeDelivery("complete", backlog - 1)
           if (plan.hint) yield* storage.notify(plan.hint)
           if (plan.continuation) yield* storage.notify(plan.continuation)
           return true

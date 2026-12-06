@@ -117,7 +117,7 @@ it.effect(
         const driver = yield* WorkflowDriver
         expect(yield* driver.drive(ticket).pipe(Effect.flip)).toMatchObject({
           _tag: "WorkflowRevisionError",
-          revision: "1",
+          target: expect.stringMatching(/^[a-f0-9]{64}$/),
         })
         expect(env.ticket("run", ids[0])).toEqual(ticket)
       }).pipe(

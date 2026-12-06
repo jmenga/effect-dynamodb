@@ -9,7 +9,7 @@ import {
 import type { Header, ResultRow } from "./Definitions.js"
 import type { Execution } from "./Execution.js"
 import { codec, type Registrations } from "./Registration.js"
-import { activeHeader, operation, target } from "./Storage.js"
+import { activeHeader, digestTarget, operation, target } from "./Storage.js"
 import { badWire, decodeExit, defectCodec, requireWire } from "./Wire.js"
 
 type Result = Workflow.Result<unknown, unknown>
@@ -53,10 +53,11 @@ export function results(execution: Execution, registrations: Registrations, watc
       return { kind: "result", result: new Workflow.Complete({ exit: Exit.interrupt() }) }
     }
     const registration = registrations.get(h.workflowName, active.handlerRevision)
-    const unavailable = new WorkflowRevisionError({
-      operation: "ReadResult",
-      workflowName: h.workflowName,
-      revision: active.handlerRevision,
+    const unavailable = Effect.gen(function* () {
+      return yield* new WorkflowRevisionError({
+        operation: "ReadResult",
+        target: yield* digestTarget(target(h)),
+      })
     })
     if (row.kind === "fault") {
       const exit = yield* decodeExit(row.data, "RunResult", {
@@ -102,7 +103,10 @@ export function results(execution: Execution, registrations: Registrations, watc
       while (true) {
         const observation = yield* get(key)
         if (observation.kind === "forgotten")
-          return yield* new WorkflowExpired({ operation: "AwaitComplete", ...key })
+          return yield* new WorkflowExpired({
+            operation: "AwaitComplete",
+            target: yield* digestTarget(target(key)),
+          })
         if (
           observation.kind === "fault" ||
           (observation.kind === "result" && observation.result._tag === "Complete")

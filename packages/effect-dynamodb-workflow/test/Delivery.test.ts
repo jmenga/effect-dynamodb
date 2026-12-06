@@ -1,6 +1,9 @@
+import { TransactionCanceledException } from "@aws-sdk/client-dynamodb"
 import { it } from "@effect/vitest"
-import { Cause, Effect, Exit, Layer, Option, Schema } from "effect"
-import { DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Metric, Option, Schema } from "effect"
+import { TestClock } from "effect/testing"
+import { Activity, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
+import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { WorkflowDriver } from "../src/index.js"
 import { config, hint, memory, route } from "./helpers/Memory.js"
@@ -179,3 +182,91 @@ it.effect(
     }).pipe(Effect.provide(live, { local: true }))
   },
 )
+
+it.effect("exports bounded pin, delivery backlog, conflict retry, and replay metrics", () => {
+  const env = memory({ ...config, routes: { Parent: route, Child: route } })
+  const live = Layer.merge(
+    Child.toLayer(({ id }) => Effect.succeed(id)),
+    Parent.toLayer(({ id }) =>
+      Activity.make({ name: "cached", execute: Effect.void }).pipe(
+        Effect.andThen(Child.execute({ id })),
+      ),
+    ),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const parent = yield* Parent.execute({ id: "metric" }, { discard: true })
+    yield* driver.drive(env.ticket("run", parent))
+    const child = yield* Child.executionId({ id: "metric" })
+    const conflict = yield* Deferred.make<void>()
+    env.faults.beforeTransaction = (request) => {
+      if (!request.TransactItems?.some(({ Put }) => Put?.Item?.state?.S === "terminal"))
+        return Effect.void
+      env.faults.beforeTransaction = undefined
+      return Deferred.succeed(conflict, undefined).pipe(
+        Effect.andThen(
+          Effect.fail(
+            new DynamoError({
+              operation: "TransactWriteItems",
+              cause: new TransactionCanceledException({
+                message: "Conditional conflict",
+                $metadata: {},
+                CancellationReasons: request.TransactItems.map(({ Delete }) => ({
+                  Code: Delete?.Key?.pk?.S?.includes("Wf1DueWork")
+                    ? "ConditionalCheckFailed"
+                    : "None",
+                })),
+              }),
+            }),
+          ),
+        ),
+      )
+    }
+    const finishing = yield* driver.drive(env.ticket("run", child)).pipe(Effect.forkScoped)
+    yield* Deferred.await(conflict)
+    yield* TestClock.adjust(100)
+    expect(yield* Fiber.join(finishing)).toBe("advanced")
+    while (!env.run(child).inDone?.BOOL) yield* driver.drive(env.ticket("in", child))
+    yield* driver.drive(env.ticket("run", parent))
+    while (!env.run(parent).outDone?.BOOL) yield* driver.drive(env.ticket("out", parent))
+    const metrics = yield* Metric.snapshot
+    expect(metrics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "effect_dynamodb.workflow.open_pins",
+          attributes: { transition: "acquire" },
+          state: expect.objectContaining({ sum: 1 }),
+        }),
+        expect.objectContaining({
+          id: "effect_dynamodb.workflow.open_pins",
+          attributes: { transition: "release" },
+          state: expect.objectContaining({ sum: 0 }),
+        }),
+        expect.objectContaining({
+          id: "effect_dynamodb.workflow.delivery_backlog",
+          attributes: { transition: "enqueue" },
+          state: expect.objectContaining({ sum: 4 }),
+        }),
+        expect.objectContaining({
+          id: "effect_dynamodb.workflow.delivery_backlog",
+          attributes: { transition: "complete" },
+          state: expect.objectContaining({ sum: 2 }),
+        }),
+        expect.objectContaining({
+          id: "effect_dynamodb.workflow.events",
+          attributes: { operation: "Finish", outcome: "conflict-retry" },
+          state: expect.objectContaining({ count: 1 }),
+        }),
+        expect.objectContaining({
+          id: "effect_dynamodb.workflow.events",
+          attributes: { operation: "Activity", outcome: "replay" },
+          state: expect.objectContaining({ count: 1 }),
+        }),
+      ]),
+    )
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(live, { local: true }),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
+  )
+})

@@ -13,7 +13,7 @@ Supply its name to `store.table.layer({ name })`, configure revision routes in
 `store.layer({ routes })`, and register handlers with `Workflow.toLayer`.
 Keep pinned revisions available while older executions drain.
 
-Run `WorkflowDriver.run()` in a scoped worker or invoke `Lambda.scheduled`
+Run `WorkflowDriver.use((driver) => driver.run())` in a scoped worker or invoke `Lambda.scheduled`
 on a recurring trigger. Streams with `NEW_AND_OLD_IMAGES` and SQS can deliver
 hints to reduce latency. Scheduled sweeps recover dropped hints and clocks
 that become due. Use `DynamoWorkflow.queueConsumer` for bounded queue workers
@@ -27,4 +27,5 @@ permanent marker for forgotten execution IDs.
 
 See the [workflow guide](https://jmenga.github.io/effect-dynamodb/guides/workflows/)
 for provisioning, configuration, Lambda wiring, and the runnable DynamoDB
-Local example.
+Local example. The connected suites require their emulators. For an
+opt-in local skip, set `WORKFLOW_SKIP_UNAVAILABLE_LOCAL=true`.

@@ -7,6 +7,7 @@ import { WorkflowDriver } from "../WorkflowDriver.js"
 import { bridgeOf } from "./DriverBridge.js"
 import { cleanWorkerContext } from "./Live.js"
 import { type FiniteTake, isEmpty } from "./QueueStore.js"
+import { digestTarget } from "./Storage.js"
 
 type QueueCodecServices<P extends Schema.Top, S extends Schema.Top, E extends Schema.Top> =
   | P["EncodingServices"]
@@ -66,7 +67,7 @@ export function queueConsumer<P extends Schema.Top, S extends Schema.Top, E exte
               DurableDeferred.done(queue.deferred, { token: item.token, exit }),
             ),
             Effect.withSpan(
-              `${name}/worker`,
+              "Workflow.QueueHandler",
               {
                 parent: Tracer.externalSpan({
                   traceId: item.traceId,
@@ -93,14 +94,18 @@ export function queueConsumer<P extends Schema.Top, S extends Schema.Top, E exte
               if (Cause.isDieReason(reason) && isDriverError(reason.defect))
                 return Effect.fail(reason.defect)
             }
-            return Effect.fail(
-              new WorkflowStorageError({
-                operation: "QueueConsume",
-                target: name,
-                cause,
-                retryable: false,
-                uncertain: false,
-              }),
+            return digestTarget(name).pipe(
+              Effect.flatMap((target) =>
+                Effect.fail(
+                  new WorkflowStorageError({
+                    operation: "QueueConsume",
+                    target,
+                    cause: { _tag: "QueueConsumerFailure" },
+                    retryable: false,
+                    uncertain: false,
+                  }),
+                ),
+              ),
             )
           }),
         )

@@ -3,13 +3,16 @@ import { Expression, Transaction } from "effect-dynamodb"
 import { type ExecutionKey, WorkflowExpired } from "../Errors.js"
 import type { ActiveHeader, Header, ResultRow, Ticket } from "./Definitions.js"
 import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
-import { currentClaimGuard } from "./QueueClaim.js"
+import { claimCheck, claimUseMargin, currentClaim, currentClaimGuard } from "./QueueClaim.js"
 import {
   activeHeader,
   conflicts,
+  digestTarget,
   hasOwner,
   lost,
   type Owner,
+  observeDelivery,
+  observePins,
   operation,
   type Storage,
   sameKey,
@@ -136,7 +139,10 @@ export function execution(storage: Storage) {
         Effect.gen(function* () {
           const found = Option.getOrUndefined(yield* storage.header(name, key))
           if (found?.state === "forgotten")
-            return yield* new WorkflowExpired({ operation: name, ...key })
+            return yield* new WorkflowExpired({
+              operation: name,
+              target: yield* digestTarget(target(key)),
+            })
           if (found) {
             yield* requireWire(found.wire, "Execution")
             if (!link) {
@@ -152,7 +158,10 @@ export function execution(storage: Storage) {
               e.ChildOf.get(link.outbound),
             )
             if (child?.state === "forgotten")
-              return yield* new WorkflowExpired({ operation: name, ...key })
+              return yield* new WorkflowExpired({
+                operation: name,
+                target: yield* digestTarget(target(key)),
+              })
             if (!child) return yield* badWire(name, "Execution")
             const h = yield* activeHeader(child, name)
             const margin = yield* sampleOwner(source!, settings, name)
@@ -179,7 +188,9 @@ export function execution(storage: Storage) {
                 ).pipe(Effect.map(([a, b]) => a?.linkId === linkId && b?.linkId === linkId)),
               },
             )
-            return committed ? true : undefined
+            if (!committed) return undefined
+            yield* observePins("acquire", pins)
+            return true
           }
           prepared ??= yield* invocation
           const now = yield* wallMillis
@@ -216,7 +227,7 @@ export function execution(storage: Storage) {
                 : []),
             ],
             {
-              payload: { entity: "Invocation", field: "payload" },
+              payload: { entity: "Invocation", field: "payload", value: prepared.payload },
               reconciled: snapshot(
                 name,
                 target(key),
@@ -235,6 +246,7 @@ export function execution(storage: Storage) {
             },
           )
           if (!started) return undefined
+          if (link) yield* observePins("acquire", 1)
           yield* notify(ticket)
           return true
         }),
@@ -307,8 +319,11 @@ export function execution(storage: Storage) {
               },
             )
             if (!changed) return undefined
-            yield* notify(ticket)
-            return true
+            const displaced =
+              h.state === "running" && h.owner !== undefined
+                ? { owner: h.owner, epoch: h.epoch }
+                : undefined
+            return { ticket, displaced }
           }
 
           if (name === "Interrupt" && h.cancel !== "none") return true
@@ -335,13 +350,14 @@ export function execution(storage: Storage) {
           yield* notify(plan.hint)
           return true
         }),
-      ).pipe(Effect.asVoid),
+      ),
     )
 
   const claim = (
     candidate: Ticket,
     key: ExecutionKey,
     registered: (revision: string) => Effect.Effect<void, import("../Errors.js").DriverError>,
+    requireBudget: Effect.Effect<void, import("../Errors.js").WorkflowDeadline>,
   ) =>
     operation(
       "Claim",
@@ -391,6 +407,7 @@ export function execution(storage: Storage) {
             pending: "none",
             failedPark: false,
           } as const
+          yield* requireBudget
           const owned = yield* commit(
             "Claim",
             target(key),
@@ -536,7 +553,14 @@ export function execution(storage: Storage) {
                 : [storage.tmove(current, next)]),
             ],
             {
-              ...(park && { payload: { entity: "RunResult", field: "data" } }),
+              ...(park && {
+                payload: {
+                  entity: "RunResult",
+                  field: "data",
+                  value: suspended.data,
+                  internal: block,
+                },
+              }),
               reconciled: readRun(name, owner.key).pipe(
                 Effect.map(
                   ([actual, due]) =>
@@ -669,7 +693,7 @@ export function execution(storage: Storage) {
               ...(forget ? [e.DueWork.create(forget)] : []),
             ],
             {
-              payload: { entity: "RunResult", field: "data" },
+              payload: { entity: "RunResult", field: "data", value: data, internal: !ownership },
               reconciled: snapshot(
                 name,
                 target(key),
@@ -687,6 +711,7 @@ export function execution(storage: Storage) {
             },
           )
           if (!changed) return undefined
+          yield* observeDelivery("enqueue", 2)
           yield* notify(inbound)
           yield* notify(outbound)
           if (forget && forget.due <= now) yield* notify(forget)
@@ -719,6 +744,10 @@ export function execution(storage: Storage) {
             e.Execution.get(owner.key),
             e.ActivityExit.get(key),
           )
+          const claim = yield* currentClaim
+          const claimGuard = claim
+            ? [claimCheck(storage, claim, yield* claimUseMargin(claim, storage, "RecordActivity"))]
+            : []
           const margin = yield* sampleOwner(owner, settings, "RecordActivity")
           if (!hasOwner(row, owner, margin)) return yield* lost(owner, "RecordActivity")
           if (recorded) {
@@ -728,9 +757,13 @@ export function execution(storage: Storage) {
           const created = yield* commit(
             "RecordActivity",
             target(owner.key),
-            [storage.scheck(owner, margin), e.ActivityExit.create({ ...key, wire, exit })],
+            [
+              ...claimGuard,
+              storage.scheck(owner, margin),
+              e.ActivityExit.create({ ...key, wire, exit }),
+            ],
             {
-              payload: { entity: "ActivityExit", field: "exit" },
+              payload: { entity: "ActivityExit", field: "exit", value: exit },
               reconciled: snapshot(
                 "RecordActivity",
                 target(owner.key),
@@ -739,7 +772,10 @@ export function execution(storage: Storage) {
               ).pipe(Effect.map(([h, a]) => hasOwner(h, owner, margin) && a !== undefined)),
             },
           )
-          if (!created) return undefined
+          if (!created) {
+            if (claim) yield* claimUseMargin(claim, storage, "RecordActivity")
+            return undefined
+          }
           const [committedHeader, winner] = yield* snapshot(
             "RecordActivity",
             target(owner.key),
@@ -751,6 +787,7 @@ export function execution(storage: Storage) {
           ) {
             return yield* lost(owner, "RecordActivity")
           }
+          if (claim) yield* claimUseMargin(claim, storage, "RecordActivity")
           if (!winner) return yield* badWire("RecordActivity", "ActivityExit")
           yield* requireWire(winner.wire, "ActivityExit")
           return winner.exit
@@ -774,6 +811,8 @@ export function execution(storage: Storage) {
     )
     if (!hasOwner(row, owner, yield* sampleOwner(owner, settings, "Activity")))
       return yield* lost(owner, "Activity")
+    const claim = yield* currentClaim
+    if (claim) yield* claimUseMargin(claim, storage, "Activity")
     if (cached) yield* requireWire(cached.wire, "ActivityExit")
     return { h: yield* activeHeader(row!, "Activity"), cached }
   })

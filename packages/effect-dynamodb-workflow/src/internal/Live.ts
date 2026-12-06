@@ -6,7 +6,7 @@ import type { Execution } from "./Execution.js"
 import { component, tuple } from "./Protocol.js"
 import { QueueClaim } from "./QueueClaim.js"
 import type { Signals } from "./Signals.js"
-import { type Owner, operation, target } from "./Storage.js"
+import { type Owner, operation, signalMetrics, target } from "./Storage.js"
 import { badWire, decodeExit, defectCodec, encodeExit, requireWire } from "./Wire.js"
 
 type Instance = WorkflowEngine.WorkflowInstance["Service"]
@@ -88,8 +88,19 @@ export const currentSource = Effect.gen(function* () {
   return run ? workflowOwner(run, producer) : undefined
 })
 
-export function requestStop(run: LiveRun, stop: Stop) {
+export function markAbandoned(run: LiveRun, current?: Instance) {
   run.accepting = false
+  run.instance.abandoned = true
+  if (current) current.abandoned = true
+  for (const flight of run.flights.values()) flight.instance.abandoned = true
+}
+
+export const currentInstance = Effect.serviceOption(WorkflowEngine.WorkflowInstance).pipe(
+  Effect.map((instance) => Option.getOrUndefined(instance)),
+)
+
+export function requestStop(run: LiveRun, stop: Stop, current?: Instance) {
+  markAbandoned(run, current)
   Deferred.doneUnsafe(run.stop, Effect.succeed(stop))
 }
 
@@ -100,6 +111,7 @@ export function hook<A, R>(
   return Effect.gen(function* () {
     const run = yield* currentActivation
     const producer = yield* Effect.serviceOption(Producer)
+    const instance = yield* currentInstance
     if (run && (!run.accepting || (Option.isSome(producer) && !producer.value.open))) {
       return yield* Effect.interrupt
     }
@@ -114,6 +126,7 @@ export function hook<A, R>(
             error._tag === "WorkflowPayloadTooLarge" && shouldBlock?.(run, error)
               ? { kind: "block", error }
               : { kind: "problem", error },
+            instance,
           ),
         ).pipe(Effect.andThen(Effect.interrupt))
       }),
@@ -266,7 +279,8 @@ export function runActivity(
         attempt,
       )
       if (cached) {
-        yield* Effect.annotateCurrentSpan({ "workflow.outcome": "replay", attempt })
+        yield* signalMetrics("Activity", "replay")
+        yield* Effect.annotateCurrentSpan({ attempt })
         return new Workflow.Complete({
           exit: yield* decodeExit(cached.exit, "ActivityExit", { die: defectCodec }),
         })
@@ -301,10 +315,12 @@ export function runActivity(
               // in flight. Recheck before starting any external work.
               const source = workflowOwner(run, created)
               const { h, cached } = yield* execution.readActivity(source, activity.name, attempt)
-              if (cached)
+              if (cached) {
+                yield* signalMetrics("Activity", "replay")
                 return new Workflow.Complete({
                   exit: yield* decodeExit(cached.exit, "ActivityExit", { die: defectCodec }),
                 })
+              }
               if (h.cancel !== "none" && !run.cleaning) return new Workflow.Suspended({})
               // Any erases the activity's requirements. The public Activity
               // effect already carries them, and this producer inherits its caller's context.

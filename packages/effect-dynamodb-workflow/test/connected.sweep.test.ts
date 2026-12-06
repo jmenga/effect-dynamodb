@@ -1,6 +1,6 @@
 import { it } from "@effect/vitest"
 import { Clock, Effect, Layer, Schema } from "effect"
-import { expect } from "vitest"
+import { expect, vi } from "vitest"
 import { DynamoWorkflow, type Hint, Lambda, WorkflowDriver } from "../src/index.js"
 import { sliceOf, workId } from "../src/internal/Protocol.js"
 import { describeConnected, fixture, until } from "./helpers/Connected.js"
@@ -136,5 +136,82 @@ describeConnected("Cold sweep of the real due index", () => {
         )
         expect((yield* env.header(behind)).state?.S).toBe("terminal")
       }).pipe(Effect.scoped),
+  )
+})
+
+describeConnected("Malformed due index candidates", () => {
+  it.live("retains a malformed ticket and reaches valid work after cold restarts", () =>
+    Effect.gen(function* () {
+      const env = yield* fixture(DynamoWorkflow.makeStore({ shards: 1, slices: 1 }), {
+        ...timings,
+        routes,
+      })
+      const live = handler(
+        () => Effect.void,
+        () => Effect.void,
+      ).pipe(Layer.provideMerge(env.backend()))
+      const clock = yield* Clock.Clock
+      const start = (id: string, due: number) =>
+        Job.execute({ id, mode: "plain", value: id }, { discard: true }).pipe(
+          Effect.provideService(Clock.Clock, frozenAt(clock, due)),
+          Effect.provide(live, { local: true }),
+        )
+      const due = Date.now() - 100
+      const poisoned = yield* start("poison", due - 100)
+      const valid = yield* start("valid", due)
+      const hint = yield* env.run(Job._tag, poisoned)
+      const row = (yield* env.rows("DueWork")).find((row) => row.workId?.S === hint.workId)!
+      yield* env.raw.putItem({ TableName: env.name, Item: { ...row, target: { S: "malformed" } } })
+      yield* until(
+        env.raw.query({
+          TableName: env.name,
+          IndexName: "workflowDue",
+          KeyConditionExpression: "duePk = :pk",
+          ExpressionAttributeValues: { ":pk": row.duePk! },
+        }),
+        (page) => page.Count === 2 && page.Items?.[0]?.target?.S === "malformed",
+      )
+      let errors = 0
+      for (let pass = 0; pass < 24 && (yield* env.header(valid)).state?.S !== "terminal"; pass++) {
+        const result = yield* WorkflowDriver.use((driver) =>
+          driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1, concurrency: 1 }),
+        ).pipe(Effect.provide(live, { local: true }), Effect.result)
+        if (result._tag === "Success") errors += result.success.errors
+      }
+      expect((yield* env.header(valid)).state?.S).toBe("terminal")
+      expect((yield* env.header(poisoned)).state?.S).toBe("ready")
+      expect(
+        (yield* env.rows("DueWork")).find((row) => row.workId?.S === hint.workId)?.target,
+      ).toEqual({ S: "malformed" })
+      expect(errors).toBeGreaterThan(0)
+    }).pipe(Effect.scoped),
+  )
+})
+
+describeConnected("Importable workflow Lambda example", () => {
+  it.live("imports and invokes all exported handlers against the configured table", () =>
+    Effect.gen(function* () {
+      const env = yield* fixture(DynamoWorkflow.makeStore(), { ...timings, routes })
+      const example = yield* Effect.acquireUseRelease(
+        Effect.sync(() => vi.stubEnv("WORKFLOW_TABLE_NAME", env.name)),
+        () =>
+          Effect.tryPromise(() => import("../examples/guide-workflow.js")).pipe(
+            Effect.flatMap((handlers) =>
+              Effect.tryPromise(async () => {
+                const ctx = { getRemainingTimeInMillis: () => 15_000 }
+                const scheduled = await handlers.scheduled({}, ctx)
+                const streams = await handlers.streams({ Records: [] }, ctx)
+                const sqs = await handlers.sqs({ Records: [] }, ctx)
+                return { scheduled, streams, sqs }
+              }),
+            ),
+          ),
+        () => Effect.sync(() => vi.unstubAllEnvs()),
+      )
+      expect(example.scheduled.pages).toBeGreaterThan(0)
+      expect(example.streams).toEqual({ batchItemFailures: [] })
+      expect(example.sqs).toEqual({ batchItemFailures: [] })
+      expect(yield* env.rows("SweepTurn")).toHaveLength(1)
+    }).pipe(Effect.scoped),
   )
 })

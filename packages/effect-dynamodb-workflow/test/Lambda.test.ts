@@ -235,7 +235,7 @@ it.effect(
       )
       expect(problem).toMatchObject({
         _tag: "WorkflowRevisionError",
-        queueName: "DurableQueue/Tiny",
+        target: expect.stringMatching(/^[a-f0-9]{64}$/),
       })
       expect(yield* driver.drive(ticket)).toBe("queue-notified")
     }).pipe(Effect.provide(source.pipe(Layer.provideMerge(env.backend)), { local: true }))
@@ -383,5 +383,30 @@ it.effect(
       Effect.provide(live, { local: true }),
       Effect.ensuring(Deferred.succeed(release, undefined)),
     )
+  },
+)
+
+it.effect(
+  "bounds direct adapter record counts and rejects oversized SQS bodies before parsing",
+  () => {
+    const env = memory({ ...config, routes: { Job: route } })
+    const live = run.pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const ctx = { getRemainingTimeInMillis: () => 20_000 }
+      const id = yield* Job.execute({ id: "large-body" }, { discard: true })
+      const hint = JSON.stringify(env.ticket("run", id))
+      const record = { messageId: "oversized", body: hint + " ".repeat(8192) }
+      expect(
+        yield* Lambda.sqs({ Records: [record, { messageId: "next", body: hint }] }, ctx),
+      ).toEqual(reply("oversized", "next"))
+      expect(env.run(id).state?.S).toBe("ready")
+      expect(
+        yield* Lambda.sqs({ Records: Array(10_001).fill(record) }, ctx).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "WorkflowInputError", field: "Records" })
+      const stream = { eventName: "REMOVE", dynamodb: { SequenceNumber: "1" } }
+      expect(
+        yield* Lambda.streams({ Records: Array(10_001).fill(stream) }, ctx).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "WorkflowInputError", field: "Records" })
+    }).pipe(Effect.provide(live, { local: true }))
   },
 )

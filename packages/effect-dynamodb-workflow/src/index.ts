@@ -1,4 +1,4 @@
-export type { Backend, Layout, Options, Route } from "./DynamoWorkflow.js"
+export type { Backend, Layout, Options, PayloadLimits, Route } from "./DynamoWorkflow.js"
 export * as DynamoWorkflow from "./DynamoWorkflow.js"
 export * from "./Errors.js"
 export type {
