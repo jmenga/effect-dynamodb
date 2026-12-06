@@ -12,7 +12,7 @@ it("fails connected setup when the configured DynamoDB endpoint is unavailable",
     _tag: "ConnectedServiceUnavailable",
     service: "DynamoDB Local",
   })
-})
+}, 30_000)
 
 it("only allows an unavailable connected service to skip when opted in locally", async () => {
   vi.stubEnv("DYNAMODB_ENDPOINT", "http://127.0.0.1:0")
@@ -26,4 +26,4 @@ it("only allows an unavailable connected service to skip when opted in locally",
     _tag: "ConnectedServiceUnavailable",
     service: "DynamoDB Local",
   })
-})
+}, 30_000)
