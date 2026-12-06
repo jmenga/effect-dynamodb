@@ -174,8 +174,19 @@ it.effect(
       yield* Deferred.await(claimed)
       expect(env.faults.afterWrite).toBeUndefined()
       const ticket = env.ticket("queue", "loss")
-      env.faults.afterWrite = (items) => items.some((row) => row.leaseUntil?.N === "1100")
+      // The renewal runs on the claim's heartbeat fiber, so wait for its write to reach the hook
+      // rather than assuming it has committed once the clock has moved.
+      let renewed!: () => void
+      const renewal = new Promise<void>((resolve) => {
+        renewed = resolve
+      })
+      env.faults.afterWrite = (items) => {
+        const hit = items.some((row) => row.leaseUntil?.N === "1100")
+        if (hit) renewed()
+        return hit
+      }
       yield* TestClock.adjust(100)
+      yield* Effect.promise(() => renewal)
       expect(env.faults.afterWrite).toBeUndefined()
       expect(env.ticket("queue", "loss").generation).not.toBe(ticket.generation)
       env.faults.afterWrite = (items) => items.some((row) => row.state?.S === "completed")
