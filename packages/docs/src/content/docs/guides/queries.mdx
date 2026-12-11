@@ -433,6 +433,10 @@ A cursor is opaque and belongs to the query that produced it: resume with the sa
 
 A malformed cursor fails the terminal with a `ValidationError` (`EDD-9094`, `operation: "query.startFrom"`). So does a cursor that only a `.within()` query could have written, given to a query without `.within()`. A `.within()` query also checks the cursor against its plan, and fails the same way for a cursor from a `.within()` query with other bounds, another partition, the other direction or another index declaration, or one whose position lies outside the plan. A query without `.within()` can't tell another query's well-formed cursor from its own: its cursors are the same as in earlier releases, with nothing to check. DynamoDB may reject that cursor, failing the query with a `DynamoValidationError`, or the query resumes from wherever the cursor points.
 
+:::caution[Handing cursors to a client]
+By default a cursor is DynamoDB's `LastEvaluatedKey` in readable base64 JSON: the last row DynamoDB examined, which under a filter can be a row the filter hid from the caller. If a filter decides what a caller may see, give the caller a sealed cursor instead, and bind cursors to their query and scope. See [Cursors](/effect-dynamodb/guides/cursors/).
+:::
+
 A `.within()` query's cursor records how far through its plan the query has got, so it stays valid if you change `maxSkips` or the [Z-order](/effect-dynamodb/guides/zorder/#cursors) strategy options between pages.
 
 :::caution[Changed in 1.37]

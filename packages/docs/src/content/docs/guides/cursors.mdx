@@ -1,0 +1,149 @@
+---
+title: "Cursors"
+description: "Page cursors handed to a client: what a plain cursor discloses, and how to make cursors opaque, tamper-evident and bound to their query with a cursor codec."
+---
+
+import { Aside } from "@astrojs/starlight/components"
+
+A query's `.fetch()` and an aggregate's `list` return a page and a **cursor**: an opaque string that `.startFrom(cursor)` (or `list({ cursor })`) resumes from. An application serving pages to a browser usually hands that cursor to the client and takes it back on the next request. This guide covers what a cursor holds by default, why that matters once the cursor leaves your server, and the **cursor codecs** that control what the client receives.
+
+## What a plain cursor holds
+
+By default a cursor is DynamoDB's `LastEvaluatedKey` in base64 JSON. That key is the last row DynamoDB **examined**, not the last row the query returned. Under a filter, the two differ: a page stopped by `.maxPages()`, `.pageSize()` or DynamoDB's 1 MB page limit resumes from a row the filter may have dropped.
+
+```typescript region="disclosure" example="guide-cursors.ts"
+// One fleet's page: at most 4 rows examined, one request.
+const plainPage = yield* db.entities.Devices.byAccount({ accountId: "a-1" })
+  .filter({ fleet: "f-1" })
+  .pageSize(4)
+  .maxPages(1)
+  .fetch()
+
+// plainPage.items  → []   (the 4 rows examined were all fleet f-2's)
+// plainPage.cursor → Some("eyJzayI6eyJTIjoiJGN1cnNvcnMtZGVtbyN2MSNkZXZpY2Ui...")
+// atob(cursor)     → {..., "pk":{"S":"$cursors-demo#v1#device#d-03"}, ...}: a device of fleet f-2,
+//                    which this caller was never given
+```
+
+Decoding that cursor shows the primary key of a device the caller was never given. The key can't simply be left out: a page whose every examined row was filtered out has no returned row to resume from, so the position must stay in the cursor. What can change is whether the client can read it.
+
+<Aside type="caution" title="Plain cursors and filters">
+If a filter decides what a caller may see (another tenant's, fleet's or user's rows), do not hand a plain cursor to that caller. Use the sealed codec below. A plain cursor is also bound to nothing: a cursor from one partition or key range can be offered to another query, where DynamoDB either rejects it or resumes from an unrelated position.
+</Aside>
+
+## Cursor codecs
+
+A **cursor codec** decides what the cursor string is. It is a service the library reads from context, so it adds no requirement to any operation: provide it beside the client layer, and a client bound while it is in context keeps it.
+
+| Codec | The cursor is | Bound to its query and scope | Readable by the client |
+|---|---|---|---|
+| `CursorCodec.plain` (default) | the library's own text, byte for byte as before | no | yes |
+| `CursorCodec.bound()` | the same position plus a digest of the query and scope | yes | **yes** |
+| `CursorCodec.sealed({ keys })` | encrypted and authenticated (AES-256-GCM) | yes | no |
+
+**Only `sealed` closes the disclosure.** `bound` needs no key and refuses a cursor offered to another query or scope, which catches mistakes, but the position inside it is still readable and a determined caller can write their own. Use `bound` where the cursor stays on your servers, or where nothing a filter hides is sensitive.
+
+With no codec in context the library uses `plain`, so an application that changes nothing sees exactly the cursors it saw before.
+
+### The sealed codec
+
+```typescript region="sealed-layer" example="guide-cursors.ts"
+// Cursors sealed with AES-256-GCM. The first key seals new cursors; every key
+// listed opens the cursors it sealed. Keep the key in your secret store: here
+// it is read from CURSOR_KEY (32 bytes, base64), with a fixed demo fallback.
+const SealedCursors = CursorCodec.layerSealed(
+  Config.all({
+    key: Config.Redacted("CURSOR_KEY").pipe(
+      Config.withDefault(Redacted.make("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")),
+    ),
+  }).pipe(Config.map(({ key }) => ({ keys: [{ id: "2026-12", key }] as const }))),
+)
+```
+
+`layerSealed` takes options or a `Config` of them, so the key can come from the environment or a secret store. A key is 32 bytes, as a `Redacted` `Uint8Array` or its standard base64 text, under an id that is carried in each cursor (`s1.<key id>.<sealed bytes>`).
+
+Each cursor is sealed with a fresh random 96-bit nonce. With random nonces, NIST SP 800-38D advises keeping one key under about 2^32 encryptions. An API that mints a cursor per page reaches that eventually, so rotate keys on a schedule:
+
+1. Put the new key first in `keys`, and keep the old key after it. New cursors are sealed with the new key; cursors already held by clients still open with the old one.
+2. Once no client can still hold a cursor the old key sealed (after your longest session or cursor lifetime), remove the old key. Its cursors are then refused as `unknownKey`.
+
+The sealed codec never accepts a plain cursor: anyone can write one, so accepting it would skip the authentication. Switching an application from `plain` to `sealed` therefore restarts each client's paging once, at the first request after the switch. (`bound` has an `acceptPlain` option for that window; while it is on, a plain cursor is as unchecked as it was before.)
+
+## Scoping cursors
+
+A codec binds each cursor to a **scope** as well as its query: a tenant, a fleet, a user. A cursor made under one scope is refused under another. Set the scope once per request, in middleware for example, with `CursorCodec.withScope`, or per query with `.cursorScope(scope)` (`list({ cursorScope })`), which wins over the ambient one.
+
+```typescript region="sealed-page" example="guide-cursors.ts"
+const fleetPage = (cursor?: string) => {
+  const query = sealedDb.entities.Devices.byAccount({ accountId: "a-1" })
+    .filter({ fleet: "f-1" })
+    .pageSize(4)
+    .maxPages(1)
+  return (cursor === undefined ? query : query.startFrom(cursor)).fetch()
+}
+
+// Set the scope once per request (here, the caller's fleet): every cursor
+// made or read inside is bound to it.
+const first = yield* fleetPage().pipe(CursorCodec.withScope("fleet:f-1"))
+// first.items  → []          (still an empty page: nothing else changed)
+// first.cursor → Some("s1.2026-12.Xq3…")   (opaque: nothing in it is readable)
+```
+
+A client never keeps the scope it was bound under: the scope is read from the request each operation runs in.
+
+## Refused cursors
+
+A cursor the codec won't open for this query fails the terminal with a `ValidationError` carrying `[EDD-9094]` and a `cursorProblem`, **before anything is sent to DynamoDB**:
+
+```typescript region="refused" example="guide-cursors.ts"
+const refused = yield* fleetPage(cursor).pipe(
+  CursorCodec.withScope("fleet:f-2"),
+  Effect.flip,
+)
+// refused._tag          → "ValidationError"
+// refused.cursorProblem → "otherScope"   (log it; tell the client only "invalid cursor")
+// Nothing was sent to DynamoDB.
+```
+
+| `cursorProblem` | Meaning |
+|---|---|
+| `malformed` | Not a cursor the codec in force produces (a plain cursor under `sealed`, or text that was never a cursor). |
+| `forged` | A sealed cursor that fails authentication: changed, truncated, or sealed by another key under the same id. |
+| `unknownKey` | Sealed under a key id the codec no longer holds. |
+| `otherQuery` | Made by another query: another table, index, partition or key range. |
+| `otherScope` | Made under another scope. |
+| `contextUnsupported` | `.cursorContext()` used under the `plain` codec (`[EDD-9194]`). |
+
+<Aside type="tip">
+Answer the client with one generic "invalid cursor" response for every refusal, and keep `cursorProblem` for your logs. A response that says which check failed tells a caller probing your API what to try next.
+</Aside>
+
+A cursor is bound to the query's table, index, entity types, partition key, sort key conditions and direction. It is **not** bound to the filter, `limit`, `pageSize` or `maxPages`: a later page may change them, and DynamoDB resumes from the same key whatever they are. A short or empty page (one where `maxPages` stopped before any row passed the filter) still returns a cursor while there is more to read, under every codec.
+
+## Key ranges computed from the clock
+
+A range such as "the last 24 hours" recomputed on every page moves between pages, so the second page is a different query and its cursor is refused as `otherQuery` (with the `plain` codec, DynamoDB rejects the start key instead). The range is an input to the query, and only the application knows how it was derived, so keep it stable across pages: compute the bound once, on the first page, and carry it with the cursor.
+
+`.cursorContext(text)` carries application text inside the cursor (sealed under `sealed`), and `CursorCodec.contextOf(cursor)` reads it back, authenticated and scope-checked, before you build the next query:
+
+```typescript region="clock-relative" example="guide-cursors.ts"
+const lastDay = (since: string) =>
+  sealedDb.entities.Devices.byAccount({ accountId: "a-1" })
+    .where((t, { gte }) => gte(t.seenAt, since))
+    .cursorContext(since)
+    .pageSize(3)
+    .maxPages(1)
+
+// First page: compute the bound once (in production, now minus 24 hours).
+const firstDay = yield* lastDay("2026-12-10T03:00:00Z").fetch()
+const dayCursor = Option.getOrThrow(firstDay.cursor)
+
+// Later pages: read the first page's bound back from the cursor, rather
+// than recomputing it, so every page reads the same range.
+const since = Option.getOrThrow(yield* CursorCodec.contextOf(dayCursor))
+const secondDay = yield* lastDay(since).startFrom(dayCursor).fetch()
+// since              → "2026-12-10T03:00:00Z"
+// secondDay.items    → d-06, d-07, d-08
+```
+
+`contextOf` returns `None` for a cursor with no context. The query you then run checks the rest of the binding, so a context taken from one cursor can't be used to resume another query.
