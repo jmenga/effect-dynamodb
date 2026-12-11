@@ -45,6 +45,17 @@ A **cursor codec** decides what the cursor string is. It is a service the librar
 
 With no codec in context the library uses `plain`, so an application that changes nothing sees exactly the cursors it saw before.
 
+### Cursor length
+
+`bound` and `sealed` cursors are longer than plain ones: they add two 128-bit digests, any context, and under `sealed` a nonce and an authentication tag. Measured for a GSI query's cursor (the table key and one index key pair), scoped to a tenant:
+
+| Cursor | `plain` | `bound` | `sealed` | `sealed` with a 30-character context |
+|---|---|---|---|---|
+| Typical: short keys, 2 composites in the index sort key | 332 | 445 | 485 | 534 |
+| Larger: 2 to 3 composites in each key | 520 | 633 | 673 | 722 |
+
+Lengths are in characters. A `bound` or `sealed` cursor is URL-safe (its prefix, then base64url), so it can go in a query string as it is; a plain cursor is usually standard base64 and needs URL-encoding. Expect about 150 characters over the plain cursor under `sealed`, plus the context. A cursor from a query of a sharded index carries one position per partition, so it grows with the shard count under every codec.
+
 ### The sealed codec
 
 ```typescript region="sealed-layer" example="guide-cursors.ts"
@@ -146,4 +157,4 @@ const secondDay = yield* lastDay(since).startFrom(dayCursor).fetch()
 // secondDay.items    → d-06, d-07, d-08
 ```
 
-`contextOf` returns `None` for a cursor with no context. The query you then run checks the rest of the binding, so a context taken from one cursor can't be used to resume another query.
+`contextOf` checks only what it can without the query: a sealed cursor's authentication and its scope. It returns `None` both for a cursor that carries no context and for one the codec doesn't recognize at all, such as a plain cursor or a mangled one under `sealed`. So **`None` doesn't mean the cursor is valid.** Don't treat it as a first page and drop the cursor: pass the cursor to the query as given, with a fresh bound if `contextOf` returned `None`. The query checks the rest of the binding and refuses a cursor that doesn't belong to it before anything is sent, so a context taken from one cursor can't be used to resume another query either.
