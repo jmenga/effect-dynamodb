@@ -10,6 +10,7 @@ import { describe, expect, it } from "@effect/vitest"
 import { Effect, Exit, Layer, Option, Redacted } from "effect"
 import * as CursorCodec from "../src/CursorCodec.js"
 import * as Cursor from "../src/internal/Cursor.js"
+import * as CursorSealing from "../src/internal/CursorSealing.js"
 import type * as Query from "../src/Query.js"
 import { type ListingItem, makeListings, STORE } from "./helpers/ListingsFixture.js"
 import type { Partition } from "./helpers/PartitionMock.js"
@@ -198,6 +199,64 @@ describe("CursorCodec.bound", () => {
       expect((yield* Effect.flip(codec.decode("b1.!!!", binding("q1")))).problem).toBe("malformed")
       const notBody = `b1.${Cursor.toBase64Url(new TextEncoder().encode('{"q":1}'))}`
       expect((yield* Effect.flip(codec.decode(notBody, binding("q1")))).problem).toBe("malformed")
+    }),
+  )
+})
+
+describe("the position a bound or sealed cursor stores", () => {
+  // What a GSI query's plain cursor holds: the table key and one index key pair.
+  const gsiKey = {
+    pk: { S: "$app#v1#device#deviceid_d-0123456789abcdef" },
+    sk: { S: "$app#v1#device" },
+    gsi1pk: { S: "$app#v1#device#accountid_acct-000123" },
+    gsi1sk: { S: "$app#v1#device#seenat_2026-12-11t18:04:05.123z#deviceid_d-0123456789abcdef" },
+  }
+  const legacy = btoa(JSON.stringify(gsiKey))
+  const v2 = Cursor.encodeV2({ v: 2, k: { pk: { S: "日本" }, sk: { B: "AAE=" } } })
+  const bodyOf = (text: string): Record<string, unknown> =>
+    JSON.parse(new TextDecoder().decode(Cursor.fromBase64(text.slice("b1.".length), true)))
+
+  const positions: ReadonlyArray<readonly [string, string]> = [
+    ["a legacy key cursor", legacy],
+    ["a v2 cursor", v2],
+    ["text that is neither", "not-base64 at all"],
+    ["base64 of text that is not JSON", btoa("plain words")],
+    ["base64 that would re-encode differently", `${btoa('{"a":1}').replace(/=+$/, "")}`],
+  ]
+
+  for (const [name, position] of positions) {
+    it.effect(`${name} comes back byte for byte, bound and sealed`, () =>
+      Effect.gen(function* () {
+        const sealed = yield* sealedA
+        for (const codec of [CursorCodec.bound(), sealed]) {
+          const text = yield* codec.encode(envelope(position), binding("q1", "t"))
+          expect((yield* codec.decode(text, binding("q1", "t"))).position).toBe(position)
+        }
+      }),
+    )
+  }
+
+  it.effect("a legacy position is stored as its JSON, with no base64 inside", () =>
+    Effect.gen(function* () {
+      const text = yield* CursorCodec.bound().encode(envelope(legacy), binding("q1"))
+      const body = bodyOf(text)
+      expect(body.p).toBeUndefined()
+      expect(body.l).toEqual(gsiKey)
+    }),
+  )
+
+  it.effect("a v2 position is stored as its JSON", () =>
+    Effect.gen(function* () {
+      const text = yield* CursorCodec.bound().encode(envelope(v2), binding("q1"))
+      expect(bodyOf(text).v).toEqual({ v: 2, k: { pk: { S: "日本" }, sk: { B: "AAE=" } } })
+    }),
+  )
+
+  it.effect("a sealed GSI cursor stays within 1.4 times its plain length", () =>
+    Effect.gen(function* () {
+      const sealed = yield* sealedA
+      const text = yield* sealed.encode(envelope(legacy), binding("q1", "tenant-1"))
+      expect(text.length).toBeLessThanOrEqual(Math.ceil(legacy.length * 1.4))
     }),
   )
 })
@@ -557,4 +616,43 @@ describe("cursor codecs on a query", () => {
       }),
     ),
   )
+})
+
+describe("the query digest's canonical form", () => {
+  const differ = (a: unknown, b: unknown) =>
+    expect(CursorSealing.canonical(a)).not.toBe(CursorSealing.canonical(b))
+
+  it("two sort key bounds of every supported type digest apart", () => {
+    differ({ sk: [{ gte: "2026-12-10" }] }, { sk: [{ gte: "2026-12-11" }] })
+    differ({ sk: [{ gte: new Uint8Array([0, 1]) }] }, { sk: [{ gte: new Uint8Array([0, 2]) }] })
+    differ({ n: 1 }, { n: 2 })
+    differ({ n: 1n }, { n: 2n })
+    differ({ b: true }, { b: false })
+  })
+
+  it("values of different types never share a text", () => {
+    differ({ n: 1 }, { n: "1" })
+    differ({ n: 1 }, { n: 1n })
+    differ({ v: new Uint8Array([1]) }, { v: [1] })
+    differ({ v: null }, { v: "null" })
+  })
+
+  it("key order doesn't matter, and an undefined member is left out", () => {
+    expect(CursorSealing.canonical({ a: 1, b: 2 })).toBe(CursorSealing.canonical({ b: 2, a: 1 }))
+    expect(CursorSealing.canonical({ a: 1, b: undefined })).toBe(CursorSealing.canonical({ a: 1 }))
+  })
+
+  it("throws on a value it doesn't model, rather than flattening it", () => {
+    for (const value of [
+      new Date(0),
+      new Map([[1, 2]]),
+      new Set([1]),
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      () => 1,
+      Symbol("s"),
+    ]) {
+      expect(() => CursorSealing.canonical({ sk: value })).toThrow("cursor binding")
+    }
+  })
 })

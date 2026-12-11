@@ -31,23 +31,57 @@ export interface CursorUse {
 }
 
 /**
- * A canonical JSON text of `value`, so equal queries digest equally: object
- * keys sorted, `undefined` members left out, bytes (a Z-order key's `B`
- * values) and bigints tagged so neither reads as another value's text.
+ * @internal A canonical JSON text of `value`, so equal queries digest equally
+ * and different ones never do: object keys sorted, `undefined` members left
+ * out, bytes (a Z-order key's `B` values) and bigints tagged so neither reads
+ * as another value's text.
+ *
+ * What a query binds is composed key text by then (`string`, `Uint8Array`),
+ * plus names, numbers and booleans. Anything else is a bug in the caller, and
+ * it throws: flattened (a `Date` or a `Map` has no own entries and would read
+ * as `{}`, `NaN` as `null`), two key ranges would digest the same and a moved
+ * bound would pass as the same query.
  */
-const canonical = (value: unknown): string => {
+export const canonical = (value: unknown): string => {
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return JSON.stringify(value)
+  }
+  if (typeof value === "number") {
+    if (Number.isFinite(value)) return JSON.stringify(value)
+    return unmodelled(value)
+  }
+  if (typeof value === "bigint") return JSON.stringify({ $bigint: value.toString() })
   if (value instanceof Uint8Array) return JSON.stringify({ $bytes: Array.from(value) })
-  if (Array.isArray(value)) return `[${value.map((v) => canonical(v)).join(",")}]`
-  if (typeof value === "object" && value !== null) {
+  if (Array.isArray(value)) return `[${value.map((member) => canonical(member)).join(",")}]`
+  if (isPlainRecord(value)) {
     const entries = Object.entries(value)
       .filter(([, member]) => member !== undefined)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .map(([key, member]) => `${JSON.stringify(key)}:${canonical(member)}`)
     return `{${entries.join(",")}}`
   }
-  if (typeof value === "bigint") return JSON.stringify({ $bigint: value.toString() })
-  return JSON.stringify(value) ?? "null"
+  return unmodelled(value)
 }
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+const unmodelled = (value: unknown): never => {
+  throw new Error(
+    `A cursor binding holds a value its digest doesn't model (${describe(value)}). ` +
+      "This is a bug in effect-dynamodb: please report it.",
+  )
+}
+
+const describe = (value: unknown): string =>
+  typeof value === "object" && value !== null
+    ? (Object.getPrototypeOf(value)?.constructor?.name ?? "object")
+    : typeof value === "number"
+      ? String(value)
+      : typeof value
 
 const codecInForce: Effect.Effect<CursorCodecService> = Effect.map(
   Effect.serviceOption(CursorCodec),

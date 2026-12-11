@@ -138,14 +138,60 @@ export const digest = (label: string, text: string): string =>
 const scopeDigest = (scope: string | undefined): string | undefined =>
   scope === undefined ? undefined : digest("effect-dynamodb/cursor-scope", scope)
 
+/**
+ * The library's position as a body stores it. Its own cursors are base64 of
+ * JSON (legacy `btoa`, or `v2.` + base64url), and that JSON inside the body's
+ * JSON would be base64 inside base64, about a third longer each time. So a
+ * position is stored as its JSON value (`l` legacy, `v` v2) whenever encoding
+ * that value again gives back the very same text, and as the text itself
+ * (`p`) otherwise: what comes back out is always the position that went in.
+ */
+type StoredPosition = { readonly p: string } | { readonly l: unknown } | { readonly v: unknown }
+
+const V2_PREFIX = "v2."
+
+/** The JSON value of `text` under `decode`, if encoding it again with `encode` gives `text` back. */
+const exactJson = (
+  text: string,
+  decode: (text: string) => string,
+  encode: (json: string) => string,
+): { readonly value: unknown } | undefined => {
+  try {
+    const value: unknown = JSON.parse(decode(text))
+    return encode(JSON.stringify(value)) === text ? { value } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const encodeV2Json = (json: string): string => V2_PREFIX + toBase64Url(encoder.encode(json))
+
+const storedPosition = (position: string): StoredPosition => {
+  if (position.startsWith(V2_PREFIX)) {
+    const v2 = exactJson(
+      position,
+      (text) => decoder.decode(fromBase64(text.slice(V2_PREFIX.length), true)),
+      encodeV2Json,
+    )
+    return v2 === undefined ? { p: position } : { v: v2.value }
+  }
+  const legacy = exactJson(position, atob, btoa)
+  return legacy === undefined ? { p: position } : { l: legacy.value }
+}
+
+const positionOf = (stored: StoredPosition): string =>
+  "p" in stored
+    ? stored.p
+    : "l" in stored
+      ? btoa(JSON.stringify(stored.l))
+      : encodeV2Json(JSON.stringify(stored.v))
+
 /** The body {@link bound} and {@link sealed} carry. */
-interface Body {
+type Body = StoredPosition & {
   /** The query digest. */
   readonly q: string
   /** The scope digest; absent without a scope. */
   readonly s?: string
-  /** The library's position text. */
-  readonly p: string
   /** The application's context; absent without one. */
   readonly x?: string
 }
@@ -155,9 +201,15 @@ const bodyOf = (envelope: CursorEnvelope, binding: CursorBinding): Body => {
   return {
     q: binding.query,
     ...(scope === undefined ? {} : { s: scope }),
-    p: envelope.position,
+    ...storedPosition(envelope.position),
     ...(envelope.context === undefined ? {} : { x: envelope.context }),
   }
+}
+
+/** Exactly one of `p` (text), `l` and `v` (JSON values) holds the position. */
+const holdsOnePosition = (record: Record<string, unknown>): boolean => {
+  const held = ["p", "l", "v"].filter((name) => Object.hasOwn(record, name))
+  return held.length === 1 && (held[0] !== "p" || typeof record.p === "string")
 }
 
 const isBody = (u: unknown): u is Body => {
@@ -165,7 +217,7 @@ const isBody = (u: unknown): u is Body => {
   const record = u as Record<string, unknown>
   return (
     typeof record.q === "string" &&
-    typeof record.p === "string" &&
+    holdsOnePosition(record) &&
     (record.s === undefined || typeof record.s === "string") &&
     (record.x === undefined || typeof record.x === "string")
   )
@@ -204,7 +256,7 @@ const checkBody = (
       ),
     )
   }
-  return Effect.succeed({ position: body.p, context: body.x })
+  return Effect.succeed({ position: positionOf(body), context: body.x })
 }
 
 /** The fallback for a cursor without this codec's prefix: refused, or (`acceptPlain`) read as plain. */
@@ -528,8 +580,9 @@ export interface ContextOfOptions {
  * it), checked by the codec in force as far as it can be without the query:
  * a sealed cursor is authenticated and its scope checked; a bound one's scope
  * is checked, but nothing stops a caller writing it. `None` for a cursor with
- * no context, or one the codec doesn't recognise (a plain cursor). The query
- * it is then given to checks the rest.
+ * no context, and also for one the codec doesn't recognise (a plain or mangled
+ * cursor), so `None` is not a sign the cursor is valid: still pass the cursor
+ * to the query, which checks the rest and refuses one that isn't its own.
  *
  * Use it to carry what a later page must repeat, such as a key range computed
  * from the clock on the first page.
