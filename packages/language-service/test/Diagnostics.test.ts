@@ -223,6 +223,8 @@ describe("Diagnostics", () => {
         const active = db.entities.Tasks.byProject({ projectId: "p-1" })
           .onRequest(log)
           .filterBy(keep)
+          .cursorScope("tenant-1")
+          .cursorContext("ctx")
           .filter({ title: "x" })
           .ignoreOwnership()
           .filter({ status: "active" })

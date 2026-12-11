@@ -1,5 +1,6 @@
 import type ts from "typescript"
 import type { ResolvedCollection, ResolvedEntity } from "./EntityResolver"
+import { PASS_THROUGH_COMBINATORS } from "./QueryCombinators"
 
 export type OperationType =
   | "get"
@@ -311,20 +312,7 @@ function tryDetectV2ChainRoot(
         }
         return rootOp
       }
-      if (
-        methodName === "limit" ||
-        methodName === "pageSize" ||
-        methodName === "reverse" ||
-        methodName === "filter" ||
-        methodName === "select" ||
-        methodName === "maxPages" ||
-        methodName === "startFrom" ||
-        methodName === "consistentRead" ||
-        methodName === "ignoreOwnership" ||
-        methodName === "filterBy" ||
-        methodName === "onRequest" ||
-        methodName === "within"
-      ) {
+      if (methodName !== undefined && PASS_THROUGH_COMBINATORS.has(methodName)) {
         return tryDetectV2ChainRoot(ts, callee.expression, entities, collections)
       }
     }
