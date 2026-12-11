@@ -28,6 +28,7 @@ import { isUnreadableName } from "@effect-dynamodb/schema/internal/OwnNames.js"
 import { isShardSourceError } from "@effect-dynamodb/schema/internal/Shards.js"
 import { isZOrderValueError } from "@effect-dynamodb/schema/internal/ZOrderCurve.js"
 import { Cause, Context, Effect, Exit, Stream, Tracer } from "effect"
+import { CursorScope } from "../CursorCodec.js"
 import { DynamoClient, type DynamoClientService } from "../DynamoClient.js"
 import * as BlobLedger from "./BlobLedger.js"
 import * as SentRequest from "./SentRequest.js"
@@ -700,13 +701,16 @@ export const operationStream = <A, E, R>(
 
 /**
  * Strip per-call state from a context captured for later use: the current
- * operation scope, the upload ledger (#179) and the tracer's parent span.
+ * operation scope, the upload ledger (#179), the tracer's parent span and the
+ * cursor scope (a request's, never the binder's: a client bound inside a
+ * scoped request must not pin that scope on every later request).
  */
 export const detachContext = <R>(context: Context.Context<R>): Context.Context<R> =>
   Context.omit(
     CurrentOperation,
     BlobLedger.CurrentLedger,
     Tracer.ParentSpan,
+    CursorScope,
   )(context) as Context.Context<R>
 
 /**

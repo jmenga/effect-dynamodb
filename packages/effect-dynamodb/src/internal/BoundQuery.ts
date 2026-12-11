@@ -387,6 +387,25 @@ export interface BoundQueryBase<
   readonly startFrom: (cursor: string) => BoundQuery<Model, SkRemaining, A, W, O>
 
   /**
+   * Bind this query's cursors to `scope` (a tenant, a fleet, a user), over
+   * the ambient `CursorCodec.CursorScope`. Under `CursorCodec.bound()` or
+   * `CursorCodec.sealed()`, a cursor made under another scope is refused with
+   * a `ValidationError` (`[EDD-9094]`, `cursorProblem: "otherScope"`) before
+   * anything is sent. The default `plain` codec ignores it.
+   */
+  readonly cursorScope: (scope: string) => BoundQuery<Model, SkRemaining, A, W, O>
+
+  /**
+   * Carry `context` in the cursor `.fetch()` hands back, read again with
+   * `CursorCodec.contextOf(cursor)`: what a later page must repeat, such as a
+   * key range computed from the clock on the first page. Needs
+   * `CursorCodec.bound()` (readable) or `CursorCodec.sealed()` (sealed); under
+   * the default `plain` codec a terminal fails with a `ValidationError`
+   * (`[EDD-9194]`) before anything is sent.
+   */
+  readonly cursorContext: (context: string) => BoundQuery<Model, SkRemaining, A, W, O>
+
+  /**
    * Enable consistent reads. DynamoDB rejects them on a GSI, which it reads
    * only eventually consistently: the query then fails with a
    * `ValidationError` naming the index.
@@ -1507,6 +1526,18 @@ export class BoundQueryImpl<Model, SkRemaining, A> {
 
   startFrom(cursor: string): BoundQueryImpl<Model, SkRemaining, A> {
     return new BoundQueryImpl(Query.startFrom(this._query, cursor), this._config, this._applied)
+  }
+
+  cursorScope(scope: string): BoundQueryImpl<Model, SkRemaining, A> {
+    return new BoundQueryImpl(Query.cursorScope(this._query, scope), this._config, this._applied)
+  }
+
+  cursorContext(context: string): BoundQueryImpl<Model, SkRemaining, A> {
+    return new BoundQueryImpl(
+      Query.cursorContext(this._query, context),
+      this._config,
+      this._applied,
+    )
   }
 
   // --- read options ---

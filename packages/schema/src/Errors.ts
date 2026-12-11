@@ -189,11 +189,40 @@ export class StaleAppend extends Data.TaggedError("StaleAppend")<{
   }
 }
 
+/**
+ * Why a page cursor was refused (`[EDD-9094]`). Meant for logs: tell a client
+ * only that its cursor is not valid, so the response doesn't say which check
+ * failed.
+ *
+ * - `malformed` — not a cursor the codec in force produces.
+ * - `forged` — a sealed cursor that fails authentication: changed, truncated,
+ *   or sealed by another key under the same id.
+ * - `unknownKey` — sealed under a key id the codec doesn't hold (retired, or
+ *   another application's).
+ * - `otherQuery` — made by another query: another table, index, partition or
+ *   key range (a range recomputed from the clock included).
+ * - `otherScope` — made under another scope.
+ * - `contextUnsupported` — `.cursorContext()` was used, and the codec in force
+ *   (`CursorCodec.plain`) can't carry it.
+ */
+export type CursorProblem =
+  | "malformed"
+  | "forged"
+  | "unknownKey"
+  | "otherQuery"
+  | "otherScope"
+  | "contextUnsupported"
+
 /** Schema decode/encode validation failed */
 export class ValidationError extends Data.TaggedError("ValidationError")<{
   readonly entityType: string
   readonly operation: string
   readonly cause: unknown
+  /**
+   * Set when a page cursor was refused (`[EDD-9094]`): why, for logs. See
+   * {@link CursorProblem}.
+   */
+  readonly cursorProblem?: CursorProblem | undefined
 }> {}
 
 /** TransactWriteItems or TransactGetItems cancelled by DynamoDB */

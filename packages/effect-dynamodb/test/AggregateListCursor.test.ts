@@ -7,8 +7,9 @@
 import type { AttributeValue, QueryCommandInput } from "@aws-sdk/client-dynamodb"
 import { describe, expect, it } from "@effect/vitest"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
-import { Effect, Layer, Option, Schema } from "effect"
+import { Effect, Layer, Option, Redacted, Schema } from "effect"
 import * as Aggregate from "../src/Aggregate.js"
+import * as CursorCodec from "../src/CursorCodec.js"
 import * as Entity from "../src/Entity.js"
 import * as Cursor from "../src/internal/Cursor.js"
 import { toAttributeMap } from "../src/Marshaller.js"
@@ -647,4 +648,89 @@ describe("Aggregate.list cursor (#197)", () => {
       }).pipe(Effect.provide(layer))
     })
   })
+})
+
+describe("Aggregate.list under a cursor codec", () => {
+  const matches: ReadonlyArray<Fields> = ["Alpha", "Bravo", "Charlie", "Delta"].map((name, i) => ({
+    matchId: `m${i}`,
+    name,
+  }))
+  const sealedCodec = CursorCodec.sealed({
+    keys: [{ id: "k1", key: Redacted.make(new Uint8Array(32).fill(7)) }],
+  })
+
+  const underSealed = <X>(
+    f: (served: ReturnType<typeof serve>) => Effect.Effect<X, unknown, any>,
+  ): Effect.Effect<X, unknown> =>
+    Effect.flatMap(sealedCodec, (codec) => {
+      const served = serve(matches)
+      return f(served).pipe(
+        Effect.provide(Layer.merge(served.layer, CursorCodec.layer(codec))),
+      ) as Effect.Effect<X, unknown>
+    })
+
+  it.effect("a sealed list cursor resumes where the plain one does", () =>
+    underSealed(() =>
+      Effect.gen(function* () {
+        const first = yield* Matches.list({ tournament: "t1" }, { limit: 2 })
+        const cursor = Option.getOrThrow(first.cursor)
+        expect(cursor.startsWith("s1.k1.")).toBe(true)
+        const second = yield* Matches.list({ tournament: "t1" }, { limit: 2, cursor })
+        expect(second.data.map((match) => match.matchId)).toEqual(["m2", "m3"])
+      }),
+    ),
+  )
+
+  it.effect("a list cursor offered to another partition is refused before anything is sent", () =>
+    underSealed((served) =>
+      Effect.gen(function* () {
+        const first = yield* Matches.list({ tournament: "t1" }, { limit: 2 })
+        const before = served.requests()
+        const error: any = yield* Effect.flip(
+          Matches.list({ tournament: "t2" }, { limit: 2, cursor: Option.getOrThrow(first.cursor) }),
+        )
+        expect(error._tag).toBe("ValidationError")
+        expect(error.operation).toBe("list")
+        expect(error.cursorProblem).toBe("otherQuery")
+        expect(served.requests()).toBe(before)
+      }),
+    ),
+  )
+
+  it.effect("a list's cursorScope binds its cursor", () =>
+    underSealed(() =>
+      Effect.gen(function* () {
+        const first = yield* Matches.list({ tournament: "t1" }, { limit: 2, cursorScope: "a" })
+        const error: any = yield* Effect.flip(
+          Matches.list(
+            { tournament: "t1" },
+            { limit: 2, cursor: Option.getOrThrow(first.cursor), cursorScope: "b" },
+          ),
+        )
+        expect(error.cursorProblem).toBe("otherScope")
+      }),
+    ),
+  )
+
+  it.effect("a list's cursorContext is read back by contextOf", () =>
+    underSealed(() =>
+      Effect.gen(function* () {
+        const first = yield* Matches.list({ tournament: "t1" }, { limit: 2, cursorContext: "ctx" })
+        const context = yield* CursorCodec.contextOf(Option.getOrThrow(first.cursor))
+        expect(context).toEqual(Option.some("ctx"))
+      }),
+    ),
+  )
+
+  it.effect("a list's cursorContext under the plain codec is [EDD-9194], nothing sent", () =>
+    Effect.gen(function* () {
+      const served = serve(matches)
+      const error: any = yield* Effect.flip(
+        Matches.list({ tournament: "t1" }, { limit: 2, cursorContext: "ctx" }),
+      ).pipe(Effect.provide(served.layer))
+      expect(error.cursorProblem).toBe("contextUnsupported")
+      expect(String(error.cause)).toContain("[EDD-9194]")
+      expect(served.requests()).toBe(0)
+    }),
+  )
 })

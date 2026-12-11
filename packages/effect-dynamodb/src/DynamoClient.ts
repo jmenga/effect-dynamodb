@@ -2079,6 +2079,10 @@ export interface CollectionQuery<
   readonly reverse: () => CollectionQuery<TResult, T, M>
   /** Resume from cursor. */
   readonly startFrom: (cursor: string) => CollectionQuery<TResult, T, M>
+  /** Bind this query's cursors to `scope` (see `BoundQuery.cursorScope`). */
+  readonly cursorScope: (scope: string) => CollectionQuery<TResult, T, M>
+  /** Carry `context` in the cursor `.fetch()` hands back (see `BoundQuery.cursorContext`). */
+  readonly cursorContext: (context: string) => CollectionQuery<TResult, T, M>
   /** Stop after `n` DynamoDB requests. */
   readonly maxPages: (n: number) => CollectionQuery<TResult, T, M>
   /** Requests a sharded collection sends at once (#183); default one per partition. */

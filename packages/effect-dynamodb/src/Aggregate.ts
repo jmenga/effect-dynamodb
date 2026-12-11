@@ -141,6 +141,7 @@ import * as BlobLedger from "./internal/BlobLedger.js"
 import { entityNaming } from "./internal/BoundQuery.js"
 import * as Capacity from "./internal/Capacity.js"
 import { decodeKeyCursor, encodeKeyCursor } from "./internal/Cursor.js"
+import * as CursorSealing from "./internal/CursorSealing.js"
 import { digest } from "./internal/Digest.js"
 import { offloaded as offloadedCombinator } from "./internal/EntityCombinators.js"
 import {
@@ -518,6 +519,20 @@ export interface ListOptions<Model = Record<string, unknown>> {
    * `operation: "list"`); nothing is sent.
    */
   readonly cursor?: string
+  /**
+   * Bind this list's cursors to `scope` (a tenant, a fleet, a user), over the
+   * ambient `CursorCodec.CursorScope`. Under `CursorCodec.bound()` or
+   * `CursorCodec.sealed()`, a cursor made under another scope is refused
+   * (`cursorProblem: "otherScope"`) before anything is sent.
+   */
+  readonly cursorScope?: string
+  /**
+   * Carry `context` in the cursor this list hands back, read again with
+   * `CursorCodec.contextOf(cursor)`. Needs `CursorCodec.bound()` or
+   * `CursorCodec.sealed()`; under the default `plain` codec the list fails
+   * with a `ValidationError` (`[EDD-9194]`) before anything is sent.
+   */
+  readonly cursorContext?: string
   /**
    * `FilterExpression` applied to the **root-item** query, server-side.
    *
@@ -6718,6 +6733,27 @@ const makeAggregate = <TSchema extends Schema.Top>(
 
           let rootItems: Array<Record<string, unknown>>
           let nextKey: Record<string, AttributeValue> | undefined
+          // What this list's cursors are bound to: the list, its partition and its sort key
+          // values as given, and direction. Not the filter, page size or limit, which a later
+          // page may change.
+          const cursorUse: CursorSealing.CursorUse = {
+            query: {
+              v: 1,
+              op: "aggregate.list",
+              table: tableConfig.name,
+              aggregate: aggregateName,
+              list: listConfig.name,
+              pk: composeCollectionKey(config.schema, listConfig.name, listPkComposites),
+              sk: skValues,
+              skComplete,
+              prefix: skPrefix,
+              forward: options?.reverse !== true,
+            },
+            scope: options?.cursorScope,
+            context: options?.cursorContext,
+            entityType: aggregateName,
+            operation: "list",
+          }
 
           if (listConfig.cardinality) {
             // A sharded list is a fan-out over N independent partitions, and a
@@ -6774,14 +6810,16 @@ const makeAggregate = <TSchema extends Schema.Top>(
             rootItems = limit === undefined ? merged : merged.slice(0, limit)
             nextKey = undefined
           } else {
+            // The application's codec opens the cursor first: one it refuses sends nothing.
+            const position = yield* CursorSealing.open(options?.cursor, cursorUse)
             // `!== undefined`, as above: an empty string is a cursor no list
             // returned, not a way of saying "from the start".
-            const startKey =
-              options?.cursor === undefined ? undefined : decodeKeyCursor(options.cursor)
-            if (options?.cursor !== undefined && startKey === undefined) {
+            const startKey = position === undefined ? undefined : decodeKeyCursor(position)
+            if (position !== undefined && startKey === undefined) {
               return yield* new ValidationError({
                 entityType: aggregateName,
                 operation: "list",
+                cursorProblem: "malformed",
                 cause:
                   `[EDD-9094] Aggregate "${aggregateName}": the cursor is not one a list returned. ` +
                   "A cursor is opaque: pass back the text of a previous `list` result's `cursor`, " +
@@ -6839,7 +6877,10 @@ const makeAggregate = <TSchema extends Schema.Top>(
             if (assembled !== undefined) aggregates.push(assembled)
           }
 
-          const cursor = nextKey ? Option.some(encodeKeyCursor(nextKey)) : Option.none()
+          const cursor = yield* CursorSealing.close(
+            nextKey ? Option.some(encodeKeyCursor(nextKey)) : Option.none(),
+            cursorUse,
+          )
 
           return { data: aggregates, cursor }
         }),
