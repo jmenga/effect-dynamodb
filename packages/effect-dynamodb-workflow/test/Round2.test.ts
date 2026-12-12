@@ -9,6 +9,7 @@ import { expect } from "vitest"
 import { redactedWorkflowTracing } from "../examples/guide-workflow.js"
 import { DynamoWorkflow, Lambda, WorkflowDriver } from "../src/index.js"
 import { config, hint, memory, route } from "./helpers/Memory.js"
+import { replayEvidence, replayHydration, replayRoutes } from "./helpers/ReplayHydration.js"
 
 it.effect("replays an offloaded invocation after a defective blob reader is repaired", () => {
   const workflow = Workflow.make("Hydrate", {
@@ -51,7 +52,11 @@ it.effect("replays an offloaded invocation after a defective blob reader is repa
     const failed = yield* driver.drive(initial).pipe(Effect.result)
     expect(failed).toMatchObject({
       _tag: "Failure",
-      failure: { _tag: "WorkflowWireError", operation: "Replay", entity: "Invocation" },
+      failure: {
+        _tag: "WorkflowStorageError",
+        operation: "Replay",
+        cause: { _tag: "StorageDefect" },
+      },
     })
     expect(JSON.stringify(failed)).not.toContain("private blob diagnostic")
     expect(reads).toBe(1)
@@ -291,3 +296,34 @@ it.live("redacts the durable execution ID from public execute and poll exports",
     expect(exported).not.toContain(id)
   })
 })
+
+for (const evidence of replayEvidence) {
+  it.effect(`recovers ${evidence} replay after a blob hydration defect`, () => {
+    const options = { ...config, routes: replayRoutes }
+    const env = memory(options)
+    const store = DynamoWorkflow.makeStore({ shards: 1, slices: 1, external: { threshold: 128 } })
+    const blobs = BlobStore.memory()
+    let broken = false
+    const backend = store.layer(options).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(DynamoClient, env.client),
+          store.table.layer({ name: "workflow" }),
+          BlobStore.layer({
+            ...blobs,
+            get: (ref, options) =>
+              broken ? Stream.die("private blob diagnostic") : blobs.get(ref, options),
+          }),
+        ),
+      ),
+    )
+    return replayHydration(evidence, backend, {
+      run: (_, id) => Effect.sync(() => env.ticket("run", id)),
+      rows: (name) => Effect.sync(() => env.rows(name)),
+      expire: () => TestClock.adjust(config.leaseMs),
+      breakReader: (value) => {
+        broken = value
+      },
+    })
+  })
+}

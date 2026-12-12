@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest"
-import { Cause, Effect, Exit, Layer, Option } from "effect"
-import { DurableDeferred } from "effect/workflow"
+import { Cause, Effect, Exit, Layer, Option, Schema } from "effect"
+import { PersistedQueue } from "effect/persistence"
+import { DurableDeferred, WorkflowEngine } from "effect/workflow"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import { workId } from "../src/internal/Protocol.js"
@@ -336,50 +337,133 @@ describeConnected("Workflow recovery across OS processes", () => {
       }).pipe(Effect.scoped),
   )
 
-  it.live("replays deposited cooperative cleanup after the finalizer owner dies", () =>
-    Effect.gen(function* () {
-      const env = yield* setup()
-      const starter = yield* worker(env.name, {
-        action: "start",
-        ...input("cleanup"),
-        mode: "cleanup",
-      })
-      const id = String((yield* starter.wait("done")).value)
-      const drive = yield* worker(env.name, {
-        action: "drive",
-        hint: yield* env.run(Job._tag, id),
-      })
-      expect((yield* drive.wait("done")).value).toBe("advanced")
-      expect((yield* env.header(id)).state?.S).toBe("parked")
-      yield* Job.interrupt(id).pipe(Effect.provide(env.backend()))
-      const cleaning = yield* worker(env.name, {
-        action: "drive",
-        hint: yield* env.run(Job._tag, id),
-        sink: true,
-      })
-      yield* cleaning.wait("cleanup")
-      expect((yield* env.header(id)).cancel?.S).toBe("delivering")
-      yield* DurableDeferred.succeed(Callback, {
-        token: DurableDeferred.tokenFromExecutionId(Callback, { workflow: Job, executionId: id }),
-        value: "too late",
-      }).pipe(Effect.provide(env.backend()))
-      expect(yield* cleaning.kill).toBe("SIGKILL")
-      const lease = Number((yield* env.header(id)).leaseUntil?.N)
-      yield* until(
-        Effect.sync(() => Date.now()),
-        (now) => now > lease + timings.skewMs,
-      )
-      const next = yield* worker(env.name, {
-        action: "drive",
-        hint: yield* env.run(Job._tag, id),
-      })
-      expect((yield* next.wait("done")).value).toBe("advanced")
-      expect(next.events.filter(({ name }) => name === "cleanup")).toHaveLength(1)
-      expect(next.events.filter(({ name }) => name === "callback-body")).toHaveLength(0)
-      const header = yield* env.header(id)
-      expect(header.cancelChildren?.BOOL).toBe(true)
-      expect(header.state?.S).toBe("terminal")
-    }).pipe(Effect.scoped),
+  it.live.each(["terminal-success", "terminal-failure"] as const)(
+    "runs a fresh finalizer activity after %s wins cooperative cancellation on DynamoDB",
+    (mode) =>
+      Effect.gen(function* () {
+        const env = yield* setup()
+        const starter = yield* worker(env.name, { action: "start", ...input(mode), mode })
+        const id = String((yield* starter.wait("done")).value)
+        yield* Job.interrupt(id).pipe(Effect.provide(env.backend()))
+        const next = yield* worker(env.name, {
+          action: "drive",
+          hint: yield* env.run(Job._tag, id),
+        })
+        expect((yield* next.wait("done")).value).toBe("advanced")
+        expect(next.events.find(({ name }) => name === "terminal-finalizer")?.value).toBe(
+          mode === "terminal-success" ? "Success" : "Failure",
+        )
+        expect((yield* env.header(id)).state?.S).toBe("terminal")
+        expect((yield* env.header(id)).cancelChildren?.BOOL).toBe(false)
+        expect(yield* env.rows("ActivityExit")).toHaveLength(1)
+      }).pipe(Effect.scoped),
+  )
+
+  it.live.each(["before", "after"] as const)(
+    "preserves the queue item at the %s-ack window of a generic workflow take",
+    (at) =>
+      Effect.gen(function* () {
+        const env = yield* setup()
+        yield* Effect.gen(function* () {
+          const queue = yield* PersistedQueue.make({ name: "nested", schema: Schema.String })
+          yield* queue.offer("work", { id: "one" })
+        }).pipe(Effect.provide(env.backend()))
+        const starter = yield* worker(env.name, {
+          action: "start",
+          ...input(at),
+          mode: "nested-take",
+        })
+        const id = String((yield* starter.wait("done")).value)
+        const owner = yield* worker(env.name, {
+          action: "drive",
+          hint: yield* env.run(Job._tag, id),
+          frozenTime: Date.now(),
+          barrier: { at, transition: "ack" },
+        })
+        const observed = yield* owner.wait("barrier", "done")
+        if (observed.name === "barrier") {
+          if (at === "before") {
+            yield* WorkflowEngine.WorkflowEngine.use((engine) =>
+              engine.interruptUnsafe(Job, id),
+            ).pipe(Effect.provide(env.backend()))
+            expect((yield* env.header(id)).state?.S).toBe("hardStop")
+            yield* owner.release("barrier")
+            yield* owner.wait("sent", "done")
+          } else {
+            expect(yield* env.rows("ActivityExit")).toHaveLength(0)
+          }
+        } else {
+          expect(observed.value).toBe("advanced")
+          expect(owner.events.some(({ name }) => name === "take-refused")).toBe(true)
+        }
+        expect(yield* owner.kill).toBe("SIGKILL")
+        expect((yield* env.rows("QueueItem"))[0]).toMatchObject({
+          state: { S: "pending" },
+          attempts: { N: "0" },
+        })
+      }).pipe(Effect.scoped),
+  )
+
+  it.live.each([
+    "cleanup",
+    "cleanup-linked",
+    "cleanup-detached",
+    "cleanup-offer",
+    "cleanup-callback",
+  ] as const)(
+    "replays deposited cooperative cleanup after the finalizer owner dies in %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const env = yield* setup()
+        const starter = yield* worker(env.name, {
+          action: "start",
+          ...input(mode),
+          mode,
+        })
+        const id = String((yield* starter.wait("done")).value)
+        const drive = yield* worker(env.name, {
+          action: "drive",
+          hint: yield* env.run(Job._tag, id),
+        })
+        expect((yield* drive.wait("done")).value).toBe("advanced")
+        expect((yield* env.header(id)).state?.S).toBe("parked")
+        yield* Job.interrupt(id).pipe(Effect.provide(env.backend()))
+        const cleaning = yield* worker(env.name, {
+          action: "drive",
+          hint: yield* env.run(Job._tag, id),
+          sink: true,
+        })
+        yield* cleaning.wait("cleanup")
+        expect((yield* env.header(id)).cancel?.S).toBe("delivering")
+        yield* DurableDeferred.succeed(Callback, {
+          token: DurableDeferred.tokenFromExecutionId(Callback, { workflow: Job, executionId: id }),
+          value: "too late",
+        }).pipe(Effect.provide(env.backend()))
+        expect(yield* cleaning.kill).toBe("SIGKILL")
+        expect(yield* env.rows("ActivityExit")).toHaveLength(0)
+        const lease = Number((yield* env.header(id)).leaseUntil?.N)
+        yield* until(
+          Effect.sync(() => Date.now()),
+          (now) => now > lease + timings.skewMs,
+        )
+        const next = yield* worker(env.name, {
+          action: "drive",
+          hint: yield* env.run(Job._tag, id),
+        })
+        expect((yield* next.wait("done")).value).toBe("advanced")
+        expect(next.events.filter(({ name }) => name === "cleanup")).toHaveLength(1)
+        expect(next.events.filter(({ name }) => name === "callback-body")).toHaveLength(0)
+        expect((yield* env.rows("ActivityExit")).map((row) => row.activityName?.S)).toEqual([
+          "cancel-cleanup",
+        ])
+        expect(yield* env.rows("Execution")).toHaveLength(1)
+        expect(yield* env.rows("ChildOf")).toHaveLength(0)
+        expect(yield* env.rows("QueueItem")).toHaveLength(0)
+        expect(yield* env.rows("DeferredExit")).toHaveLength(1)
+        const header = yield* env.header(id)
+        expect(header.cancelChildren?.BOOL).toBe(true)
+        expect(header.state?.S).toBe("terminal")
+      }).pipe(Effect.scoped),
   )
 
   it.live("settles after killing the revoker and never replays a handler", () =>

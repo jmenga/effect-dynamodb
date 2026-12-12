@@ -52,10 +52,10 @@ export const worker = (table: string, command: Omit<Command, "table">) =>
     Effect.map(({ child, events, exited }) => ({
       pid: child.pid,
       events,
-      wait: (name: string) =>
+      wait: (name: string, alternate?: string) =>
         until(
           Effect.sync(() =>
-            events.find((event) => [name, "done", "error", "exit"].includes(event.name)),
+            events.find((event) => [name, alternate, "done", "error", "exit"].includes(event.name)),
           ),
           (event) => !!event,
           25_000,
@@ -65,7 +65,7 @@ export const worker = (table: string, command: Omit<Command, "table">) =>
               new WorkerFailed({ detail: { waitingFor: name, command, events, cause: detail } }),
           ),
           Effect.flatMap((event) =>
-            event?.name === name
+            event && (event.name === name || event.name === alternate)
               ? Effect.succeed(event)
               : Effect.fail(new WorkerFailed({ detail: event?.value })),
           ),

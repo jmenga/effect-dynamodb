@@ -2,7 +2,7 @@ import { it } from "@effect/vitest"
 import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema } from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { TestClock } from "effect/testing"
-import { DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
+import { Activity, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { DynamoError } from "effect-dynamodb"
 
 import { expect } from "vitest"
@@ -608,3 +608,115 @@ it.effect(
     }).pipe(Effect.provide(env.backend, { local: true }))
   },
 )
+
+it.effect("refuses nested generic takes before claiming the inner item", () => {
+  const env = memory(fast)
+  return Effect.gen(function* () {
+    const outer = yield* persisted("outer")
+    const inner = yield* persisted("inner")
+    yield* outer.offer(1, { id: "outer" })
+    yield* inner.offer(2, { id: "inner" })
+    const result = yield* outer.take(() =>
+      inner.take((value) => Effect.succeed(value)).pipe(Effect.result),
+    )
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "PersistedQueueError", cause: { operation: "QueueTake" } },
+    })
+    expect(env.rows("QueueItem").find((row) => row.itemId?.S === "inner")).toMatchObject({
+      state: { S: "pending" },
+      attempts: { N: "0" },
+    })
+  }).pipe(Effect.provide(env.backend, { local: true }))
+})
+
+it.effect("refuses a generic take inside a workflow activity before claiming the item", () => {
+  const env = memory({ ...fast, routes: { Producer: route } })
+  let handled = 0
+  const live = Producer.toLayer(() =>
+    Activity.make({
+      name: "take",
+      success: Schema.String,
+      execute: Effect.gen(function* () {
+        const queue = yield* persisted()
+        return yield* queue
+          .take(() =>
+            Effect.sync(() => {
+              handled++
+              return "taken"
+            }),
+          )
+          .pipe(
+            Effect.catch((error) =>
+              Effect.succeed(error.cause instanceof Error ? error.cause.name : error._tag),
+            ),
+          )
+      }),
+    }),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const queue = yield* persisted()
+    yield* queue.offer(1, { id: "one" })
+    const id = yield* Producer.execute({ value: "nested" }, { discard: true })
+    const driver = yield* WorkflowDriver
+    expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+    expect(handled).toBe(0)
+    expect(only(env.rows("QueueItem"))).toMatchObject({
+      state: { S: "pending" },
+      attempts: { N: "0" },
+    })
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+it.effect("releases an interrupted finite handler without completing its durable deferred", () => {
+  const env = memory({ ...fast, routes: { Producer: route } })
+  let calls = 0
+  const live = Layer.merge(
+    producer,
+    DynamoWorkflow.queueConsumer(Jobs, () =>
+      Effect.suspend(() => (++calls === 1 ? Effect.interrupt : Effect.succeed("retried"))),
+    ),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Producer.execute({ value: "finite-interrupt" }, { discard: true })
+    yield* driver.drive(env.ticket("run", id))
+    expect(yield* driver.drive(env.ticket("queue")).pipe(Effect.exit)).toMatchObject({
+      _tag: "Success",
+      value: "yielded",
+    })
+    expect(env.rows("DeferredExit")).toHaveLength(0)
+    expect(only(env.rows("QueueItem"))).toMatchObject({
+      state: { S: "pending" },
+      attempts: { N: "0" },
+    })
+    expect(yield* driver.drive(env.ticket("queue"))).toBe("advanced")
+    expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+    expect(yield* Producer.execute({ value: "finite-interrupt" })).toBe("retried")
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+it.effect("settles a stored interrupt-only exit from the upstream durable queue worker", () => {
+  const env = memory({ ...fast, routes: { Producer: route } })
+  const live = producer.pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Producer.execute({ value: "worker-interrupt" }, { discard: true })
+    yield* driver.drive(env.ticket("run", id))
+    const ack = yield* Deferred.make<void>()
+    env.faults.afterWrite = (rows) => {
+      if (rows.some((row) => entity(row) === "Wf1QueueItem" && row.state?.S === "completed"))
+        Deferred.doneUnsafe(ack, Effect.void)
+      return false
+    }
+    yield* DurableQueue.makeWorker(Jobs, () => Effect.interrupt).pipe(Effect.forkScoped)
+    yield* Deferred.await(ack)
+    expect(env.rows("DeferredExit")).toHaveLength(1)
+    expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+    expect(env.run(id).state?.S).toBe("terminal")
+    expect(yield* Producer.poll(id)).toMatchObject({
+      _tag: "Some",
+      value: { _tag: "Complete", exit: { _tag: "Failure" } },
+    })
+  }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+})

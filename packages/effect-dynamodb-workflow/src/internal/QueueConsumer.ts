@@ -1,4 +1,4 @@
-import { Cause, Context, Effect, Layer, Schema, Tracer } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Schema, Tracer } from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { DurableDeferred, type DurableQueue, type WorkflowEngine } from "effect/workflow"
 import type { DriverError } from "../Errors.js"
@@ -64,7 +64,9 @@ export function queueConsumer<P extends Schema.Top, S extends Schema.Top, E exte
           return Effect.suspend(() => handler(item.payload)).pipe(
             Effect.exit,
             Effect.flatMap((exit) =>
-              DurableDeferred.done(queue.deferred, { token: item.token, exit }),
+              Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                ? Effect.failCause(exit.cause as Cause.Cause<never>)
+                : DurableDeferred.done(queue.deferred, { token: item.token, exit }),
             ),
             Effect.withSpan(
               "Workflow.QueueHandler",

@@ -1,10 +1,10 @@
-import { Cause, Context, Effect, Layer, Schema } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
 import { Workflow, type WorkflowEngine } from "effect/workflow"
 import { ConsumedCapacity } from "effect-dynamodb"
 import { WorkflowRevisionError } from "../Errors.js"
 import { runLane, type Settings, tuple } from "./Protocol.js"
 import { digestTarget } from "./Storage.js"
-import { badWire, type ValueCodec } from "./Wire.js"
+import { badWire, codecDefects, type ValueCodec } from "./Wire.js"
 
 export const RegistrationRevision = Context.Reference<string | undefined>(
   "@effect-dynamodb/workflow/RegistrationRevision",
@@ -23,16 +23,13 @@ export function codec(schema: Schema.Top, context: Context.Context<never>, entit
       Schema.encodeUnknownEffect(json)(value).pipe(
         Effect.provideContext(context as unknown as Context.Context<unknown>),
         Effect.mapError((error) => badWire("Encode", entity, error)),
+        (effect) => codecDefects("Encode", entity, effect),
       ),
     decode: (value: unknown) =>
       Schema.decodeUnknownEffect(json)(value).pipe(
         Effect.provideContext(context as unknown as Context.Context<unknown>),
         Effect.mapError((error) => badWire("Decode", entity, error)),
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause) || !Cause.hasDies(cause)
-            ? Effect.failCause(cause)
-            : Effect.fail(badWire("Decode", entity, { _tag: "CodecDefect" })),
-        ),
+        (effect) => codecDefects("Decode", entity, effect),
       ),
   } satisfies ValueCodec
 }
@@ -40,6 +37,7 @@ export function codec(schema: Schema.Top, context: Context.Context<never>, entit
 export function jsonValue(value: unknown, entity: string) {
   return Schema.decodeUnknownEffect(Schema.Json)(value).pipe(
     Effect.mapError((error) => badWire("Encode", entity, error)),
+    (effect) => codecDefects("Encode", entity, effect),
   )
 }
 

@@ -9722,7 +9722,11 @@ The sibling package in #295 implements Effect 4.2.0’s `WorkflowEngine.Encoded`
 `PersistedQueueStore` over public ORM operations. Admission pins the handler revision.
 Every live owner has an epoch and a durable recovery ticket. Publishing an outcome and
 creating its paged link-delivery obligations is one transaction. A recurring driver
-can recover work after all processes stop. The request plans, wire formats, limits
+can recover work after all processes stop. Replay-time infrastructure failures leave
+the recovery ticket in place. Once cooperative cancellation is delivered, body replay
+can use stored evidence and reconstruct finalizers. Generic queue takes require an
+independent consumer. Use `DurableQueue.process` for workflow-owned work.
+The request plans, wire formats, limits
 and connected conformance suite are specified in [Workflow engine](docs/designs/workflow-engine.md).
 
 ## Appendix A: Migration Guide (v1 → v2 → v3)

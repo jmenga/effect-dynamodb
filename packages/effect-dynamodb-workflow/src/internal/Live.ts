@@ -1,4 +1,4 @@
-import { Cause, Context, Deferred, Effect, type Fiber, Latch, Option, Schema } from "effect"
+import { Cause, Context, Data, Deferred, Effect, type Fiber, Latch, Option, Schema } from "effect"
 import { Activity, Workflow, WorkflowEngine } from "effect/workflow"
 import { ConsumedCapacity } from "effect-dynamodb"
 import type { DriverError, WorkflowPayloadTooLarge } from "../Errors.js"
@@ -6,7 +6,7 @@ import type { Execution } from "./Execution.js"
 import { component, tuple } from "./Protocol.js"
 import { QueueClaim } from "./QueueClaim.js"
 import type { Signals } from "./Signals.js"
-import { type Owner, operation, signalMetrics, target } from "./Storage.js"
+import { type Owner, operation, type Source, signalMetrics, target } from "./Storage.js"
 import { badWire, decodeExit, defectCodec, encodeExit, requireWire } from "./Wire.js"
 
 type Instance = WorkflowEngine.WorkflowInstance["Service"]
@@ -43,13 +43,23 @@ export type LiveRun = {
   readonly consumed: Set<string>
   readonly writing: Set<number>
   readonly flights: Map<string, Flight>
+  readonly interruptedAdmissions: Set<string>
   bodyFiber?: number | undefined
   accepting: boolean
-  cleaning: boolean
+  closing: boolean
 }
 
 export class Activation extends Context.Service<Activation, LiveRun>()(
   "@effect-dynamodb/workflow/Activation",
+) {}
+
+// Keep an escaping application cause distinct from the upstream exit decoder.
+export class ActivityBodyFailure extends Data.TaggedError("ActivityBodyFailure")<{
+  readonly cause: Cause.Cause<never>
+}> {}
+
+export class ClosingScope extends Context.Service<ClosingScope, true>()(
+  "@effect-dynamodb/workflow/ClosingScope",
 ) {}
 
 class Producer extends Context.Service<Producer, Flight>()("@effect-dynamodb/workflow/Producer") {}
@@ -57,6 +67,7 @@ class Producer extends Context.Service<Producer, Flight>()("@effect-dynamodb/wor
 export const cleanWorkerContext = <R>(context: Context.Context<R>): Context.Context<R> =>
   Context.omit(
     Activation,
+    ClosingScope,
     QueueClaim,
     Producer,
     WorkflowEngine.WorkflowInstance,
@@ -67,9 +78,10 @@ export const currentActivation = Effect.serviceOption(Activation).pipe(
   Effect.map(Option.getOrUndefined),
 )
 
-function workflowOwner(run: LiveRun, producer?: Flight): Owner {
+function workflowOwner(run: LiveRun, closing: boolean, producer?: Flight): Source {
   return {
     ...run.owner,
+    closing,
     get open() {
       return run.owner.open && run.accepting && producer?.open !== false
     },
@@ -85,7 +97,8 @@ function workflowOwner(run: LiveRun, producer?: Flight): Owner {
 export const currentSource = Effect.gen(function* () {
   const run = yield* currentActivation
   const producer = Option.getOrUndefined(yield* Effect.serviceOption(Producer))
-  return run ? workflowOwner(run, producer) : undefined
+  const closing = run?.closing === true && Option.isSome(yield* Effect.serviceOption(ClosingScope))
+  return run ? workflowOwner(run, closing, producer) : undefined
 })
 
 export function markAbandoned(run: LiveRun, current?: Instance) {
@@ -104,6 +117,12 @@ export function requestStop(run: LiveRun, stop: Stop, current?: Instance) {
   Deferred.doneUnsafe(run.stop, Effect.succeed(stop))
 }
 
+// Remember errors translated to defects at the public engine boundary so
+// the upstream schema wrapper can pass the original driver diagnostic through.
+const hookFailures = new WeakSet<object>()
+export const isHookFailure = (value: unknown) =>
+  typeof value === "object" && value !== null && hookFailures.has(value)
+
 export function hook<A, R>(
   effect: Effect.Effect<A, DriverError, R>,
   shouldBlock?: (run: LiveRun, error: WorkflowPayloadTooLarge) => boolean,
@@ -117,7 +136,10 @@ export function hook<A, R>(
     }
     return yield* effect.pipe(
       Effect.catch((error) => {
-        if (!run) return Effect.die(error)
+        if (!run) {
+          hookFailures.add(error)
+          return Effect.die(error)
+        }
         if (!run.accepting || (Option.isSome(producer) && !producer.value.open))
           return Effect.interrupt
         return Effect.sync(() =>
@@ -145,8 +167,9 @@ export function makeLive(owner: Owner, instance: Instance): LiveRun {
     consumed: new Set(),
     writing: new Set(),
     flights: new Map(),
+    interruptedAdmissions: new Set(),
     accepting: true,
-    cleaning: false,
+    closing: false,
   }
 }
 
@@ -211,7 +234,7 @@ export function observeDeferred(signals: Signals, run: LiveRun, instance: Instan
 export function monitorMisses(signals: Signals, run: LiveRun) {
   return Effect.gen(function* () {
     for (const interest of run.interests) {
-      if (!run.accepting || run.cleaning) return
+      if (!run.accepting || run.closing) return
       if (!interest.waits.has(interest.name)) {
         run.interests.delete(interest)
         continue
@@ -228,7 +251,7 @@ export function monitorMisses(signals: Signals, run: LiveRun) {
         continue
       if (
         !run.accepting ||
-        run.cleaning ||
+        run.closing ||
         !run.interests.delete(interest) ||
         !interest.waits.has(interest.name) ||
         !interest.body
@@ -243,7 +266,7 @@ export function monitorMisses(signals: Signals, run: LiveRun) {
       if (run.consumed.has(completion)) continue
       yield* requireWire(row.wire, "DeferredExit")
       // No yield between checking membership and asking Effect to recheck it.
-      if (run.accepting && !run.cleaning && interest.waits.has(interest.name)) {
+      if (run.accepting && !run.closing && interest.waits.has(interest.name)) {
         run.consumed.add(completion)
         yield* run.deferredState.deferredDone(run.owner.key.executionId, interest.name)
       }
@@ -273,11 +296,8 @@ export function runActivity(
     "Activity",
     target(run.owner.key),
     Effect.gen(function* () {
-      const { h, cached } = yield* execution.readActivity(
-        (yield* currentSource)!,
-        activity.name,
-        attempt,
-      )
+      const source = (yield* currentSource)!
+      const { h, cached } = yield* execution.readActivity(source, activity.name, attempt)
       if (cached) {
         yield* signalMetrics("Activity", "replay")
         yield* Effect.annotateCurrentSpan({ attempt })
@@ -285,7 +305,7 @@ export function runActivity(
           exit: yield* decodeExit(cached.exit, "ActivityExit", { die: defectCodec }),
         })
       }
-      if (h.cancel !== "none" && !run.cleaning) return new Workflow.Suspended({})
+      if (h.cancel !== "none" && !source.closing) return new Workflow.Suspended({})
       const id = tuple("activity", activity.name, String(attempt))
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
@@ -301,7 +321,7 @@ export function runActivity(
               caller.workflow,
               caller.executionId,
             )
-            instance.interrupted = run.cleaning && run.instance.interrupted
+            instance.interrupted = source.closing && run.instance.interrupted
             const created: Flight = {
               instance,
               exit: Deferred.makeUnsafe(),
@@ -313,15 +333,19 @@ export function runActivity(
             const work = Effect.gen(function* () {
               // A producer can have been installed while the earlier cache read was
               // in flight. Recheck before starting any external work.
-              const source = workflowOwner(run, created)
-              const { h, cached } = yield* execution.readActivity(source, activity.name, attempt)
+              const producerSource = workflowOwner(run, source.closing, created)
+              const { h, cached } = yield* execution.readActivity(
+                producerSource,
+                activity.name,
+                attempt,
+              )
               if (cached) {
                 yield* signalMetrics("Activity", "replay")
                 return new Workflow.Complete({
                   exit: yield* decodeExit(cached.exit, "ActivityExit", { die: defectCodec }),
                 })
               }
-              if (h.cancel !== "none" && !run.cleaning) return new Workflow.Suspended({})
+              if (h.cancel !== "none" && !source.closing) return new Workflow.Suspended({})
               // Any erases the activity's requirements. The public Activity
               // effect already carries them, and this producer inherits its caller's context.
               const encodedActivity: Effect.Effect<unknown, unknown> =
@@ -336,13 +360,19 @@ export function runActivity(
                     return hook(Effect.fail(badWire("Encode", "ActivityExit", refusal.defect)))
                   }),
                 ),
+              ).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasDies(cause)
+                    ? Effect.die(new ActivityBodyFailure({ cause }))
+                    : Effect.failCause(cause),
+                ),
               )
               if (!created.open || !run.accepting) return yield* Effect.interrupt
               if (result._tag === "Suspended") return result
               const encoded = yield* encodeExit(result.exit, "ActivityExit", { die: defectCodec })
               if (!created.open || !run.accepting) return yield* Effect.interrupt
               const winner = yield* execution.recordActivity(
-                source,
+                producerSource,
                 activity.name,
                 attempt,
                 encoded,

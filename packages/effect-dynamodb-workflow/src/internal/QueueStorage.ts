@@ -217,24 +217,31 @@ export function queueStorage(
           if (row) yield* requireWire(row.wire, "QueueItem")
           const guards: Write[] = []
           const margin = Option.getOrUndefined(yield* execution.sourceMargin(source, name))
-          guards.push(...execution.guard(source, margin))
           if (caller) {
             const claimTime = yield* claimUseMargin(caller, storage, name)
             // One transaction cannot check and modify the same control row.
             // The caller's own item is a duplicate while its claim is usable.
             guards.push(claimCheck(storage, caller, claimTime))
             if (itemId(caller.key) === id) {
-              if (yield* commit(name, id, guards)) return true
+              if (yield* commit(name, id, [...execution.guard(source, margin), ...guards]))
+                return true
               return yield* claimLost(caller, name)
             }
           }
           if (row && (options.deduplicate !== "untilExecuted" || !settled(row.state))) {
-            if (guards.length > 0) {
+            if (source || guards.length > 0) {
               const duplicate = Transaction.check(
                 e.QueueItem.get(key),
                 Expression.condition({ eq: settleGuard(row) }),
               )
-              if (!(yield* commit(name, id, [...guards, duplicate]))) return undefined
+              if (
+                !(yield* commit(name, id, [
+                  ...execution.guard(source, margin),
+                  ...guards,
+                  duplicate,
+                ]))
+              )
+                return undefined
             }
             yield* signalMetrics(name, "deduplicated")
             return true
@@ -242,6 +249,7 @@ export function queueStorage(
           if (row && !ticket) return yield* badWire(name, "DueWork")
           if (row && ticket) yield* checkTicket(row, ticket)
           if (!row && ticket) return yield* badWire(name, "QueueItem")
+          const admission = yield* execution.admissionMargin(source, name)
           value ??= {
             element:
               options.element === undefined
@@ -267,6 +275,7 @@ export function queueStorage(
             name,
             id,
             [
+              ...execution.guard(source, admission, execution.bodyAdmission(source)),
               ...guards,
               next.write,
               row ? e.QueueItem.put(item).condition(settleGuard(row)) : e.QueueItem.create(item),

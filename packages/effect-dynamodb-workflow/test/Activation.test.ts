@@ -1,7 +1,9 @@
 import { it } from "@effect/vitest"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Schedule, Schema } from "effect"
+import { PersistedQueue } from "effect/persistence"
 import { TestClock } from "effect/testing"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
+import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { WorkflowDriver } from "../src/index.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
@@ -548,5 +550,175 @@ it.effect(
         expect(yield* Task.execute({ id: "stale-monitor" })).toBe("transfer")
       }).pipe(Effect.scoped, Effect.provide(successor, { local: true }))
     }).pipe(Effect.ensuring(Deferred.succeed(releaseRead, undefined)))
+  },
+)
+
+for (const outcome of ["success", "failure"] as const) {
+  it.effect(
+    `runs a fresh finalizer activity after ordinary ${outcome} wins cooperative cancellation`,
+    () => {
+      const env = memory({ ...config, routes: { Task: route } })
+      const observed: Exit.Exit<unknown, unknown>[] = []
+      const live = Task.toLayer(() =>
+        Effect.gen(function* () {
+          yield* Workflow.addFinalizer((exit) =>
+            Activity.make({
+              name: "terminal-cleanup",
+              execute: Effect.sync(() => {
+                observed.push(exit)
+              }),
+            }),
+          )
+          if (outcome === "failure") return yield* Effect.fail("ordinary failure")
+          return "ordinary success"
+        }),
+      ).pipe(Layer.provideMerge(env.backend))
+      return Effect.gen(function* () {
+        const id = yield* Task.execute({ id: outcome }, { discard: true })
+        yield* Task.interrupt(id)
+        const driver = yield* WorkflowDriver
+        expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+        expect(env.run(id).state?.S).toBe("terminal")
+        expect(env.run(id).cancelChildren?.BOOL).toBe(false)
+        expect(env.rows("ActivityExit")).toHaveLength(1)
+        expect(observed).toHaveLength(1)
+        const result = Option.getOrThrow(yield* Task.poll(id))
+        expect(result._tag).toBe("Complete")
+        if (result._tag === "Complete") {
+          for (const exit of [observed[0]!, result.exit]) {
+            if (outcome === "failure") {
+              expect(Exit.isFailure(exit) && Cause.findErrorOption(exit.cause)).toEqual(
+                Option.some("ordinary failure"),
+              )
+            } else {
+              expect(Exit.isSuccess(exit) && exit.value).toBe("ordinary success")
+            }
+          }
+        }
+      }).pipe(Effect.provide(live, { local: true }))
+    },
+  )
+}
+
+for (const action of ["linked", "existing-unlinked", "detached", "offer", "callback"] as const) {
+  it.effect(`keeps delivered cancellation replay-only before a fresh ${action}`, () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const cleaned: boolean[] = []
+    const live = Task.toLayer(({ id }) =>
+      Effect.gen(function* () {
+        if (id !== "parent") return "child"
+        yield* Workflow.addFinalizer((exit) =>
+          Activity.make({
+            name: "cancel-cleanup",
+            execute: Effect.sync(() => {
+              cleaned.push(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))
+            }),
+          }),
+        )
+        yield* DurableDeferred.await(done)
+        if (action === "offer") {
+          const queue = yield* PersistedQueue.make({ name: "fresh", schema: Schema.String })
+          yield* queue.offer("work", { id: "fresh" }).pipe(Effect.orDie)
+        } else if (action === "callback") {
+          yield* complete("other-execution", "new")
+        } else {
+          yield* Task.execute({ id: "child" }, { discard: true, detached: action === "detached" })
+        }
+        return "too late"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "parent" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(env.run(id).state?.S).toBe("parked")
+      yield* Task.interrupt(id)
+      env.faults.beforeWrite = (items) =>
+        items.some((row) => entity(row) === "Wf1ActivityExit")
+          ? Effect.fail(new DynamoError({ operation: "TransactWriteItems", cause: "offline" }))
+          : Effect.void
+      expect(yield* driver.drive(env.ticket("run", id)).pipe(Effect.result)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "WorkflowStorageError", operation: "RecordActivity" },
+      })
+      expect(env.run(id).cancel?.S).toBe("delivering")
+      env.faults.beforeWrite = undefined
+      const child =
+        action === "existing-unlinked"
+          ? yield* Task.execute({ id: "child" }, { discard: true })
+          : undefined
+      yield* complete(id, "late approval")
+      yield* TestClock.adjust(config.leaseMs)
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(env.run(id).state?.S).toBe("terminal")
+      expect(env.run(id).cancelChildren?.BOOL).toBe(true)
+      expect(cleaned).toEqual([true, true])
+      expect(env.rows("Execution")).toHaveLength(child ? 2 : 1)
+      if (child) expect(env.run(child).cancel?.S).toBe("none")
+      expect(env.rows("ChildOf")).toHaveLength(0)
+      expect(env.rows("QueueItem")).toHaveLength(0)
+      expect(env.rows("DeferredExit")).toHaveLength(1)
+      expect(env.rows("ActivityExit")).toHaveLength(1)
+    }).pipe(Effect.provide(live, { local: true }))
+  })
+}
+
+it.effect("settles an externally completed interrupt-only deferred without handing off", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  const live = Task.toLayer(() => DurableDeferred.await(done)).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Task.execute({ id: "interrupted-deferred" }, { discard: true })
+    yield* driver.drive(env.ticket("run", id))
+    yield* DurableDeferred.done(done, {
+      token: DurableDeferred.tokenFromExecutionId(done, { workflow: Task, executionId: id }),
+      exit: Exit.interrupt(),
+    })
+    expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+    expect(env.run(id).state?.S).toBe("terminal")
+    const result = Option.getOrThrow(yield* Task.poll(id))
+    expect(
+      result._tag === "Complete" && Exit.isFailure(result.exit) && Cause.hasDies(result.exit.cause),
+    ).toBe(true)
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+it.live(
+  "rejects a body offer sent after cancellation was delivered during transaction planning",
+  () => {
+    const env = memory({ ...config, activationSliceMs: 4000, routes: { Task: route } })
+    const planned = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    env.faults.beforeTransaction = (request) => {
+      if (!request.TransactItems?.some(({ Put }) => entity(Put?.Item) === "Wf1QueueItem"))
+        return Effect.void
+      env.faults.beforeTransaction = undefined
+      return Deferred.succeed(planned, undefined).pipe(Effect.andThen(Deferred.await(release)))
+    }
+    const live = Task.toLayer(() =>
+      Effect.gen(function* () {
+        const queue = yield* PersistedQueue.make({ name: "racing-offer", schema: Schema.String })
+        const offer = yield* queue.offer("work", { id: "one" }).pipe(Effect.forkDetach)
+        yield* Workflow.addFinalizer(() =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(release, undefined)
+            const exit = yield* Fiber.await(offer)
+            expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+          }),
+        )
+        yield* Deferred.await(planned)
+        return yield* DurableDeferred.await(done)
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "racing-offer" }, { discard: true })
+      yield* Task.interrupt(id)
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(env.run(id).state?.S).toBe("terminal")
+      expect(env.run(id).cancelChildren?.BOOL).toBe(true)
+      expect(env.rows("QueueItem")).toHaveLength(0)
+      expect(env.rows("QueueValue")).toHaveLength(0)
+    }).pipe(Effect.provide(live, { local: true }))
   },
 )

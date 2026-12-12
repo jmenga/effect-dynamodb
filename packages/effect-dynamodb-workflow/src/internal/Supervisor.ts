@@ -8,6 +8,7 @@ import type { Execution } from "./Execution.js"
 import {
   Activation,
   abandon,
+  ClosingScope,
   makeLive,
   markAbandoned,
   monitorMisses,
@@ -187,12 +188,20 @@ export function supervisor(
           requestStop(run, { kind: "problem", error: checked.failure })
           return yield* Effect.interrupt
         }
+        if (!run.accepting || instance.abandoned) return
         if (checked.success) {
-          run.cleaning = true
+          run.closing = true
           instance.suspended = false
           instance.interrupted = true
           return yield* Effect.withFiber((fiber) => Effect.interruptible(Fiber.interrupt(fiber)))
         }
+        if (suspending) return
+        if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) {
+          markAbandoned(run)
+          yield* abandon(instance)
+          return
+        }
+        run.closing = true
       })
 
     const load = Effect.gen(function* () {
@@ -228,7 +237,16 @@ export function supervisor(
           ),
         )
       })
-      return { kind: "result", result: yield* Workflow.intoResult(body) } as const
+      // intoResult runs the body in a child and closes the workflow scope in
+      // this fiber. Only work started by that closure inherits its authority.
+      const result = yield* Workflow.intoResult(
+        body.pipe(
+          Effect.updateContext<WorkflowEngine.WorkflowEngine, WorkflowEngine.WorkflowEngine>(
+            (context) => Context.omit(ClosingScope)(context),
+          ),
+        ),
+      ).pipe(Effect.provideService(ClosingScope, true))
+      return { kind: "result", result } as const
     }).pipe(
       Effect.provideService(Activation, run),
       Effect.provideService(WorkflowEngine.WorkflowInstance, instance),

@@ -14,6 +14,7 @@ import {
   observeDelivery,
   observePins,
   operation,
+  type Source,
   type Storage,
   sameKey,
   sampleOwner,
@@ -41,8 +42,12 @@ export function execution(storage: Storage) {
   const missingHeader = (key: ExecutionKey) =>
     Transaction.check(e.Execution.get(key), Expression.condition({ attributeNotExists: "pk" }))
 
-  const guard = (owner: Owner | undefined, margin: number | undefined): readonly Write[] =>
-    owner && margin !== undefined ? [storage.scheck(owner, margin)] : []
+  const guard = (
+    owner: Owner | undefined,
+    margin: number | undefined,
+    bodyAdmission = false,
+  ): readonly Write[] =>
+    owner && margin !== undefined ? [storage.scheck(owner, margin, bodyAdmission)] : []
 
   const sourceMargin = (owner: Owner | undefined, name: string) =>
     owner
@@ -56,6 +61,16 @@ export function execution(storage: Storage) {
     return yield* activeHeader(row!, name)
   })
 
+  const bodyAdmission = (source: Source | undefined) => source !== undefined && !source.closing
+
+  const admissionMargin = Effect.fnUntraced(function* (source: Source | undefined, name: string) {
+    if (source && bodyAdmission(source)) {
+      const h = yield* confirmOwner(source, name)
+      if (h.cancel === "delivering") return yield* Effect.interrupt
+    }
+    return Option.getOrUndefined(yield* sourceMargin(source, name))
+  })
+
   function wake(
     h: ActiveHeader,
     now: number,
@@ -65,6 +80,7 @@ export function execution(storage: Storage) {
       readonly owner?: Owner
       readonly margin?: number
       readonly releasePin?: boolean
+      readonly bodyAdmission?: boolean
     },
   ): { readonly actions: readonly Write[]; readonly hint?: Ticket } {
     const next = withoutRevision(h)
@@ -73,6 +89,7 @@ export function execution(storage: Storage) {
     const replace = (fields: Partial<Header>) =>
       storage.hreplace(h, { ...next, ...fields, cancel, pins }, options?.owner, options?.margin, {
         pin: options?.releasePin === true,
+        bodyAdmission: options?.bodyAdmission === true,
       })
     if (h.state === "running") {
       const pending = mode === "explicit" || h.pending === "explicit" ? "explicit" : "automatic"
@@ -94,7 +111,7 @@ export function execution(storage: Storage) {
         options?.releasePin || options?.cancel
           ? replace({})
           : options?.owner && options.margin !== undefined
-            ? storage.scheck(options.owner, options.margin)
+            ? storage.scheck(options.owner, options.margin, options.bodyAdmission)
             : storage.hcheck(h),
       ],
     }
@@ -119,7 +136,7 @@ export function execution(storage: Storage) {
 
   const admit = Effect.fnUntraced(function* (
     key: ExecutionKey,
-    source: Owner | undefined,
+    source: Source | undefined,
     linked: boolean,
     invocation: Effect.Effect<
       { readonly handlerRevision: string; readonly payload: Schema.Json },
@@ -168,13 +185,15 @@ export function execution(storage: Storage) {
             if (!hasOwner(parent, source!, margin)) return yield* lost(source!, name)
             if (inbound?.linkId !== outbound?.linkId) return yield* badWire(name, "ParentOf")
             if (inbound) return true
+            if (parent?.cancel === "delivering" && bodyAdmission(source))
+              return yield* Effect.interrupt
             const pins = yield* checkedInt(h.pins + 1, "pins")
             const committed = yield* commit(
               name,
               target(key),
               [
                 ...(yield* currentClaimGuard(storage, name)),
-                storage.scheck(source!, margin),
+                storage.scheck(source!, margin, bodyAdmission(source)),
                 storage.hreplace(h, { ...withoutRevision(h), pins }),
                 e.ParentOf.create({ ...link.inbound, linkId }),
                 e.ChildOf.create({ ...link.outbound, linkId }),
@@ -192,6 +211,7 @@ export function execution(storage: Storage) {
             yield* observePins("acquire", pins)
             return true
           }
+          const margin = yield* admissionMargin(source, name)
           prepared ??= yield* invocation
           const now = yield* wallMillis
           const h = {
@@ -209,13 +229,12 @@ export function execution(storage: Storage) {
             cancelChildren: false,
           } as const
           const ticket = storage.ticket("run", key, now, { revision: h.handlerRevision })
-          const margin = Option.getOrUndefined(yield* sourceMargin(source, name))
           const started = yield* commit(
             name,
             target(key),
             [
               ...(yield* currentClaimGuard(storage, name)),
-              ...guard(source, margin),
+              ...guard(source, margin, bodyAdmission(source)),
               e.Execution.create(h),
               e.Invocation.create({ ...key, wire, ...prepared }),
               e.DueWork.create(ticket),
@@ -254,7 +273,7 @@ export function execution(storage: Storage) {
     )
   })
 
-  const signal = (name: Signal, key: ExecutionKey, source: Owner | undefined) =>
+  const signal = (name: Signal, key: ExecutionKey, source: Source | undefined) =>
     operation(
       name,
       target(key),
@@ -272,12 +291,15 @@ export function execution(storage: Storage) {
           )
             return true
           const h = yield* activeHeader(row, name)
+          if (name === "Interrupt" && h.cancel !== "none") return true
+          if (name === "Resume" && h.state === "ready") return true
           const now = yield* wallMillis
-          const margin = Option.getOrUndefined(yield* sourceMargin(source, name))
+          const margin = yield* admissionMargin(source, name)
+          const fresh = bodyAdmission(source)
           const own = source && sameKey(source.key, key) ? source : undefined
           const extra = [
             ...(yield* currentClaimGuard(storage, name)),
-            ...(own ? [] : guard(source, margin)),
+            ...(own ? [] : guard(source, margin, fresh)),
           ]
 
           if (name === "HardInterrupt") {
@@ -303,6 +325,7 @@ export function execution(storage: Storage) {
                   },
                   own,
                   margin,
+                  { bodyAdmission: own !== undefined && fresh },
                 ),
                 current ? storage.tmove(current, ticket) : e.DueWork.create(ticket),
                 ...(h.state === "parked" ? [e.RunResult.delete(key)] : []),
@@ -326,11 +349,9 @@ export function execution(storage: Storage) {
             return { ticket, displaced }
           }
 
-          if (name === "Interrupt" && h.cancel !== "none") return true
-          if (name === "Resume" && h.state === "ready") return true
           const plan = wake(h, now, "explicit", {
             cancel: name === "Interrupt",
-            ...(own && { owner: own, margin: margin! }),
+            ...(own && { owner: own, margin: margin!, bodyAdmission: fresh }),
           })
           if (
             !(yield* commit(name, target(key), [...extra, ...plan.actions], {
@@ -825,6 +846,8 @@ export function execution(storage: Storage) {
     wake,
     missingHeader,
     guard,
+    bodyAdmission,
+    admissionMargin,
     sourceMargin,
     signal,
     claim,

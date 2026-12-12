@@ -26,9 +26,10 @@ import * as S3BlobStore from "effect-dynamodb/blob/s3"
 import { describe, expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import { workId } from "../src/internal/Protocol.js"
-import { describeConnected, fixture } from "./helpers/Connected.js"
+import { describeConnected, fixture, until } from "./helpers/Connected.js"
 import { layout, lostReply, puts, requireService, timings } from "./helpers/ConnectedClient.js"
 import { frozenAt } from "./helpers/ControlledClock.js"
+import { replayEvidence, replayHydration, replayRoutes } from "./helpers/ReplayHydration.js"
 import { Job, routes } from "./helpers/WorkerWorkflows.js"
 
 const config = Effect.runSync(
@@ -238,4 +239,37 @@ describeBlobs("Versioned MinIO workflow offload", () => {
         }).pipe(Effect.provide(live))
       }).pipe(Effect.scoped),
   )
+})
+
+describeBlobs("Replay hydration failures on DynamoDB and MinIO", () => {
+  for (const evidence of replayEvidence) {
+    it.live(`recovers ${evidence} replay after a MinIO hydration defect`, () =>
+      Effect.gen(function* () {
+        const s3 = yield* versioned
+        const store = DynamoWorkflow.makeStore({ ...layout, external: { threshold: 128 } })
+        const env = yield* fixture(store, { ...timings, routes: replayRoutes })
+        let broken = false
+        const service = BlobStore.layer({
+          ...s3.blobs,
+          get: (ref, options) =>
+            broken ? Stream.die("private blob diagnostic") : s3.blobs.get(ref, options),
+        })
+        yield* replayHydration(evidence, env.backend().pipe(Layer.provide(service)), {
+          run: env.run,
+          rows: env.rows,
+          expire: (id) =>
+            Effect.gen(function* () {
+              const header = yield* env.header(id)
+              yield* until(
+                Effect.sync(() => Date.now()),
+                (now) => now > Number(header.leaseUntil?.N) + timings.skewMs,
+              )
+            }),
+          breakReader: (value) => {
+            broken = value
+          },
+        })
+      }).pipe(Effect.scoped),
+    )
+  }
 })

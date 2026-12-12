@@ -17,9 +17,9 @@ import {
   conflicts,
   type Owner,
   operation,
+  type Source,
   type Storage,
   sameKey,
-  sampleOwner,
   target,
   wallMillis,
 } from "./Storage.js"
@@ -31,7 +31,7 @@ export function signals(storage: Storage, execution: Execution) {
     key: ExecutionKey,
     deferredName: string,
     encode: Effect.Effect<Schema.Json, import("../Errors.js").WorkflowWireError>,
-    source?: Owner,
+    source?: Source,
     writerFiber?: number,
   ) {
     yield* component(deferredName, 256, "deferredName")
@@ -69,8 +69,9 @@ export function signals(storage: Storage, execution: Execution) {
             }
             return false
           }
+          const margin = yield* execution.admissionMargin(source, name)
+          const bodyAdmission = execution.bodyAdmission(source)
           exit ??= yield* encode
-          const margin = Option.getOrUndefined(yield* execution.sourceMargin(source, name))
           const now = margin === undefined ? yield* wallMillis : margin - settings.skewMs
           const own = source && sameKey(source.key, key) ? source : undefined
           const plan = row
@@ -78,7 +79,7 @@ export function signals(storage: Storage, execution: Execution) {
                 yield* activeHeader(row, name),
                 now,
                 "automatic",
-                own ? { owner: own, margin: margin! } : undefined,
+                own ? { owner: own, margin: margin!, bodyAdmission } : undefined,
               )
             : { actions: [execution.missingHeader(key)] }
           const queueGuard = claim
@@ -89,7 +90,7 @@ export function signals(storage: Storage, execution: Execution) {
             target(key),
             [
               ...queueGuard,
-              ...(!own ? execution.guard(source, margin) : []),
+              ...(!own ? execution.guard(source, margin, bodyAdmission) : []),
               e.DeferredExit.create({
                 ...dKey,
                 wire,
@@ -128,7 +129,7 @@ export function signals(storage: Storage, execution: Execution) {
       e.DeferredExit.get({ ...owner.key, deferredName }),
     ).pipe(Effect.map(([row]) => Option.fromUndefinedOr(row)))
 
-  const schedule = Effect.fnUntraced(function* (owner: Owner, clock: DurableClock.DurableClock) {
+  const schedule = Effect.fnUntraced(function* (owner: Source, clock: DurableClock.DurableClock) {
     yield* component(clock.name, 256, "clockName")
     yield* component(clock.deferred.name, 256, "deferredName")
     const name = "ScheduleClock"
@@ -156,6 +157,7 @@ export function signals(storage: Storage, execution: Execution) {
               return yield* badWire(name, "ClockEntry")
             return true
           }
+          const margin = (yield* execution.admissionMargin(owner, name))!
           if (!planned) {
             const now = yield* Clock.currentTimeNanos
             const deadline = Duration.isFinite(clock.duration)
@@ -185,13 +187,12 @@ export function signals(storage: Storage, execution: Execution) {
                   }
           }
           const { row, ticket } = planned
-          const margin = yield* sampleOwner(owner, settings, name)
           const committed = yield* commit(
             name,
             target(owner.key),
             [
               ...claimGuard,
-              storage.scheck(owner, margin),
+              storage.scheck(owner, margin, execution.bodyAdmission(owner)),
               e.ClockEntry.create(row),
               ...(ticket ? [e.DueWork.create(ticket)] : []),
             ],

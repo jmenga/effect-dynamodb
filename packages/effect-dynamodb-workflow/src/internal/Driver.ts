@@ -215,9 +215,9 @@ export const driver = Effect.fnUntraced(function* (
             interruptWorker.pipe(Effect.andThen(Effect.forkDetach(awaitRetirement)), Effect.asVoid),
           ),
         )
-        if (Option.isSome(outcome)) return (yield* outcome.value) ? "advanced" : "queue-notified"
-        yield* interruptWorker
-        const joined = yield* awaitRetirement
+        const joined = Option.isSome(outcome)
+          ? outcome
+          : yield* interruptWorker.pipe(Effect.andThen(awaitRetirement))
         if (Option.isNone(joined)) return yield* deadline
         const exit = joined.value
         if (Exit.isSuccess(exit)) return exit.value ? "advanced" : "queue-notified"

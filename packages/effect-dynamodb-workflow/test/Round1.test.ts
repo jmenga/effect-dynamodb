@@ -2,7 +2,7 @@ import { it } from "@effect/vitest"
 import { Deferred, Duration, Effect, Fiber, Layer, Schema, SchemaGetter } from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { TestClock } from "effect/testing"
-import { Activity, DurableClock, DurableQueue, Workflow, WorkflowEngine } from "effect/workflow"
+import { Activity, DurableQueue, Workflow, WorkflowEngine } from "effect/workflow"
 import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { keyText } from "../../effect-dynamodb/test/helpers/RecordingTable.js"
@@ -51,31 +51,31 @@ it.effect("skips compensations even when the supervisor handoff read is delayed"
   }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
 })
 
-it.effect("a queue take I/O failure inside an activity does not commit a business result", () => {
-  const env = memory(options)
-  const live = W.toLayer(() =>
-    Effect.gen(function* () {
-      const q = yield* PersistedQueue.make({ name: "nested", schema: Schema.String })
-      yield* q.offer("work", { id: "one" }).pipe(Effect.orDie)
-      yield* Activity.make({ name: "read", execute: q.take(() => Effect.void).pipe(Effect.orDie) })
-    }),
-  ).pipe(Layer.provideMerge(env.backend))
-  return Effect.gen(function* () {
-    const id = yield* W.execute({ id: "io" }, { discard: true })
-    env.faults.beforeSnapshot = (req) =>
-      req.TransactItems?.some((x) => x.Get?.Key?.pk?.S?.includes("Wf1QueueValue"))
-        ? Effect.fail(new DynamoError({ operation: "get", cause: "offline" }))
-        : Effect.void
-    const result = yield* WorkflowDriver.use((d) => d.drive(env.ticket("run", id))).pipe(
-      Effect.result,
-    )
-    expect([result._tag, env.rows("ActivityExit").length, env.rows("RunResult").length]).toEqual([
-      "Failure",
-      0,
-      0,
-    ])
-  }).pipe(Effect.provide(live, { local: true }))
-})
+for (const failure of ["read error", "defect"] as const) {
+  it.effect(`leaves the queue delivery recoverable after a QueueValue ${failure}`, () => {
+    const env = memory(options)
+    return Effect.gen(function* () {
+      const queue = yield* PersistedQueue.make({ name: "independent", schema: Schema.String })
+      yield* queue.offer("work", { id: "one" })
+      env.faults.beforeSnapshot = (req) =>
+        req.TransactItems?.some((x) => x.Get?.Key?.pk?.S?.includes("Wf1QueueValue"))
+          ? failure === "defect"
+            ? Effect.die("private queue diagnostic")
+            : Effect.fail(new DynamoError({ operation: "get", cause: "offline" }))
+          : Effect.void
+      const refused = yield* queue.take(() => Effect.void).pipe(Effect.flip)
+      expect(refused).toMatchObject({
+        _tag: "PersistedQueueError",
+        cause: { _tag: "WorkflowStorageError", operation: "QueueDecode" },
+      })
+      expect(JSON.stringify(refused)).not.toContain("private queue diagnostic")
+      expect(env.rows("QueueItem")[0]?.state?.S).toBe("processing")
+      env.faults.beforeSnapshot = undefined
+      yield* TestClock.adjust(config.leaseMs)
+      expect(yield* queue.take((value) => Effect.succeed(value))).toBe("work")
+    }).pipe(Effect.provide(env.backend, { local: true }))
+  })
+}
 
 it.live("finite queue consumes eligible work behind an indefinitely pending retry prefix", () => {
   const env = memory(options)
@@ -132,42 +132,6 @@ it.live("finite queue consumes eligible work behind an indefinitely pending retr
     expect(new Set(readIds).size).toBe(4)
   }).pipe(Effect.scoped)
 })
-
-it.effect(
-  "a retired queue handler cannot publish a new activity using a still-live workflow epoch",
-  () => {
-    const env = memory(options)
-    const release = Deferred.makeUnsafe<void>()
-    let calls = 0
-    const live = W.toLayer(() =>
-      Effect.gen(function* () {
-        const q = yield* PersistedQueue.make({ name: "inside", schema: Schema.String })
-        yield* q.offer("message", { id: "m" }).pipe(Effect.orDie)
-        const work = Activity.make({
-          name: "old-handler",
-          execute: Effect.sync(() => {
-            calls++
-          }),
-        })
-        const late = yield* q
-          .take(() => Deferred.await(release).pipe(Effect.andThen(work), Effect.forkDetach))
-          .pipe(Effect.orDie)
-        expect(env.rows("QueueItem")[0]?.state?.S).toBe("completed")
-        yield* Deferred.succeed(release, undefined)
-        yield* Fiber.await(late)
-      }),
-    ).pipe(Layer.provideMerge(env.backend))
-    return Effect.gen(function* () {
-      const id = yield* W.execute({ id: "queue-fence" }, { discard: true })
-      yield* WorkflowDriver.use((d) => d.drive(env.ticket("run", id))).pipe(Effect.result)
-      expect(env.rows("QueueItem")[0]?.state?.S).toBe("completed")
-      expect({ activityRows: env.rows("ActivityExit").length, calls }).toEqual({
-        activityRows: 0,
-        calls: 0,
-      })
-    }).pipe(Effect.provide(live, { local: true }))
-  },
-)
 
 it.effect("an unsafe interrupt that observed absence cannot revoke a later local start", () => {
   const env = memory(options)
@@ -425,81 +389,22 @@ it.effect(
   },
 )
 
-it.effect("routes a decorated queue settlement failure through the workflow stop path", () => {
+it.effect("reports a decorated queue settlement failure to the independent worker", () => {
   const env = memory(options)
-  const live = W.toLayer(() =>
-    Effect.gen(function* () {
-      const queue = yield* PersistedQueue.make({ name: "nested", schema: Schema.String })
-      yield* queue.offer("work", { id: "one" }).pipe(Effect.orDie)
-      yield* Activity.make({
-        name: "take",
-        execute: queue.take(() => Effect.void).pipe(Effect.orDie),
-      })
-    }),
-  ).pipe(Layer.provideMerge(env.backend))
   return Effect.gen(function* () {
-    const id = yield* W.execute({ id: "settlement" }, { discard: true })
+    const queue = yield* PersistedQueue.make({ name: "independent", schema: Schema.String })
+    yield* queue.offer("work", { id: "one" })
     env.faults.beforeWrite = (items) =>
       items.some((item) => item.__edd_e__?.S === "Wf1QueueItem" && item.state?.S === "completed")
         ? Effect.fail(new DynamoError({ operation: "TransactWriteItems", cause: "offline" }))
         : Effect.void
-    const failed = yield* WorkflowDriver.use((d) => d.drive(env.ticket("run", id))).pipe(
-      Effect.flip,
-    )
-    expect(failed).toMatchObject({ _tag: "WorkflowStorageError", operation: "QueueAck" })
-    expect(env.rows("ActivityExit")).toHaveLength(0)
-    expect(env.rows("RunResult")).toHaveLength(0)
+    expect(yield* queue.take(() => Effect.void).pipe(Effect.flip)).toMatchObject({
+      _tag: "PersistedQueueError",
+      cause: { _tag: "WorkflowStorageError", operation: "QueueAck" },
+    })
     expect(env.rows("QueueItem")[0]?.state?.S).toBe("processing")
-  }).pipe(Effect.provide(live, { local: true }))
+  }).pipe(Effect.provide(env.backend, { local: true }))
 })
-
-for (const entity of ["ActivityExit", "ClockEntry"] as const) {
-  it.effect(`rejects ${entity} when the queue claim retires between read and commit`, () => {
-    const env = memory(options)
-    const sending = Deferred.makeUnsafe<void>()
-    const release = Deferred.makeUnsafe<void>()
-    let claimCheck = false
-    env.faults.beforeTransaction = (request) => {
-      if (!request.TransactItems?.some(({ Put }) => Put?.Item?.__edd_e__?.S === `Wf1${entity}`))
-        return Effect.void
-      claimCheck = request.TransactItems.some(
-        ({ ConditionCheck }) =>
-          ConditionCheck?.Key?.pk?.S?.includes("Wf1QueueItem") &&
-          Object.values(ConditionCheck.ExpressionAttributeNames ?? {}).includes("claimEpoch"),
-      )
-      env.faults.beforeTransaction = undefined
-      return Deferred.succeed(sending, undefined).pipe(Effect.andThen(Deferred.await(release)))
-    }
-    const live = W.toLayer(() =>
-      Effect.gen(function* () {
-        const queue = yield* PersistedQueue.make({ name: "race", schema: Schema.String })
-        yield* queue.offer("work", { id: "one" }).pipe(Effect.orDie)
-        const work =
-          entity === "ActivityExit"
-            ? Activity.make({ name: "late", execute: Effect.void })
-            : DurableClock.sleep({ name: "late", duration: "1 second" })
-        const pending = yield* queue
-          .take(() =>
-            work.pipe(
-              Effect.forkDetach,
-              Effect.tap(() => Deferred.await(sending)),
-            ),
-          )
-          .pipe(Effect.orDie)
-        expect(env.rows("QueueItem")[0]?.state?.S).toBe("completed")
-        yield* Deferred.succeed(release, undefined)
-        yield* Fiber.await(pending)
-      }),
-    ).pipe(Layer.provideMerge(env.backend))
-    return Effect.gen(function* () {
-      const id = yield* W.execute({ id: entity }, { discard: true })
-      expect(yield* WorkflowDriver.use((d) => d.drive(env.ticket("run", id)))).toBe("stale")
-      expect(claimCheck).toBe(true)
-      expect(env.rows(entity)).toHaveLength(0)
-      expect(env.rows("RunResult")).toHaveLength(0)
-    }).pipe(Effect.provide(live, { local: true }))
-  })
-}
 
 it.effect(
   "reports a finite queue batch record when budget runs out inside the pre-claim read",

@@ -332,3 +332,61 @@ describeConnected("Persisted queue on DynamoDB", () => {
       }).pipe(Effect.scoped),
   )
 })
+
+describeConnected("Interrupt-only durable queue handlers on DynamoDB", () => {
+  it.live.each(["finite", "upstream"] as const)(
+    "settles work after a %s handler interrupts",
+    (kind) =>
+      Effect.gen(function* () {
+        const env = yield* setup()
+        let calls = 0
+        const live = Layer.merge(
+          registration,
+          DynamoWorkflow.queueConsumer(Jobs, () =>
+            Effect.suspend(() => (++calls === 1 ? Effect.interrupt : Effect.succeed("retried"))),
+          ),
+        ).pipe(Layer.provideMerge(env.backend()))
+        yield* Effect.gen(function* () {
+          const driver = yield* WorkflowDriver
+          const id = yield* Job.execute(input(kind), { discard: true })
+          yield* driver.drive(yield* env.run(Job._tag, id))
+          // DurableQueue chooses a hashed item ID. Read the actual due-work key.
+          const queueTicket = Effect.gen(function* () {
+            const rows = yield* env.rows("DueWork")
+            return yield* env.ticket(rows.find((row) => row.kind?.S === "queue")!.workId!.S!)
+          })
+          if (kind === "finite") {
+            expect(yield* driver.drive(yield* queueTicket).pipe(Effect.exit)).toMatchObject({
+              _tag: "Success",
+              value: "yielded",
+            })
+            expect(yield* env.rows("DeferredExit")).toHaveLength(0)
+            expect((yield* env.rows("QueueItem"))[0]).toMatchObject({
+              state: { S: "pending" },
+              attempts: { N: "0" },
+            })
+            const next = yield* queueTicket
+            const [item] = yield* env.rows("QueueItem")
+            yield* until(
+              Effect.sync(() => Date.now()),
+              (now) => now >= Number(item?.dueAt?.N),
+            )
+            expect(yield* driver.drive(next)).toBe("advanced")
+          } else {
+            yield* DurableQueue.makeWorker(Jobs, () => Effect.interrupt).pipe(Effect.forkScoped)
+            yield* until(env.rows("QueueItem"), (rows) => rows[0]?.state?.S === "completed")
+            expect(yield* env.rows("DeferredExit")).toHaveLength(1)
+          }
+          expect(yield* driver.drive(yield* env.run(Job._tag, id))).toBe("advanced")
+          expect((yield* env.header(id)).state?.S).toBe("terminal")
+          expect(yield* Job.poll(id)).toMatchObject({
+            _tag: "Some",
+            value: {
+              _tag: "Complete",
+              exit: kind === "finite" ? { _tag: "Success", value: "retried" } : { _tag: "Failure" },
+            },
+          })
+        }).pipe(Effect.provide(live))
+      }).pipe(Effect.scoped),
+  )
+})

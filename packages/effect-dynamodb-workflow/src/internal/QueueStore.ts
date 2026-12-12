@@ -1,11 +1,11 @@
 import { Cause, Context, Duration, Effect, Exit, Fiber, Latch, Option, type Schema } from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { ConsumedCapacity } from "effect-dynamodb"
-import { type DriverError, WorkflowDeadline } from "../Errors.js"
+import { type DriverError, WorkflowConfigError, WorkflowDeadline } from "../Errors.js"
 import type { Execution } from "./Execution.js"
 import { currentActivation, currentInstance, requestStop } from "./Live.js"
 import { checkedInt, component, itemId } from "./Protocol.js"
-import { type Claim, claimLost, QueueClaim } from "./QueueClaim.js"
+import { type Claim, claimLost, currentClaim, QueueClaim } from "./QueueClaim.js"
 import { queueStorage } from "./QueueStorage.js"
 import {
   digestTarget,
@@ -117,7 +117,6 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
     Effect.sync(() => {
       if (handoff) handoff.failure = queueError("Queue settlement was not confirmed", error)
     }).pipe(
-      Effect.andThen(stopActivation(error)),
       Effect.andThen(signalMetrics("QueueSettlement", error._tag)),
       Effect.andThen(
         handoff ? Effect.void : Effect.logWarning("Queue settlement failed", error._tag),
@@ -132,6 +131,12 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
       Effect.uninterruptibleMask((restore) =>
         Effect.withFiber((taker) =>
           Effect.gen(function* () {
+            if ((yield* currentActivation) || (yield* currentClaim)) {
+              return yield* queueError(
+                "Queue takes require an independent worker. Use DurableQueue.process in workflows.",
+                new WorkflowConfigError({ operation: "QueueTake", setting: "independentWorker" }),
+              )
+            }
             const handoff = Option.getOrUndefined(yield* Effect.serviceOption(QueueHandoff))
             const finite = Option.getOrUndefined(yield* Effect.serviceOption(FiniteTake))
             yield* component(options.name, 128, "queueName").pipe(
@@ -184,11 +189,7 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
                       if (!retiring && claim.gate.open) yield* durable.renew(claim)
                     }
                   }).pipe(
-                    Effect.tapError((error) =>
-                      stopActivation(error).pipe(
-                        Effect.andThen(signalMetrics("QueueRenew", error._tag)),
-                      ),
-                    ),
+                    Effect.tapError((error) => signalMetrics("QueueRenew", error._tag)),
                     Effect.ignore,
                     Effect.updateContext<never, never>(ConsumedCapacity.detachContext),
                   ),

@@ -64,6 +64,10 @@ export type Owner = {
   clockAnchor: TimeSample
 }
 
+// The phase is captured when the workflow hook is invoked. A body request
+// already in flight must still satisfy the body predicate after scope closure starts.
+export type Source = Owner & { readonly closing: boolean }
+
 type TimeSample = { readonly wall: number; readonly mono: bigint; readonly wallNanos: bigint }
 
 export const wallMillis = Clock.currentTimeMillis.pipe(Effect.map((time) => Math.floor(time)))
@@ -260,6 +264,26 @@ const storageError = Effect.fnUntraced(function* (
   return error
 })
 
+const storageDefects = <A, E, R>(
+  name: string,
+  target: string,
+  effect: Effect.Effect<A, E, R>,
+  write = false,
+) =>
+  effect.pipe(
+    Effect.catchDefect(() =>
+      Effect.gen(function* () {
+        return yield* new WorkflowStorageError({
+          operation: name,
+          target: yield* digestTarget(target),
+          cause: { _tag: "StorageDefect" },
+          retryable: false,
+          uncertain: write,
+        })
+      }),
+    ),
+  )
+
 export const bindStorage: (
   table: StoreTable,
   settings: Settings,
@@ -285,6 +309,7 @@ export const bindStorage: (
       Effect.catch((cause) =>
         storageError(name, target, cause).pipe(Effect.flatMap((error) => Effect.fail(error))),
       ),
+      (read) => storageDefects(name, target, read),
     )
   }
 
@@ -400,6 +425,7 @@ export const bindStorage: (
           ),
         ),
       ),
+      (effect) => storageDefects(name, key, effect, true),
     )
   }
 
@@ -448,17 +474,19 @@ export const bindStorage: (
             ]
           : []),
         ...(extra?.pin ? [op.gt(t.pins, 0)] : []),
+        ...(extra?.bodyAdmission ? [op.ne(t.cancel, "delivering")] : []),
         ...(extra?.revocation !== undefined ? [op.eq(t.epoch, extra.revocation)] : []),
       ),
     )
   }
 
-  function scheck(owner: Owner, margin: number) {
+  function scheck(owner: Owner, margin: number, bodyAdmission = false) {
     return Transaction.check(
       entities.Execution.get(owner.key),
       Expression.condition({
         eq: { state: "running", owner: owner.owner, epoch: owner.epoch },
         gt: { leaseUntil: margin },
+        ...(bodyAdmission && { ne: { cancel: "delivering" } }),
       }),
     )
   }
@@ -571,7 +599,7 @@ export type Storage = {
     margin?: number,
     extra?: HeaderGuard,
   ) => Write
-  readonly scheck: (owner: Owner, margin: number) => Write
+  readonly scheck: (owner: Owner, margin: number, bodyAdmission?: boolean) => Write
   readonly tmove: (seen: Ticket, next: Ticket, now?: number) => Write
   readonly tdelete: (seen: Ticket, now?: number) => Write
   readonly ticket: (
@@ -591,6 +619,7 @@ type CommitOptions = {
 }
 
 type HeaderGuard = {
+  readonly bodyAdmission?: boolean
   readonly expired?: number
   readonly forget?: number
   readonly pin?: boolean

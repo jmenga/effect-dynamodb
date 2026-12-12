@@ -1,12 +1,14 @@
-import { Effect, Schema } from "effect"
+import { Cause, Data, Effect, Exit, Option, Schema } from "effect"
 import { Workflow, WorkflowEngine } from "effect/workflow"
 import { WorkflowExpired, WorkflowRevisionError } from "../Errors.js"
 import type { Execution } from "./Execution.js"
 import {
+  ActivityBodyFailure,
   cleanWorkerContext,
   currentActivation,
   currentSource,
   hook,
+  isHookFailure,
   observeDeferred,
   runActivity,
   writing,
@@ -15,9 +17,13 @@ import { keyOf, validateKey } from "./Protocol.js"
 import { jsonValue, type Registrations } from "./Registration.js"
 import type { Results } from "./Results.js"
 import type { Signals } from "./Signals.js"
-import { digestTarget, type Storage, target } from "./Storage.js"
+import { digestTarget, type Storage, sameKey, target } from "./Storage.js"
 import type { Supervisor } from "./Supervisor.js"
 import { badWire, encodeExit } from "./Wire.js"
+
+class DurableDeferredInterrupted extends Data.TaggedError("DurableDeferredInterrupted")<{}> {
+  override readonly message = "A durable deferred completed with interruption"
+}
 
 export function makeEngine(
   storage: Storage,
@@ -45,10 +51,11 @@ export function makeEngine(
           yield* validateKey(key)
           const source = yield* currentSource
           if (options.parent && !source) return yield* badWire("StartJoin", "Execution")
-          yield* execution.admit(
+          const linked = options.parent !== undefined && !options.detached
+          const admission = execution.admit(
             key,
             source,
-            options.parent !== undefined && !options.detached,
+            linked,
             Effect.gen(function* () {
               const revision = storage.settings.routes.get(key.workflowName)?.current
               if (revision === undefined)
@@ -61,6 +68,18 @@ export function makeEngine(
               return { handlerRevision: revision, payload: yield* jsonValue(encoded, "Invocation") }
             }),
           )
+          if (source && linked && !sameKey(source.key, key)) {
+            const run = yield* currentActivation
+            yield* admission.pipe(
+              Effect.onInterrupt(() =>
+                Effect.sync(() => {
+                  run?.interruptedAdmissions.add(target(key))
+                }),
+              ),
+            )
+          } else {
+            yield* admission
+          }
           if (options.discard)
             return undefined as Discard extends true ? undefined : Workflow.Result<unknown, unknown>
           const observation = yield* results.get(key)
@@ -163,7 +182,19 @@ export function makeEngine(
       Effect.gen(function* () {
         const key = keyOf(workflow._tag, id)
         yield* validateKey(key)
-        const changed = yield* execution.signal(name, key, yield* currentSource)
+        const source = yield* currentSource
+        const run = yield* currentActivation
+        // makeUnsafe installs its linked-child finalizer before admission.
+        // For interrupted admissions, the outbound job can cancel a child
+        // only if its link actually committed.
+        if (
+          name === "Interrupt" &&
+          source?.closing &&
+          run?.instance.interrupted &&
+          run.interruptedAdmissions.has(target(key))
+        )
+          return
+        const changed = yield* execution.signal(name, key, source)
         if (changed !== true) {
           if (changed.displaced) yield* supervisor.revoked(key, changed.displaced)
           yield* storage.notify(changed.ticket)
@@ -176,7 +207,7 @@ export function makeEngine(
 
   // makeUnsafe owns the wrappers and the schema invocation. Its 4.2 deferred
   // encoder can fail with a schema error despite the erased Encoded signature.
-  function codecBoundary<A, E, R>(entity: string, effect: Effect.Effect<A, E, R>) {
+  function codecBoundary<A, R>(entity: string, effect: Effect.Effect<A, never, R>) {
     return effect.pipe(
       Effect.catchCause((cause) => {
         for (const reason of cause.reasons) {
@@ -186,9 +217,13 @@ export function makeEngine(
               : reason._tag === "Fail"
                 ? reason.error
                 : undefined
+          if (isHookFailure(problem)) return Effect.failCause(cause)
+          if (problem instanceof ActivityBodyFailure) return Effect.failCause(problem.cause)
           if (Schema.isSchemaError(problem))
             return hook(Effect.fail(badWire("Codec", entity, problem)))
         }
+        if (Cause.hasDies(cause))
+          return hook(Effect.fail(badWire("Codec", entity, { _tag: "CodecDefect" })))
         return Effect.failCause(cause)
       }),
     )
@@ -202,7 +237,16 @@ export function makeEngine(
         .pipe(Effect.updateContext((context) => cleanWorkerContext(context))),
     activityExecute: (activity, attempt) =>
       codecBoundary("ActivityExit", service.activityExecute(activity, attempt)),
-    deferredResult: (deferred) => codecBoundary("DeferredExit", service.deferredResult(deferred)),
+    deferredResult: (deferred) =>
+      codecBoundary("DeferredExit", service.deferredResult(deferred)).pipe(
+        Effect.map((result) =>
+          Option.map(result, (exit) =>
+            Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+              ? Exit.die(new DurableDeferredInterrupted())
+              : exit,
+          ),
+        ),
+      ),
     deferredDone: (deferred, options) =>
       codecBoundary("DeferredExit", service.deferredDone(deferred, options)),
   }
