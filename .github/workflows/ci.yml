@@ -71,6 +71,9 @@ jobs:
           done
           node .github/scripts/check-lockstep-pins.mjs /tmp/packed/*.tgz
 
+      - name: Release script tests
+        run: node --test .github/scripts/release.test.mjs
+
       - name: Type check
         run: pnpm check
 

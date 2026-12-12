@@ -1,8 +1,8 @@
 import { type Clock, Effect } from "effect"
 
 /** Freeze the samples used to build a request while keeping bounded waits live. */
-export const frozenAt = (clock: Clock.Clock, wall: number): Clock.Clock => {
-  const nanos = BigInt(wall) * 1_000_000n
+export const frozenAt = (clock: Clock.Clock, wall: number, projectedWall = wall): Clock.Clock => {
+  const nanos = BigInt(projectedWall) * 1_000_000n
   const monotonic = clock.monotonicTimeNanosUnsafe()
   return {
     currentTimeMillisUnsafe: () => wall,

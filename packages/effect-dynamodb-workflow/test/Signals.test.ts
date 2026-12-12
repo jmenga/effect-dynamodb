@@ -1,9 +1,10 @@
 import { it } from "@effect/vitest"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import { expect } from "vitest"
 import { WorkflowDriver } from "../src/index.js"
+import { frozenAt } from "./helpers/ControlledClock.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 
 const Task = Workflow.make("Matrix", {
@@ -18,6 +19,27 @@ const token = (id: string) =>
   DurableDeferred.tokenFromExecutionId(Signal, { executionId: id, workflow: Task })
 const complete = (id: string, value: string) =>
   DurableDeferred.done(Signal, { token: token(id), exit: Exit.succeed(value) })
+
+it.effect("keeps durable sleep early when the projected wall clock lags milliseconds", () => {
+  const env = memory({ ...config, routes: { Matrix: route } })
+  const live = Task.toLayer(() =>
+    DurableClock.sleep({ name: "correction", duration: "100 millis" }).pipe(Effect.as("awake")),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const clock = yield* Clock.Clock
+    const at = (millis: number) => frozenAt(clock, millis, millis - 250)
+    const driver = yield* WorkflowDriver
+    const id = yield* Task.execute({ id: "corrected-clock" }, { discard: true })
+    yield* driver.drive(env.ticket("run", id)).pipe(Effect.provideService(Clock.Clock, at(1000)))
+    const ticket = env.ticket("clock", id)
+    expect(yield* driver.drive(ticket).pipe(Effect.provideService(Clock.Clock, at(1099)))).toBe(
+      "early",
+    )
+    expect(yield* driver.drive(ticket).pipe(Effect.provideService(Clock.Clock, at(1100)))).toBe(
+      "advanced",
+    )
+  }).pipe(Effect.provide(live, { local: true }))
+})
 
 const phases = [
   "absent",

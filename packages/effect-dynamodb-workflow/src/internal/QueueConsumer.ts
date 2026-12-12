@@ -38,6 +38,7 @@ export function queueConsumer<P extends Schema.Top, S extends Schema.Top, E exte
     Effect.gen(function* () {
       const name = `DurableQueue/${queue.name}`
       const driver = yield* WorkflowDriver
+      const bridge = yield* bridgeOf(driver, "QueueConsumer")
       const persisted = yield* PersistedQueue.make({
         name,
         schema: Schema.Struct({
@@ -114,9 +115,7 @@ export function queueConsumer<P extends Schema.Top, S extends Schema.Top, E exte
             )
           }),
         )
-      yield* Effect.acquireRelease(bridgeOf(driver).register(name, consume), (remove) =>
-        Effect.sync(remove),
-      )
+      yield* Effect.acquireRelease(bridge.register(name, consume), (remove) => Effect.sync(remove))
     }),
   )
 }

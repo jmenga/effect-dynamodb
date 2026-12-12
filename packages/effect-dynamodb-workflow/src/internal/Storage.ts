@@ -83,14 +83,16 @@ export type Owner = {
 // already in flight must still satisfy the body predicate after scope closure starts.
 export type Source = Owner & { readonly closing: boolean }
 
-type TimeSample = { readonly wall: number; readonly mono: bigint; readonly wallNanos: bigint }
+type TimeSample = { readonly wall: number; readonly mono: bigint }
 
 export const wallMillis = Clock.currentTimeMillis.pipe(Effect.map((time) => Math.floor(time)))
+
+export const deadlineMillis = (wall: number, duration: Duration.Duration) =>
+  wall + Number((Duration.toNanosUnsafe(duration) + 999_999n) / 1_000_000n)
 
 export const sampleTime = Clock.clockWith((clock) =>
   Effect.sync(() => ({
     wall: Math.floor(clock.currentTimeMillisUnsafe()),
-    wallNanos: clock.currentTimeNanosUnsafe(),
     mono: clock.monotonicTimeNanosUnsafe(),
   })),
 )

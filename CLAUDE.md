@@ -479,7 +479,7 @@ Every PR that resolves a tracked issue **MUST** reference the issue(s) it closes
 
 ## Release Workflow
 
-This repo uses [Changesets](https://github.com/changesets/changesets) with **fixed lockstep versioning** across the four publishable packages (`effect-dynamodb`, `@effect-dynamodb/schema`, `@effect-dynamodb/geo`, `@effect-dynamodb/language-service`). Publishing is automated: every push to `main` runs `.github/workflows/release.yml`, which detects packages whose `package.json` version is ahead of npm and publishes them via Trusted Publishing (OIDC — no `NPM_TOKEN`).
+This repo uses [Changesets](https://github.com/changesets/changesets) with **fixed lockstep versioning** across the five publishable packages (`effect-dynamodb`, `@effect-dynamodb/schema`, `@effect-dynamodb/geo`, `@effect-dynamodb/workflow`, `@effect-dynamodb/language-service`). Every push to `main` runs `.github/workflows/release.yml`. It checks for the exact workspace versions on npm and publishes missing versions via Trusted Publishing (OIDC).
 
 **There is no "Version Packages" bot PR.** The required process is:
 
@@ -491,7 +491,7 @@ Any PR that is intended to trigger a release **must run `pnpm changeset version`
 2. **A changeset file** (`.changeset/<name>.md`) created with `pnpm changeset` — declares which packages bump and at what semver level.
 3. **The result of `pnpm changeset version`**:
    - The changeset file is **deleted** (consumed).
-   - Each affected `package.json` has its `version` bumped (lockstep → all four move together).
+   - All five package manifests move to the same new version.
    - Each affected package's `CHANGELOG.md` is regenerated with the consumed entry.
 
 The typical authoring loop:
@@ -531,11 +531,11 @@ The gate is scoped to `main` so a **stacked release train** can work: several PR
 
 ### Release ordering
 
-`release.yml` fires on **every** push to `main` and publishes whenever a `package.json`
-version differs from npm. That makes the version-bumping PR order-sensitive: merge it
-while other release work is still open and you publish a release missing those PRs — and
-every later merge then publishes **nothing**, because the version already matches npm.
-The batch sits unpublished until someone hand-cuts the next version.
+`release.yml` fires on **every** push to `main` and publishes versions missing from npm.
+The version bump defines what ships. Work merged afterward waits for the next version.
+If a publish fails partway, correct the cause and rerun that workflow run. It checks the
+registry again and reconciles package tags and the aggregate release once all five
+versions are confirmed.
 
 **The version bump merges last.** `ci.yml`'s "Version bump must merge last" gate enforces
 it: a PR that bumps a publishable package version fails if any other open PR into `main`
@@ -545,15 +545,15 @@ in a batched release they are exactly how the queued PRs are marked. Override wi
 
 ### Lockstep pins
 
-`effect-dynamodb@X` must install `@effect-dynamodb/schema@X`, and `@effect-dynamodb/geo@X` must require `effect-dynamodb@X`. Keys are composed in the schema package, so a mixed install writes one version's key text with another version's runtime (#191).
+`effect-dynamodb@X` must install `@effect-dynamodb/schema@X`. Both `@effect-dynamodb/geo@X` and `@effect-dynamodb/workflow@X` require `effect-dynamodb@X`. Keys are composed in the schema package, so a mixed install writes one version's key text with another version's runtime (#191).
 
-Dependencies between the four packages use `workspace:*`, which `pnpm pack` publishes as the exact version. **The exception is geo's `effect-dynamodb` peer, which stays `workspace:^` in `package.json`**, and which `.pnpmfile.cjs` pins when packing. Changesets major-bumps a package whose peer falls out of range, and an exact peer falls out of range on every minor, so a `workspace:*` peer turns the next minor changeset into 2.0.0 across the whole fixed group.
+Regular dependencies between the five packages use `workspace:*`, which `pnpm pack` publishes as the exact version. The geo and workflow `effect-dynamodb` peers use `workspace:^` in their manifests, and `.pnpmfile.cjs` pins them exactly when packing. A `workspace:*` peer falls out of range on a minor bump, which would make Changesets bump the whole fixed group to the next major.
 
 `.github/scripts/check-lockstep-pins.mjs` checks the packed manifests, in CI on every PR and in `release.yml` before each publish.
 
 ### Trusted Publishing setup
 
-Each of the four publishable packages must be configured on npmjs.com with this repo + `release.yml` as a trusted publisher. No `NPM_TOKEN` is required. The workflow uses `npm publish --provenance --access public` to emit a signed provenance attestation on each publish — verifiable by consumers. **`@effect-dynamodb/schema` is new and must be registered as a Trusted Publisher on npmjs.com before its first release** (this cannot be automated from the repo).
+Configure all five packages on npmjs.com to trust `jmenga/effect-dynamodb` and `release.yml` with direct publish permission. **Register `@effect-dynamodb/workflow` before its first release.** A newly configured publisher must complete its first successful publish within two days. The workflow publishes via OIDC using `npm publish --provenance --access public`. See the [publishing playbook](PUBLISH.md) and [npm's expiry rules](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry).
 
 ## Behavioral Notes
 

@@ -39,7 +39,8 @@ export const streams = (event: StreamsEvent, ctx: Deadline, dispatcher?: Dispatc
   Effect.scoped(
     Effect.gen(function* (): Effect.fn.Return<BatchReply, DriverError, WorkflowDriver> {
       const driver = yield* WorkflowDriver
-      const bound = bridgeOf(driver)
+      const bound = yield* bridgeOf(driver, "Streams")
+      yield* bound.checkHealth()
       const remainingMillis = remaining(ctx)
       if (!Array.isArray(event?.Records) || event.Records.length > maxRecords)
         return yield* input("Streams", "Records")
@@ -81,7 +82,8 @@ export const sqs = (event: SqsEvent, ctx: Deadline) =>
   Effect.scoped(
     Effect.gen(function* (): Effect.fn.Return<BatchReply, DriverError, WorkflowDriver> {
       const driver = yield* WorkflowDriver
-      const bound = bridgeOf(driver)
+      const bound = yield* bridgeOf(driver, "SQS")
+      yield* bound.checkHealth()
       const remainingMillis = remaining(ctx)
       if (!Array.isArray(event?.Records) || event.Records.length > maxRecords)
         return yield* input("SQS", "Records")

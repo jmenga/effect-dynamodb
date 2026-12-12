@@ -9731,9 +9731,12 @@ independent consumer. Use `DurableQueue.process` for workflow-owned work.
 Logical slices use MurmurHash3 separately from the ORM's physical shard hash.
 The layout check refuses the prerelease FNV slice layout. Sweep workers reserve
 groups of slots with a shared turn, and the recurring loop backs off on empty passes.
+It reports partial sweep failures with a counter and logs hashed target identifiers.
+Hosts restart an unhealthy worker runtime, including a cached Lambda runtime.
 Every activation must fit the full replay prefix and its next step. Queue cleanup
 walks bounded pages and retains workflow-owned queue evidence until the source
-is forgotten.
+is forgotten. A finite queue consumer resumes its sequence walk from a checkpoint,
+so a retry behind the checkpoint can wait until the scan wraps.
 The request plans, wire formats, limits
 and connected conformance suite are specified in [Workflow engine](docs/designs/workflow-engine.md).
 

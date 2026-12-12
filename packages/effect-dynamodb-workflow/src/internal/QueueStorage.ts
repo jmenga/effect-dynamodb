@@ -30,6 +30,7 @@ import {
 import { jsonValue } from "./Registration.js"
 import {
   conflicts,
+  deadlineMillis,
   observeMillis,
   operation,
   type Storage,
@@ -71,13 +72,6 @@ const available = (row: Item | undefined, claim: Claim, margin: number) =>
   row.owner === claim.owner &&
   row.leaseUntil !== undefined &&
   row.leaseUntil > margin
-
-function visibility(sample: Effect.Success<typeof sampleTime>, delay: Duration.Duration) {
-  const at = Duration.isPositive(delay)
-    ? Number((sample.wallNanos + Duration.toNanosUnsafe(delay) + 999999n) / 1000000n)
-    : sample.wall
-  return checkedInt(at, "queueVisibility")
-}
 
 export function queueStorage(
   storage: Storage,
@@ -199,7 +193,7 @@ export function queueStorage(
     const incarnation = uuid()
     const delay = options.delay ?? Duration.zero
     const sample = yield* sampleTime
-    const visibleAt = yield* visibility(sample, delay)
+    const visibleAt = yield* checkedInt(deadlineMillis(sample.wall, delay), "queueVisibility")
     const proposed = ticketFor(
       key,
       "queue",
@@ -325,7 +319,9 @@ export function queueStorage(
     const now = sample.wall
     const delay = release ? outcome.delay : Duration.zero
     const visibleAt =
-      release && Duration.isFinite(delay) ? yield* visibility(sample, delay) : undefined
+      release && Duration.isFinite(delay)
+        ? yield* checkedInt(deadlineMillis(sample.wall, delay), "queueVisibility")
+        : undefined
     const due =
       visibleAt === undefined
         ? undefined

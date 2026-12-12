@@ -1,4 +1,4 @@
-import { Clock, Duration, Effect, Option, type Schema } from "effect"
+import { Duration, Effect, Option, type Schema } from "effect"
 import type { DurableClock } from "effect/workflow"
 import { Expression, Transaction } from "effect-dynamodb"
 import type { ExecutionKey } from "../Errors.js"
@@ -15,6 +15,7 @@ import {
 import {
   activeHeader,
   conflicts,
+  deadlineMillis,
   type Owner,
   operation,
   type Source,
@@ -160,10 +161,9 @@ export function signals(storage: Storage, execution: Execution) {
           }
           const margin = (yield* execution.admissionMargin(owner, name))!
           if (!planned) {
-            const now = yield* Clock.currentTimeNanos
             const deadline = Duration.isFinite(clock.duration)
               ? yield* checkedInt(
-                  Number((now + Duration.toNanosUnsafe(clock.duration) + 999999n) / 1000000n),
+                  deadlineMillis(yield* wallMillis, clock.duration),
                   "clockDeadline",
                 )
               : undefined

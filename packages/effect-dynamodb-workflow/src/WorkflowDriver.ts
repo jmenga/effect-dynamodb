@@ -7,7 +7,7 @@ export type Hint = {
   readonly generation: string
 }
 
-export interface Dispatcher {
+export type Dispatcher = {
   readonly notify: (hint: Hint) => Effect.Effect<void, DispatchError>
 }
 

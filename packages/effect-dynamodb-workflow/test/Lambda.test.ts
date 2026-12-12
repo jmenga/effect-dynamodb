@@ -5,7 +5,7 @@ import { TestClock } from "effect/testing"
 import { DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { expect } from "vitest"
 import { DispatchError, DynamoWorkflow, type Hint, Lambda, WorkflowDriver } from "../src/index.js"
-import { config, memory, route } from "./helpers/Memory.js"
+import { config, entity, memory, route } from "./helpers/Memory.js"
 
 const ctx = { getRemainingTimeInMillis: () => 30000 }
 const small = { getRemainingTimeInMillis: () => config.handoffReserveMs }
@@ -169,6 +169,112 @@ const Source = Workflow.make("Source", {
   idempotencyKey: ({ id }) => id,
 })
 const source = Source.toLayer(({ id }) => DurableQueue.process(Tiny, { id }))
+
+it.effect("redelivers a queue hint whose first take acknowledged a different item", () => {
+  const env = memory({ ...config, routes: { Source: route } })
+  const checkpoint = Deferred.makeUnsafe<void>()
+  const handles: string[] = []
+  const live = Layer.merge(
+    source,
+    DynamoWorkflow.queueConsumer(Tiny, ({ id }) =>
+      Effect.sync(() => {
+        handles.push(id)
+      }),
+    ),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    for (const item of ["first", "second"]) {
+      const id = yield* Source.execute({ id: item }, { discard: true })
+      yield* driver.drive(env.ticket("run", id))
+    }
+    const second = env.rows("QueueItem").find((item) => item.seq?.N === "2")!.itemId!.S!
+    const hint = env.ticket("queue", second)
+    const event = { Records: [{ messageId: "second", body: JSON.stringify(hint) }] }
+    env.faults.beforeWrite = (items) => {
+      if (!items.some((item) => entity(item) === "Wf1QueueSequence" && item.walkAfter?.N === "1"))
+        return Effect.void
+      env.faults.beforeWrite = undefined
+      return Deferred.succeed(checkpoint, undefined).pipe(Effect.andThen(Effect.never))
+    }
+    const batch = yield* Lambda.sqs(event, ctx).pipe(Effect.forkScoped)
+    yield* Deferred.await(checkpoint)
+    yield* TestClock.adjust(config.handoffReserveMs)
+    expect(yield* Fiber.join(batch)).toEqual(reply("second"))
+    expect(handles).toEqual(["first"])
+    expect(yield* Lambda.sqs(event, ctx)).toEqual(reply())
+    expect(handles).toEqual(["first", "second"])
+    expect(yield* driver.drive(hint)).toBe("stale")
+  }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+})
+
+it.effect("resumes a bounded queue walk past a newly eligible earlier item", () => {
+  const env = memory({ ...config, routes: { Source: route } })
+  const handles: string[] = []
+  const live = Layer.merge(
+    source,
+    DynamoWorkflow.queueConsumer(Tiny, ({ id }) =>
+      Effect.sync(() => {
+        handles.push(id)
+      }),
+    ),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    for (const item of ["first", "second", "third"]) {
+      const id = yield* Source.execute({ id: item }, { discard: true })
+      yield* driver.drive(env.ticket("run", id))
+    }
+    const itemAt = (sequence: string) =>
+      env.rows("QueueItem").find((item) => item.seq?.N === sequence)!.itemId!.S!
+    const first = itemAt("1")
+    const store = yield* PersistedQueue.PersistedQueueStore
+    yield* Effect.scoped(
+      store
+        .take({
+          name: "DurableQueue/Tiny",
+          maxAttempts: 2,
+          retryDelay: () => Effect.succeed(Duration.millis(250)),
+        })
+        .pipe(Effect.andThen(Effect.fail("retry"))),
+    ).pipe(Effect.flip)
+    expect(yield* driver.drive(env.ticket("queue", itemAt("2")))).toBe("advanced")
+    expect(env.rows("QueueSequence")[0]?.walkAfter?.N).toBe("2")
+    yield* TestClock.adjust(250)
+    expect(yield* driver.drive(env.ticket("queue", first))).toBe("advanced")
+    expect(handles).toEqual(["second", "third"])
+    expect(yield* driver.drive(env.ticket("queue", first))).toBe("advanced")
+    expect(handles).toEqual(["second", "third", "first"])
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+it.effect("returns tagged adapter configuration errors for a public driver decorator", () => {
+  const env = memory({ ...config, routes: { Source: route } })
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const decorated = WorkflowDriver.of({
+      drive: (hint, options) => driver.drive(hint, options),
+      sweep: (options) => driver.sweep(options),
+      run: (options) => driver.run(options),
+      redrive: (queue, id) => driver.redrive(queue, id),
+      forget: (key) => driver.forget(key),
+    })
+    const register = DynamoWorkflow.queueConsumer(Tiny, () => Effect.void)
+    yield* Effect.gen(function* () {
+      expect((yield* Lambda.scheduled({}, ctx)).pages).toBeGreaterThan(0)
+      for (const adapter of [
+        Lambda.sqs({ Records: [{ messageId: "hint", body: "{}" }] }, ctx).pipe(Effect.asVoid),
+        Lambda.streams({ Records: [] }, ctx).pipe(Effect.asVoid),
+        Layer.build(register).pipe(Effect.asVoid),
+      ]) {
+        const result = yield* Effect.exit(adapter)
+        expect(
+          Exit.isFailure(result) && result.cause.reasons.find(Cause.isFailReason)?.error,
+        ).toMatchObject({ _tag: "WorkflowConfigError" })
+      }
+    }).pipe(Effect.provideService(WorkflowDriver, decorated))
+  }).pipe(Effect.scoped, Effect.provide(env.backend, { local: true }))
+})
 
 it.effect(
   "sweeps registered queue lanes, keeps oldest order, and refunds a timed-out bounded handler",
@@ -369,6 +475,16 @@ it.effect(
       yield* Deferred.await(running)
       yield* TestClock.adjust(config.handoffReserveMs + 5)
       expect(yield* Fiber.join(batch)).toEqual(reply("remaining"))
+      for (const next of [
+        request.pipe(Effect.asVoid),
+        Lambda.streams({ Records: [] }, ctx).pipe(Effect.asVoid),
+        Lambda.scheduled({}, ctx).pipe(Effect.asVoid),
+      ]) {
+        const result = yield* Effect.exit(next)
+        expect(
+          Exit.isFailure(result) && result.cause.reasons.find(Cause.isFailReason)?.error,
+        ).toMatchObject({ _tag: "WorkflowDeadline", operation: "WorkerHealth" })
+      }
       const recovery = env.ticket("queue")
       yield* Deferred.succeed(release, undefined)
       const stale = yield* Deferred.await(late)
@@ -382,6 +498,12 @@ it.effect(
       Effect.scoped,
       Effect.provide(live, { local: true }),
       Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.andThen(
+        Lambda.scheduled({}, ctx).pipe(
+          Effect.tap((stats) => Effect.sync(() => expect(stats.pages).toBeGreaterThan(0))),
+          Effect.provide(live, { local: true }),
+        ),
+      ),
     )
   },
 )

@@ -14,6 +14,7 @@ import {
   Lambda,
   type SqsEvent,
   type StreamsEvent,
+  WorkflowDeadline,
   WorkflowDriver,
 } from "../src/index.js"
 
@@ -117,27 +118,71 @@ const approve = (token: DurableDeferred.Token) =>
 // #endregion
 
 // #region lambda
-const runtime = ManagedRuntime.make(
-  Layer.unwrap(
-    Config.NonEmptyString("WORKFLOW_TABLE_NAME").pipe(Effect.map((name) => live(name))),
-  ).pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv()))),
-)
+const makeRuntime = () =>
+  ManagedRuntime.make(
+    Layer.unwrap(
+      Config.NonEmptyString("WORKFLOW_TABLE_NAME").pipe(Effect.map((name) => live(name))),
+    ).pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv()))),
+  )
+let runtime: ReturnType<typeof makeRuntime> | undefined
+
+async function runLambda<A, E>(effect: Effect.Effect<A, E, WorkflowDriver>) {
+  runtime ??= makeRuntime()
+  const current = runtime
+  try {
+    return await current.runPromise(effect)
+  } catch (error) {
+    if (
+      runtime === current &&
+      error instanceof WorkflowDeadline &&
+      error.operation === "WorkerHealth"
+    ) {
+      runtime = undefined
+      await current.dispose()
+    }
+    throw error
+  }
+}
+
 export const scheduled = (event: unknown, context: Deadline) =>
-  runtime.runPromise(Lambda.scheduled(event, context))
+  runLambda(Lambda.scheduled(event, context))
 export const streams = (event: StreamsEvent, context: Deadline) =>
-  runtime.runPromise(Lambda.streams(event, context))
+  runLambda(Lambda.streams(event, context))
 export const sqs = (event: SqsEvent, context: Deadline) =>
-  runtime.runPromise(Lambda.sqs(event, context))
+  runLambda(Lambda.sqs(event, context))
 // #endregion
 
 // #region worker
+class WorkerExited extends Data.TaggedError("WorkerExited") {}
+
 const runWorker = Effect.scoped(
   Effect.gen(function* () {
     const driver = yield* WorkflowDriver
-    yield* driver.run().pipe(Effect.forkScoped)
-    yield* DurableQueue.makeWorker(Index, indexFile)
+    yield* Effect.raceFirst(driver.run(), DurableQueue.makeWorker(Index, indexFile)).pipe(
+      Effect.andThen(Effect.fail(new WorkerExited())),
+    )
   }),
 )
+// #endregion
+
+// #region redrive
+const indexQueueName = "DurableQueue/Index"
+
+const inspectFailedIndexItem = (itemId: string) =>
+  Effect.gen(function* () {
+    const db = yield* DynamoClient.make({
+      entities: { QueueItem: store.table.entities.QueueItem },
+      tables: { WorkflowTable: store.table },
+    })
+    const row = yield* db.entities.QueueItem.get({ queueName: indexQueueName, itemId }).pipe(
+      Effect.catchTag("ItemNotFound", () => Effect.succeed(undefined)),
+    )
+    if (row?.state !== "failed") return Option.none()
+    return Option.some({ attempts: row.attempts, failureKind: row.lastFailureKind })
+  })
+
+const redriveFailedIndexItem = (itemId: string) =>
+  WorkflowDriver.use((driver) => driver.redrive(indexQueueName, itemId))
 // #endregion
 
 // #region trace-redaction
@@ -230,5 +275,5 @@ async function walkthrough() {
 
 if (argv[1] && pathToFileURL(argv[1]).href === import.meta.url) await walkthrough()
 
-// Use runtime.runPromise(runWorker) in a long-running worker.
+// Run runWorker at the process entry point and let a process supervisor restart it on failure.
 export { runWorker }

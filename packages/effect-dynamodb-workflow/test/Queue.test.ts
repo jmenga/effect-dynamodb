@@ -19,6 +19,7 @@ import { DynamoError } from "effect-dynamodb"
 
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver, WorkflowOwnershipLost } from "../src/index.js"
+import { frozenAt } from "./helpers/ControlledClock.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 import { historyHandler, populateHistory, protectedCount } from "./helpers/ProtectedQueue.js"
 
@@ -30,6 +31,40 @@ const only = <A>(rows: readonly A[]) => {
   expect(rows).toHaveLength(1)
   return rows[0]!
 }
+
+it.effect("keeps delayed offers and retries early when the projected wall clock lags", () => {
+  const env = memory(fast)
+  return Effect.gen(function* () {
+    const clock = yield* Clock.Clock
+    const at = (millis: number) => frozenAt(clock, millis, millis - 250)
+    const queue = yield* persisted()
+    const store = yield* PersistedQueue.PersistedQueueStore
+    const driver = yield* WorkflowDriver
+    yield* queue
+      .offer(1, { id: "delayed", delay: Duration.nanos(99_500_000n) })
+      .pipe(Effect.provideService(Clock.Clock, at(1000)))
+    const original = env.ticket("queue", "delayed")
+    expect(yield* driver.drive(original).pipe(Effect.provideService(Clock.Clock, at(1099)))).toBe(
+      "early",
+    )
+    yield* Effect.scoped(
+      store
+        .take({
+          name: "jobs",
+          maxAttempts: 2,
+          retryDelay: () => Effect.succeed(Duration.millis(100)),
+        })
+        .pipe(Effect.andThen(Effect.fail("retry"))),
+    ).pipe(Effect.provideService(Clock.Clock, at(1100)), Effect.flip)
+    const retry = env.ticket("queue", "delayed")
+    expect(yield* driver.drive(retry).pipe(Effect.provideService(Clock.Clock, at(1199)))).toBe(
+      "early",
+    )
+    expect(yield* driver.drive(retry).pipe(Effect.provideService(Clock.Clock, at(1200)))).toBe(
+      "queue-notified",
+    )
+  }).pipe(Effect.provide(env.backend, { local: true }))
+})
 
 it.effect("bounds protected queue cleanup and resumes beyond the oldest page", () => {
   const env = memory({ ...config, routes: { History: route } })

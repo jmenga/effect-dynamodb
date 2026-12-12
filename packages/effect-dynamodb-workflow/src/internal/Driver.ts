@@ -18,7 +18,7 @@ import type {
 } from "../WorkflowDriver.js"
 import type { CursorRow } from "./Definitions.js"
 import { type Delivery, invalidCursor } from "./Delivery.js"
-import { type BoundDriver, type Consume, DriverBridge, type StreamRecord } from "./DriverBridge.js"
+import { bindDriver, type Consume, type StreamRecord } from "./DriverBridge.js"
 import type { Execution } from "./Execution.js"
 import { cleanWorkerContext } from "./Live.js"
 import {
@@ -88,6 +88,11 @@ const deadlineFor = Effect.fnUntraced(function* (operation: string, target: stri
     handoffKnown: false,
   })
 })
+
+const logSweepFailure = (message: string, digest: string, error: DriverError) =>
+  Effect.logWarning(message).pipe(
+    Effect.annotateLogs({ "workflow.target": digest, "workflow.error": error._tag }),
+  )
 
 function within<A>(
   name: string,
@@ -555,7 +560,14 @@ export const driver = Effect.fnUntraced(function* (
                 ? digestTarget(candidate.workId).pipe(
                     Effect.flatMap((digest) => reportPoison(digest)),
                   )
-                : signalMetrics("SweepTarget", error._tag)
+                : Effect.gen(function* () {
+                    yield* signalMetrics("SweepTarget", error._tag)
+                    yield* logSweepFailure(
+                      "Workflow sweep target failed",
+                      yield* digestTarget(candidate.workId),
+                      error,
+                    )
+                  })
             return report.pipe(Effect.as("error" as const))
           }),
         )
@@ -639,7 +651,16 @@ export const driver = Effect.fnUntraced(function* (
                   onSome: () => Effect.succeed(undefined),
                 }),
               ),
-              Effect.catch((error) => Effect.succeed(error)),
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  yield* logSweepFailure(
+                    "Workflow sweep slot failed",
+                    yield* digestTarget(JSON.stringify([slot.lane, slot.slice]), "sweep-slot"),
+                    error,
+                  )
+                  return error
+                }),
+              ),
             ),
           { concurrency: width },
         )
@@ -687,6 +708,7 @@ export const driver = Effect.fnUntraced(function* (
               (!(error instanceof WorkflowStorageError) || error.retryable),
           }),
         )
+        if (stats.errors > 0) yield* signalMetrics("Run", "partial-sweep")
         const idle = stats.pages > 0 && stats.examined === 0 && stats.errors === 0
         if (!idle) idleInterval = interval
         yield* Effect.sleep(idleInterval)
@@ -694,20 +716,23 @@ export const driver = Effect.fnUntraced(function* (
       }
     }).pipe(Effect.scoped, Effect.updateContext<never, never>(cleanWorkerContext))
 
-  return {
-    drive: (hint, options) => driveHint(hint, options),
-    redrive: queue.redrive,
-    [DriverBridge]: {
+  return bindDriver(
+    {
+      drive: (hint, options) => driveHint(hint, options),
+      redrive: queue.redrive,
+      sweep,
+      run,
+      forget: (key) =>
+        delivery
+          .forget(key)
+          .pipe(Effect.map((result) => (result === "deferred" ? "ineligible" : result))),
+    },
+    {
       reserveMs: settings.handoffReserveMs,
+      checkHealth: supervisor.checkHealth,
       streamHint,
       driveBatch: (hint, options) => driveHint(hint, options, true),
       register,
     },
-    sweep,
-    run,
-    forget: (key) =>
-      delivery
-        .forget(key)
-        .pipe(Effect.map((result) => (result === "deferred" ? "ineligible" : result))),
-  } satisfies BoundDriver
+  )
 })

@@ -1,17 +1,107 @@
 import { it } from "@effect/vitest"
-import { Deferred, Effect, Fiber, Layer, Logger, Metric, Option, Schema } from "effect"
+import {
+  Clock,
+  Deferred,
+  Duration,
+  Effect,
+  Fiber,
+  Layer,
+  Logger,
+  Metric,
+  Option,
+  Schema,
+} from "effect"
 import { TestClock } from "effect/testing"
 import { Workflow } from "effect/workflow"
 import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { keyText } from "../../effect-dynamodb/test/helpers/RecordingTable.js"
-import { DispatchError, WorkflowDriver } from "../src/index.js"
+import { runWorker } from "../examples/guide-workflow.js"
+import { DispatchError, WorkflowDeadline, WorkflowDriver } from "../src/index.js"
 import { config, hint, memory, route } from "./helpers/Memory.js"
 
 const Task = Workflow.make("Task", {
   payload: { id: Schema.String },
   success: Schema.String,
   idempotencyKey: ({ id }) => id,
+})
+
+it.effect("the guide worker exits when the recurring driver reports WorkerHealth", () => {
+  const env = memory({ ...config, routes: {} })
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const unhealthy = new WorkflowDeadline({ operation: "WorkerHealth", handoffKnown: false })
+    const worker = yield* runWorker.pipe(
+      Effect.provideService(WorkflowDriver, { ...driver, run: () => Effect.fail(unhealthy) }),
+      Effect.flip,
+      Effect.timeoutOption("500 millis"),
+      Effect.forkScoped,
+    )
+    yield* TestClock.adjust("500 millis")
+    expect(yield* Fiber.join(worker)).toEqual(Option.some(unhealthy))
+  }).pipe(Effect.provide(env.backend, { local: true }))
+})
+
+it.effect("reports a partial recurring sweep with a metric and a sanitized target", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+  const logs: ReturnType<typeof Logger.formatStructured.log>[] = []
+  return Effect.gen(function* () {
+    const id = yield* Task.execute({ id: "private-execution" }, { discard: true })
+    const row = env.rows("DueWork")[0]!
+    const secret = "private DynamoDB error"
+    env.faults.beforeSnapshot = (input) =>
+      input.TransactItems?.some(({ Get }) => Get?.Key?.pk?.S === row.pk?.S)
+        ? Effect.fail(new DynamoError({ operation: "TransactGetItems", cause: new Error(secret) }))
+        : Effect.void
+    const sleeping = yield* Deferred.make<void>()
+    const clock = yield* Clock.Clock
+    const intervalMs = 321
+    const driver = yield* WorkflowDriver
+    yield* driver.run({ intervalMs, maxPages: 8 }).pipe(
+      Effect.provideService(Clock.Clock, {
+        ...clock,
+        sleep: (duration) =>
+          Duration.toMillis(duration) === intervalMs
+            ? Deferred.succeed(sleeping, undefined).pipe(Effect.andThen(clock.sleep(duration)))
+            : clock.sleep(duration),
+      }),
+      Effect.forkScoped,
+    )
+    yield* Deferred.await(sleeping)
+    expect(yield* Metric.snapshot).toContainEqual(
+      expect.objectContaining({
+        id: "effect_dynamodb.workflow.events",
+        attributes: { operation: "Run", outcome: "partial-sweep" },
+        state: expect.objectContaining({ count: 1 }),
+      }),
+    )
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        message: "Workflow sweep target failed",
+        annotations: {
+          "workflow.target": expect.stringMatching(/^[a-f0-9]{64}$/),
+          "workflow.error": "WorkflowStorageError",
+        },
+      }),
+    )
+    for (const value of [id, row.workId!.S!, secret])
+      expect(JSON.stringify(logs)).not.toContain(value)
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      [
+        live,
+        Logger.layer([
+          Logger.make((options) => {
+            logs.push(Logger.formatStructured.log(options))
+          }),
+        ]),
+      ],
+      { local: true },
+    ),
+    Effect.provideService(Metric.MetricRegistry, new Map()),
+  )
 })
 
 it.effect(

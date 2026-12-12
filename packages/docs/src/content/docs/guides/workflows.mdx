@@ -119,20 +119,43 @@ Call `Import.poll(executionId)` to inspect an execution. It returns a suspension
 
 ## Drive work in Lambda or a long-running process
 
-Keep a module-owned managed runtime bound to the configured table so warm invocations can reuse it. The scheduled adapter drives work directly. The Streams adapter can drive eligible due-work images inline or forward hints through a supplied `Dispatcher`. A dispatcher is application-provided. The SQS adapter accepts versioned hints and drives them. Enable partial batch responses on both batch mappings. Budget enough time for handoff before the invocation deadline.
+Keep a module-owned managed runtime bound to the configured table so warm invocations can reuse it. The scheduled adapter drives work directly. The Streams adapter can drive eligible due-work images inline or forward hints through a supplied `Dispatcher`. A dispatcher is application-provided. The SQS adapter accepts versioned hints and drives them. Use the driver supplied by the backend for Streams, SQS and finite consumer registration. Enable partial batch responses on both batch mappings. Budget enough time for handoff before the invocation deadline.
+
+If uninterruptible work outlasts its bounded shutdown, the worker runtime becomes unhealthy. Retire the runtime on `WorkflowDeadline` with `operation: "WorkerHealth"`. In Lambda, fail that invocation so its normal retries can run, clear and dispose the cached runtime, then create a fresh one on the next invocation even if Lambda reuses the environment. A batch that first encounters the timeout can still return a partial failure. The next invocation on that runtime will surface `WorkerHealth`. Uninterruptible code can outlive disposal, so external operations still need idempotency.
 
 ```typescript region="lambda" example="guide-workflow.ts"
-const runtime = ManagedRuntime.make(
-  Layer.unwrap(
-    Config.NonEmptyString("WORKFLOW_TABLE_NAME").pipe(Effect.map((name) => live(name))),
-  ).pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv()))),
-)
+const makeRuntime = () =>
+  ManagedRuntime.make(
+    Layer.unwrap(
+      Config.NonEmptyString("WORKFLOW_TABLE_NAME").pipe(Effect.map((name) => live(name))),
+    ).pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv()))),
+  )
+let runtime: ReturnType<typeof makeRuntime> | undefined
+
+async function runLambda<A, E>(effect: Effect.Effect<A, E, WorkflowDriver>) {
+  runtime ??= makeRuntime()
+  const current = runtime
+  try {
+    return await current.runPromise(effect)
+  } catch (error) {
+    if (
+      runtime === current &&
+      error instanceof WorkflowDeadline &&
+      error.operation === "WorkerHealth"
+    ) {
+      runtime = undefined
+      await current.dispose()
+    }
+    throw error
+  }
+}
+
 export const scheduled = (event: unknown, context: Deadline) =>
-  runtime.runPromise(Lambda.scheduled(event, context))
+  runLambda(Lambda.scheduled(event, context))
 export const streams = (event: StreamsEvent, context: Deadline) =>
-  runtime.runPromise(Lambda.streams(event, context))
+  runLambda(Lambda.streams(event, context))
 export const sqs = (event: SqsEvent, context: Deadline) =>
-  runtime.runPromise(Lambda.sqs(event, context))
+  runLambda(Lambda.sqs(event, context))
 ```
 
 Scheduled events can run against cold runtimes. There is no need for worker memory from the previous invocation.
@@ -147,16 +170,19 @@ const result = await worker.runPromise(
 ).finally(() => worker.dispose())
 ```
 
-A long-running process can instead fork the recurring driver in its worker scope. The driver and queue worker should be interrupted on shutdown and given time for handoff. Expired leases make abandoned work claimable again.
+A long-running process should run the recurring driver and queue worker in the same supervised scope. If either exits, the scope interrupts its peer and the worker program fails. Let the host restart the process after a failure, including `WorkerHealth`, and allow time for handoff on shutdown. Expired leases make abandoned work claimable again.
 
 `driver.run()` starts with a one-second delay between passes and doubles the delay on consecutive empty passes up to 30 seconds by default. Finding candidates resets the delay. Set `intervalMs` and `maxIdleIntervalMs` to fit your recovery target. Set them equal for a fixed interval. The backoff adds to the time needed to rotate through all slots. Lambda uses the schedule you provision. In a recording-table benchmark with two routes and the default four shards and four slices, one pass took 52 DynamoDB requests when empty, 63 with one due no-op workflow, and 449 when it drove 32 due no-op workflows.
 
 ```typescript region="worker" example="guide-workflow.ts"
+class WorkerExited extends Data.TaggedError("WorkerExited") {}
+
 const runWorker = Effect.scoped(
   Effect.gen(function* () {
     const driver = yield* WorkflowDriver
-    yield* driver.run().pipe(Effect.forkScoped)
-    yield* DurableQueue.makeWorker(Index, indexFile)
+    yield* Effect.raceFirst(driver.run(), DurableQueue.makeWorker(Index, indexFile)).pipe(
+      Effect.andThen(Effect.fail(new WorkerExited())),
+    )
   }),
 )
 ```
@@ -207,7 +233,7 @@ Resources:
 
 Use a FIFO dead-letter queue with a FIFO source. Give the Streams mapping's role `sqs:SendMessage` on its failure queue. An SQS Streams destination receives failure metadata that identifies the affected range. Use the recurring sweep to recover durable work independently. [SQS event-source settings](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html), [Streams failure destinations](https://docs.aws.amazon.com/lambda/latest/dg/services-dynamodb-errors.html)
 
-Alarm on partial-batch failures using a custom metric for nonempty `batchItemFailures` responses. Also alarm on Lambda errors, Streams `IteratorAge`, and `ApproximateNumberOfMessagesVisible` above zero on both quarantine queues. Alert on source queue depth and age, workflow due age, and the workflow sweep's `poison` outcome. A poison sweep ticket stays in the table for investigation. Correlate its digest with candidate keys in a restricted repair tool. [SQS CloudWatch metrics](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html)
+Alarm on partial-batch failures using a custom metric for nonempty `batchItemFailures` responses. Also alarm on Lambda errors, Streams `IteratorAge`, and `ApproximateNumberOfMessagesVisible` above zero on both quarantine queues. Alert on source queue depth and age, workflow due age, and queue items entering the failed state. Export `effect_dynamodb.workflow.events` and alert on `Run/partial-sweep`, `SweepTarget/WorkflowRevisionError`, `SweepTarget/poison`, and repeated `Activate/replay-only-handoff`. For scheduled sweeps, export or check the returned `SweepStats.errors` as well. Sweep failure warnings include a hashed `workflow.target`. A poison sweep ticket stays in the table for investigation. Correlate its digest with candidate keys in a restricted repair tool. [SQS CloudWatch metrics](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html)
 
 The adapters accept AWS-managed event structures and cap each batch at 10,000 records. The SQS adapter checks each body against a 4 KiB UTF-8 limit before JSON parsing. If you expose a direct invocation endpoint, authenticate it and limit the serialized request body at the ingress before parsing the event envelope.
 
@@ -346,16 +372,39 @@ A workflow calls `DurableQueue.process` and suspends until the queue handler com
 
 An interrupt-only exit from a finite handler releases the item for retry without spending an attempt. Effect’s long-running `DurableQueue.makeWorker` can commit that exit to the deferred and acknowledge the item. A workflow reading an interrupt-only deferred exit receives a catchable defect.
 
-Attempts can be exhausted before a deferred is completed. Inspect failures and explicitly call `driver.redrive(queueName, itemId)` to reopen the failure observed by that call at the tail. If a replacement or later delivery fails while redrive is in progress, the original call returns `ineligible`. Use `PersistedQueue.PersistedQueueStore.cleanup` to clean settled items according to your retention policy. Workflow-owned deduplication evidence is protected while the source execution is retained.
+A hint is a notification for a queue. The driver checks the hinted item's ticket, then a finite consumer takes one eligible item from that queue. After an acknowledgement, a slow checkpoint write can still cause a batch retry. On redelivery, the hint is stale if its own ticket has settled or changed generation. If the hint first led to a different item's acknowledgement, it can still be eligible and advance the queue again.
 
-Cleanup visits up to 32 candidates per eligible settled state and slice per call. Reuse the same backend across calls to resume each walk. Protected history costs queue and source reads on each traversal. The upstream defaults make completed items eligible for checking after 30 days and retain failed items indefinitely. For workflow-owned items, deletion also requires a forgotten source execution. If the value is offloaded, its row holds the blob version until cleanup removes it. Use BlobGc to reclaim the version afterward.
+The finite consumer scans in sequence order from its saved checkpoint and wraps to earlier entries. A delayed retry that becomes eligible behind the checkpoint can wait while a later entry is taken. With parallel workers, completion order can also differ from enqueue order.
+
+Attempts can be exhausted before a deferred is completed. Use a restricted operator runtime with access to the workflow table and the concrete backend driver. For the `Index` queue, get the generated `itemId` from the `id` attribute of the `DurableQueue/Index/process` span in restricted telemetry, or from the failed queue control row. Effect constructs the physical queue name `DurableQueue/Index` and derives the item ID using `Activity.idempotencyKey` with the execution ID and the name `DurableQueue/Index/<queue idempotency key>`. First inspect the failure metadata, then explicitly call redrive to reopen the failure that redrive observes at the tail. If a replacement or later delivery fails while redrive is in progress, the original call returns `ineligible`.
+
+```typescript region="redrive" example="guide-workflow.ts"
+const indexQueueName = "DurableQueue/Index"
+
+const inspectFailedIndexItem = (itemId: string) =>
+  Effect.gen(function* () {
+    const db = yield* DynamoClient.make({
+      entities: { QueueItem: store.table.entities.QueueItem },
+      tables: { WorkflowTable: store.table },
+    })
+    const row = yield* db.entities.QueueItem.get({ queueName: indexQueueName, itemId }).pipe(
+      Effect.catchTag("ItemNotFound", () => Effect.succeed(undefined)),
+    )
+    if (row?.state !== "failed") return Option.none()
+    return Option.some({ attempts: row.attempts, failureKind: row.lastFailureKind })
+  })
+
+const redriveFailedIndexItem = (itemId: string) =>
+  WorkflowDriver.use((driver) => driver.redrive(indexQueueName, itemId))
+```
+
+Use `PersistedQueue.PersistedQueueStore.cleanup` to clean settled items according to your retention policy. Cleanup visits up to 32 candidates per eligible settled state and slice per call. Reuse the same backend across calls to resume each walk. Protected history costs queue and source reads on each traversal. The upstream defaults make completed items eligible for checking after 30 days and retain failed items indefinitely. For workflow-owned items, deletion also requires a forgotten source execution so deduplication evidence remains available during retention. If the value is offloaded, its row holds the blob version until cleanup removes it. Use BlobGc to reclaim the version afterward.
 
 ## Operating limits
 
 - Recovery requires recurring sweeps, available DynamoDB, compatible registered handlers, and enough throughput to drain work. Timers have no hard latency SLA.
 - Every activation replays the handler from the start, including a two-item transactional read per cached activity. Set `activationSliceMs` to fit the full replay prefix, the next new step, claim and payload loading, and `handoffReserveMs` at representative tail latency. The default leaves at most 25 seconds before handoff. Heartbeats renew the lease within that slice, including on long-running workers. Repeated `Activate/replay-only-handoff` events indicate a deadline handoff after cached activity reads with no fresh activity started. Increase the slice within the host's budget or split long runs into bounded child workflows or successive executions with fresh IDs and explicit state.
 - One hot execution, a heavily shared child's pin count, or one queue's sequence can contend. Distinct workflows can form dependency cycles. A finite Lambda slice cannot finish arbitrarily long uninterruptible work.
-- A queue checkpoint write that outlasts the settlement reserve can make a batch adapter report an already settled message as failed. The redelivery finds the item settled and returns `stale`, so the handler does not run again, but expect an occasional redundant batch retry when the reserve is tight or checkpoint writes are slow.
 - DynamoDB item and transaction limits apply. Optional `DynamoWorkflow.makeStore({ external: { threshold: 65_536 } })` requires a versioned BlobStore such as the S3 layer from `effect-dynamodb/blob/s3`. Use its BlobGc integration. Align pointer-capable readers, bucket, and keys across the fleet before enabling offload. Blob availability is required to hydrate offloaded data. A hydration failure during replay leaves the execution recoverable for a later activation. Configure `store.layer({ routes, payloadLimits })` to set maximum UTF-8 bytes of each JSON wire payload before packing or upload. With offload enabled, `invocation`, `result`, and `activity` default to 1 MiB each, and `deferred` and `queue` default to 256 KiB each. Inline-only stores apply configured limits and defer DynamoDB item-size enforcement to the service. Choose positive integer byte limits based on request memory, latency, and cost. Refusals report `WorkflowPayloadTooLarge`. An oversized owner activity or result write parks the execution for repair or explicit resume.
 - Optional `retentionMs` enables collection after delivery and pin release. An unsupported result wire version blocks transitions that would replace or remove its row and reports `WorkflowWireError`. A forgotten execution ID cannot be reused. Forgotten markers and callbacks for IDs that never start consume permanent storage. Application-managed names, counters, and absolute deadlines are bounded.
 
