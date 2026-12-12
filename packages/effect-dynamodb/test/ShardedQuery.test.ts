@@ -6,7 +6,8 @@
 
 import { describe, expect, it } from "@effect/vitest"
 import { DynamoError } from "@effect-dynamodb/schema/Errors.js"
-import { Effect, Fiber, Option, Stream } from "effect"
+import { Effect, Fiber, Layer, Option, Redacted, Stream } from "effect"
+import * as CursorCodec from "../src/CursorCodec.js"
 import * as Cursor from "../src/internal/Cursor.js"
 import { canonicalJson, fnv1a32 } from "../src/internal/RangePlanner.js"
 import * as Query from "../src/Query.js"
@@ -1579,4 +1580,62 @@ describe("non-interference", () => {
       unsharded.fixture,
     )
   })
+})
+
+describe("under a cursor codec", () => {
+  const sealedCodec = CursorCodec.sealed({
+    keys: [{ id: "k1", key: Redacted.make(new Uint8Array(32).fill(3)) }],
+  })
+
+  const runSealed = <X>(f: (devices: any, server: Server) => Effect.Effect<X, unknown, any>) =>
+    Effect.flatMap(sealedCodec, (codec) => {
+      const server = fixture.serve(items, {})
+      return Effect.gen(function* () {
+        const devices = yield* fixture.client
+        return yield* f(devices, server)
+      }).pipe(Effect.provide(Layer.merge(server.layer, CursorCodec.layer(codec)))) as Effect.Effect<
+        X,
+        unknown
+      >
+    })
+
+  it.effect("a sharded query pages to the end on sealed cursors, as collect reads it", () =>
+    runSealed((devices) =>
+      Effect.gen(function* () {
+        const all: ReadonlyArray<Device> = yield* devices.byTenant({ tenantId: TENANT }).collect()
+        const paged: Array<Device> = []
+        let cursor: string | undefined
+        for (let i = 0; i < 100; i++) {
+          const query = devices.byTenant({ tenantId: TENANT }).limit(7)
+          const page: Query.Page<Device> = yield* (
+            cursor === undefined ? query : query.startFrom(cursor)
+          ).fetch()
+          paged.push(...page.items)
+          if (Option.isNone(page.cursor)) break
+          cursor = page.cursor.value
+          expect(cursor.startsWith("s1.k1.")).toBe(true)
+        }
+        expect(idsOf(paged)).toEqual(idsOf(all))
+      }),
+    ),
+  )
+
+  it.effect("a changed sealed cursor is refused before any shard is read", () =>
+    runSealed((devices, server) =>
+      Effect.gen(function* () {
+        const page: Query.Page<Device> = yield* devices
+          .byTenant({ tenantId: TENANT })
+          .limit(7)
+          .fetch()
+        const text = Option.getOrThrow(page.cursor)
+        const changed = text.slice(0, -2) + (text.endsWith("AA") ? "BB" : "AA")
+        const before = server.inputs.length
+        const error: any = yield* Effect.flip(
+          devices.byTenant({ tenantId: TENANT }).startFrom(changed).fetch(),
+        )
+        expect(error.cursorProblem).toBe("forged")
+        expect(server.inputs).toHaveLength(before)
+      }),
+    ),
+  )
 })

@@ -9,6 +9,7 @@ import {
   resolveEntities,
   resolveZOrderFields,
 } from "../core/EntityResolver"
+import { PASS_THROUGH_COMBINATORS } from "../core/QueryCombinators"
 
 // ---------------------------------------------------------------------------
 // Error codes — structured identifiers for each diagnostic rule
@@ -585,21 +586,7 @@ function findQueryAccessorRoot(
 
       // Intermediate combinator: .limit(10).filter(...) → recurse
       const combinator = callee.name.text
-      if (
-        combinator === "limit" ||
-        combinator === "pageSize" ||
-        combinator === "reverse" ||
-        combinator === "select" ||
-        combinator === "where" ||
-        combinator === "maxPages" ||
-        combinator === "startFrom" ||
-        combinator === "consistentRead" ||
-        combinator === "ignoreOwnership" ||
-        combinator === "filter" ||
-        combinator === "filterBy" ||
-        combinator === "onRequest" ||
-        combinator === "within"
-      ) {
+      if (combinator === "where" || PASS_THROUGH_COMBINATORS.has(combinator)) {
         return findQueryAccessorRoot(ts, callee.expression, entities)
       }
     }

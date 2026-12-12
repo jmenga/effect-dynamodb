@@ -27,6 +27,7 @@ import { Effect, Function, Option, Pipeable, Result, Stream } from "effect"
 import { DynamoClient, type DynamoClientError, type DynamoClientService } from "./DynamoClient.js"
 import * as Capacity from "./internal/Capacity.js"
 import * as Cursor from "./internal/Cursor.js"
+import * as CursorSealing from "./internal/CursorSealing.js"
 import {
   compileExpr,
   type Expr,
@@ -263,6 +264,10 @@ interface QueryState {
    * terminal runs — once the plan it must belong to is known (#171).
    */
   readonly cursorText: string | undefined
+  /** The scope this query's cursors are bound to ({@link cursorScope}); unset, the ambient `CursorScope`. */
+  readonly cursorScope?: string | undefined
+  /** Application text carried in this query's cursors ({@link cursorContext}). */
+  readonly cursorContext?: string | undefined
   /**
    * @internal The plan a `.within()` installed (#171), as a factory: `reverse`
    * and the other combinators may follow `.within()`, so it is resolved from
@@ -1240,6 +1245,53 @@ export const startFrom: {
           ...self._state,
           cursorText: cursor,
         }),
+)
+
+/**
+ * Bind this query's cursors to `scope` (a tenant, a fleet, a user), over the
+ * ambient `CursorCodec.CursorScope`. Under `CursorCodec.bound()` or
+ * `CursorCodec.sealed()`, a cursor made under another scope is refused
+ * (`cursorProblem: "otherScope"`) before anything is sent. The `plain` codec
+ * ignores it.
+ */
+export const cursorScope: {
+  (
+    scope: string,
+  ): <A, E = never, O extends OffloadState = NoOffloadState>(self: Query<A, E, O>) => Query<A, E, O>
+  <A, E = never, O extends OffloadState = NoOffloadState>(
+    self: Query<A, E, O>,
+    scope: string,
+  ): Query<A, E, O>
+} = Function.dual(
+  2,
+  <A, E = never, O extends OffloadState = NoOffloadState>(
+    self: Query<A, E, O>,
+    scope: string,
+  ): Query<A, E, O> => new QueryImpl<A, E, O>({ ...self._state, cursorScope: scope }),
+)
+
+/**
+ * Carry `context` in the cursor this query's {@link execute} hands back, read
+ * again with `CursorCodec.contextOf(cursor)`: what a later page must repeat,
+ * such as a key range computed from the clock on the first page. Sealed under
+ * `CursorCodec.sealed()`; readable under `bound()`. The `plain` codec can't
+ * carry it: a terminal then fails with a `ValidationError` (`[EDD-9194]`,
+ * `cursorProblem: "contextUnsupported"`) before anything is sent.
+ */
+export const cursorContext: {
+  (
+    context: string,
+  ): <A, E = never, O extends OffloadState = NoOffloadState>(self: Query<A, E, O>) => Query<A, E, O>
+  <A, E = never, O extends OffloadState = NoOffloadState>(
+    self: Query<A, E, O>,
+    context: string,
+  ): Query<A, E, O>
+} = Function.dual(
+  2,
+  <A, E = never, O extends OffloadState = NoOffloadState>(
+    self: Query<A, E, O>,
+    context: string,
+  ): Query<A, E, O> => new QueryImpl<A, E, O>({ ...self._state, cursorContext: context }),
 )
 
 /**
@@ -2457,10 +2509,41 @@ const prepared = (
   state: QueryState,
   tableName: string,
 ): Effect.Effect<QueryState, DynamoClientError | ValidationError, DynamoClient> =>
-  state.deferredRead === undefined
-    ? preparedNow(state, tableName)
-    : // A provided shard table's partitions, from the context the terminal runs in (#287).
-      Effect.suspend(() => preparedNow(resolveDeferred(state), tableName))
+  // The application's codec opens the cursor first, so a cursor it refuses
+  // sends nothing; the library's own text inside is placed as before.
+  Effect.flatMap(
+    CursorSealing.open(state.cursorText, cursorUse(state, tableName)),
+    (cursorText) => {
+      const opened = cursorText === state.cursorText ? state : { ...state, cursorText }
+      return opened.deferredRead === undefined
+        ? preparedNow(opened, tableName)
+        : // A provided shard table's partitions, from the context the terminal runs in (#287).
+          Effect.suspend(() => preparedNow(resolveDeferred(opened), tableName))
+    },
+  )
+
+/**
+ * @internal What this query's cursors are bound to: the request's table,
+ * index, entity types, partition and sort key conditions as the caller built
+ * them, and direction. Not the filter, page size or limit: a later page may
+ * change them, and DynamoDB resumes from the same key whatever they are.
+ */
+const cursorUse = (state: QueryState, tableName: string): CursorSealing.CursorUse => ({
+  query: {
+    v: 1,
+    op: state.isScan ? "scan" : "query",
+    table: tableName,
+    index: state.indexName ?? null,
+    entityTypes: state.entityTypes,
+    pk: state.isScan ? null : [state.pkField, state.pkValue],
+    sk: state.skConditions,
+    forward: state.scanForward,
+  },
+  scope: state.cursorScope,
+  context: state.cursorContext,
+  entityType: state.entityTypes.join(", ") || "unknown",
+  operation: "query.startFrom",
+})
 
 const preparedNow = (
   state: QueryState,
@@ -2533,7 +2616,7 @@ const resume = (state: QueryState): QueryState | ValidationError => {
   const entityType = state.entityTypes.join(", ") || "unknown"
   const cursor = state.cursorText === undefined ? undefined : Cursor.decode(state.cursorText)
   if (state.cursorText !== undefined && cursor === undefined) {
-    return cursorRefusal(entityType, "it is not a cursor a query returned")
+    return cursorRefusal(entityType, "it is not a cursor a query returned", "malformed")
   }
   if (cursor?.z !== undefined) {
     return cursorRefusal(entityType, "it comes from a query of a sharded index, and this isn't one")
@@ -3104,20 +3187,32 @@ const collectRanges = <A>(
 export const execute = <A, E = never, O extends OffloadState = NoOffloadState>(
   self: Query<A, E, O>,
 ): Effect.Effect<Page<A>, DynamoClientError | ValidationError | E, DynamoClient> =>
-  Capacity.delegate("Query.execute", operationOptions(self), executeCore(self)) as Effect.Effect<
+  Capacity.delegate("Query.execute", operationOptions(self), executeSealed(self)) as Effect.Effect<
     Page<A>,
     DynamoClientError | ValidationError | E,
     DynamoClient
   >
 
-const executeCore = <A, E = never, O extends OffloadState = NoOffloadState>(
+/** {@link executeCore}, its cursor handed back through the codec in force. */
+const executeSealed = <A, E = never, O extends OffloadState = NoOffloadState>(
   self: Query<A, E, O>,
 ): Effect.Effect<Page<A>, DynamoClientError | ValidationError | BlobStoreError, DynamoClient> =>
   Effect.gen(function* () {
+    const tableName = yield* resolvedTableName(self._state)
+    const page = yield* executeCore(self, tableName)
+    const cursor = yield* CursorSealing.close(page.cursor, cursorUse(self._state, tableName))
+    return { ...page, cursor }
+  })
+
+const resolvedTableName = (state: QueryState): Effect.Effect<string, never, any> =>
+  state.resolveTableName ?? Effect.succeed(state.tableName)
+
+const executeCore = <A, E = never, O extends OffloadState = NoOffloadState>(
+  self: Query<A, E, O>,
+  tableName: string,
+): Effect.Effect<Page<A>, DynamoClientError | ValidationError | BlobStoreError, DynamoClient> =>
+  Effect.gen(function* () {
     const client = yield* Capacity.client
-    const tableName = self._state.resolveTableName
-      ? yield* self._state.resolveTableName
-      : self._state.tableName
     const state = yield* prepared(self._state, tableName)
     const indexState = indexQueryState(state)
     const limitValue = state.limitValue
@@ -4132,7 +4227,9 @@ const resumeFanOut = (state: QueryState, spec: FanOutSpec): QueryState | Validat
   const entityType = state.entityTypes.join(", ") || "unknown"
   const refuse = (why: string) => cursorRefusal(entityType, why)
   const cursor = Cursor.decode(state.cursorText)
-  if (cursor === undefined) return refuse("it is not a cursor a query returned")
+  if (cursor === undefined) {
+    return cursorRefusal(entityType, "it is not a cursor a query returned", "malformed")
+  }
   if (cursor.z === undefined) {
     return refuse("this index is sharded, and it comes from a query that wasn't")
   }

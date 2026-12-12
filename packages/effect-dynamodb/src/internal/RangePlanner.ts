@@ -364,10 +364,15 @@ export const fnv1a32 = (text: string): string => {
  * malformed, from another query, or a position outside the recomputed plan.
  * Raised by the terminal (cursors are decoded there), never by `startFrom`.
  */
-export const cursorRefusal = (entityType: string, why: string): ValidationError =>
+export const cursorRefusal = (
+  entityType: string,
+  why: string,
+  problem: "malformed" | "otherQuery" = "otherQuery",
+): ValidationError =>
   new ValidationError({
     entityType,
     operation: "query.startFrom",
+    cursorProblem: problem,
     cause:
       `[EDD-9094] The cursor does not belong to this query: ${why}. A cursor resumes only ` +
       `the query that returned it — the same index, pinned composites, .within() bounds ` +

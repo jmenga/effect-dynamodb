@@ -60,6 +60,7 @@ export default defineConfig({
             },
             { label: "Change Feed outside Lambda", slug: "guides/change-feed" },
             { label: "Consumed Capacity", slug: "guides/consumed-capacity" },
+            { label: "Cursors", slug: "guides/cursors" },
             { label: "Upgrading from 1.36", slug: "guides/upgrading" },
             { label: "Testing", slug: "guides/testing" },
             { label: "Validations", slug: "guides/validations" },

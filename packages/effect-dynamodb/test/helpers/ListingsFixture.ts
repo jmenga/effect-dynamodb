@@ -15,7 +15,13 @@ import { DynamoClient } from "../../src/DynamoClient.js"
 import * as Entity from "../../src/Entity.js"
 import { toAttributeMap } from "../../src/Marshaller.js"
 import * as Table from "../../src/Table.js"
-import { compareBytes, makePartition, type Partition, type Row } from "./PartitionMock.js"
+import {
+  compareBytes,
+  makePartition,
+  type Partition,
+  type PartitionOptions,
+  type Row,
+} from "./PartitionMock.js"
 
 export const STORE = "store-1"
 
@@ -53,6 +59,7 @@ export interface Listings {
   readonly serve: (
     items: ReadonlyArray<ListingItem>,
     extraRows?: ReadonlyArray<Row>,
+    options?: Pick<PartitionOptions, "evaluateFilter">,
   ) => { readonly partition: Partition; readonly layer: Layer.Layer<any> }
   /** The stored row of an item. */
   readonly rowOf: (item: ListingItem) => Row
@@ -135,8 +142,9 @@ export const makeListings = (options: ListingsOptions = {}): Listings => {
       },
       version: { N: String(version) },
     }),
-    serve: (items, extraRows = []) => {
+    serve: (items, extraRows = [], options = {}) => {
       const partition = makePartition({
+        ...options,
         rows: [...items.map(rowOf), ...extraRows],
         pkField: on === "primary" ? "pk" : "gsi1pk",
         skField,
