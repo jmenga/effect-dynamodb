@@ -158,6 +158,21 @@ test("reconciles tags only on the commit that introduced the version", (t) => {
   succeeds(later.run(detect))
   assert.match(later.output(), /release_commit=false/)
   assert.match(later.output(), /should_publish=false/)
+
+  // A later commit must not publish what an earlier release left unpublished.
+  const partial = fixture(t, names.slice(3))
+  partial.save({ ...partial.state(), previousVersion: version })
+  const detected = partial.run(detect)
+  succeeds(detected)
+  assert.match(partial.output(), /release_commit=false/)
+  assert.match(partial.output(), /should_publish=false/)
+  assert.match(detected.stdout, /did not introduce the version/)
+
+  const orphan = fixture(t, [])
+  orphan.save({ ...orphan.state(), previousVersion: null })
+  const failed = orphan.run(detect)
+  assert.notEqual(failed.status, 0)
+  assert.match(failed.stderr, /Could not read the parent commit's version/)
 })
 
 test("waits for npm to serve a just-published version before tagging", (t) => {

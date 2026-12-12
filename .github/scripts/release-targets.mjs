@@ -47,11 +47,15 @@ if (mode === "plan") {
   // Tags and GitHub releases are reconciled only on the commit that introduced
   // this version (its first parent holds another version), so a later push to
   // main never tags its own commit with a release it didn't build.
+  // Publication is gated the same way: a later commit never publishes what an
+  // earlier release left unpublished. A failed lookup fails detection.
   const previous = spawnSync("git", ["show", "HEAD^1:packages/effect-dynamodb/package.json"], {
     encoding: "utf8",
   })
-  const releaseCommit =
-    previous.status !== 0 || JSON.parse(previous.stdout).version !== group[0].version
+  if (previous.status !== 0) {
+    throw new Error(`Could not read the parent commit's version: ${previous.stderr.trim()}`)
+  }
+  const releaseCommit = JSON.parse(previous.stdout).version !== group[0].version
   console.error(`release commit: ${releaseCommit}`)
   process.stdout.write(JSON.stringify({ group, toPublish, releaseCommit }))
 } else if (mode === "verify") {

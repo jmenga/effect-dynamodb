@@ -52,6 +52,9 @@ jobs:
           echo "release_commit=$(node -p "require('/tmp/publish.json').releaseCommit")" >> "$GITHUB_OUTPUT"
           if [ "$COUNT" = "0" ]; then
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$(node -p "require('/tmp/publish.json').releaseCommit")" != "true" ]; then
+            echo "::warning::$COUNT package(s) at this version are not on npm, but this commit did not introduce the version. Rerun the workflow run of the commit that did."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
