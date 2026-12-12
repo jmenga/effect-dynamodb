@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest"
-import { Cause, Context, Effect, Exit, Layer, Option, Schema, SchemaGetter } from "effect"
-import { DurableDeferred, Workflow } from "effect/workflow"
+import { Cause, Context, Effect, Exit, Fiber, Layer, Option, Schema, SchemaGetter } from "effect"
+import { TestClock } from "effect/testing"
+import { Activity, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import { expect } from "vitest"
 import { keyText } from "../../effect-dynamodb/test/helpers/RecordingTable.js"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
@@ -96,12 +97,14 @@ it.effect(
     }
     const env = memory(firstOptions)
     const first = Versioned.toLayer(({ id, text }) =>
-      id === "failure" ? Effect.fail(text) : Effect.succeed(new Value({ text })),
+      Effect.flatMap(Audit, (label) => {
+        audit.push(`${label}:handler`)
+        return id === "failure" ? Effect.fail(text) : Effect.succeed(new Value({ text }))
+      }),
     ).pipe(DynamoWorkflow.forRevision("1"), Layer.provide(Layer.succeed(Audit, "old")))
-    const next = Versioned.toLayer(() => Effect.succeed(new Value({ text: "new" }))).pipe(
-      DynamoWorkflow.forRevision("2"),
-      Layer.provide(Layer.succeed(Audit, "new")),
-    )
+    const next = Versioned.toLayer(() =>
+      Effect.map(Audit, (label) => new Value({ text: label })),
+    ).pipe(DynamoWorkflow.forRevision("2"), Layer.provide(Layer.succeed(Audit, "new")))
     const withStore = (options: typeof firstOptions) =>
       env.store.layer(options).pipe(Layer.provide(env.layer))
     return Effect.gen(function* () {
@@ -135,6 +138,8 @@ it.effect(
         ).toBe("first-failure")
         expect(audit.sort()).toEqual(
           [
+            "old:handler",
+            "old:handler",
             "old:error:decode",
             "old:error:encode",
             "old:payload:decode",
@@ -145,10 +150,32 @@ it.effect(
             "old:result:encode",
           ].sort(),
         )
+        const newId = yield* Versioned.execute({ id: "new", text: "input" }, { discard: true })
+        yield* driver.drive(env.ticket("run", newId))
+        expect((yield* Versioned.execute({ id: "new", text: "ignored" })).text).toBe("new")
       }).pipe(
         Effect.provide(Layer.merge(first, next).pipe(Layer.provideMerge(withStore(nextOptions))), {
           local: true,
         }),
+      )
+      yield* Effect.gen(function* () {
+        for (const id of ids) {
+          const observed = yield* Versioned.poll(id).pipe(Effect.exit)
+          expect(Exit.isFailure(observed) && Cause.squash(observed.cause)).toMatchObject({
+            _tag: "WorkflowRevisionError",
+            operation: "ReadResult",
+          })
+        }
+      }).pipe(
+        Effect.provide(next.pipe(Layer.provideMerge(withStore(nextOptions))), { local: true }),
+      )
+      yield* Effect.gen(function* () {
+        const result = Option.getOrThrow(yield* Versioned.poll(ids[0]!))
+        expect(
+          result._tag === "Complete" && Exit.isSuccess(result.exit) && result.exit.value,
+        ).toEqual(new Value({ text: "first-success" }))
+      }).pipe(
+        Effect.provide(first.pipe(Layer.provideMerge(withStore(nextOptions))), { local: true }),
       )
     }).pipe(Effect.provideService(Audit, "caller"))
   },
@@ -229,3 +256,162 @@ it.effect("unknown versions fail without rewriting stored history", () => {
     expect(env.rows("RunResult")).toHaveLength(0)
   }).pipe(Effect.provide(live, { local: true }))
 })
+
+for (const mode of ["capture", "escape", "suspend", "retry"] as const) {
+  it.effect(`keeps an application SchemaError under activity ${mode} semantics`, () => {
+    const Task = Workflow.make("SchemaDefect", {
+      payload: { id: Schema.String },
+      success: Schema.String,
+      error: Schema.String,
+      idempotencyKey: ({ id }) => id,
+    })
+      .annotate(Workflow.CaptureDefects, mode !== "escape")
+      .annotate(Workflow.SuspendOnFailure, mode === "suspend" || mode === "retry")
+    const env = memory({ ...config, routes: { SchemaDefect: route } })
+    let calls = 0
+    const live = Task.toLayer(() => {
+      const activity = Activity.make({
+        name: "decode-response",
+        success: Schema.String,
+        error: Schema.String,
+        execute: Effect.suspend(() => {
+          calls++
+          return mode === "retry" && calls === 1
+            ? Effect.fail("try again")
+            : Schema.decodeUnknownEffect(Schema.String)(42).pipe(Effect.orDie)
+        }),
+      })
+      return mode === "retry" ? Activity.retry(activity, { times: 1 }) : activity
+    }).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: mode }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(calls).toBe(mode === "retry" ? 2 : 1)
+      expect(env.rows("ActivityExit")).toHaveLength(
+        mode === "capture" ? 1 : mode === "retry" ? 2 : 0,
+      )
+      if (mode === "escape") {
+        expect(env.rows("RunResult")[0]?.kind?.S).toBe("fault")
+        const result = yield* Task.poll(id).pipe(Effect.exit)
+        expect(Exit.isFailure(result)).toBe(true)
+      } else {
+        const result = Option.getOrThrow(yield* Task.poll(id))
+        if (mode === "suspend" || mode === "retry") {
+          expect(result).toMatchObject({ _tag: "Suspended", failed: true })
+        } else {
+          expect(result._tag === "Complete" && Exit.isFailure(result.exit)).toBe(true)
+        }
+      }
+    }).pipe(Effect.provide(live, { local: true }))
+  })
+}
+
+it.effect("reports an activity success encoder defect as a wire error", () => {
+  const Task = Workflow.make("BrokenEncoder", {
+    payload: { id: Schema.String },
+    idempotencyKey: ({ id }) => id,
+  }).annotate(Workflow.SuspendOnFailure, true)
+  const schema = Schema.String.pipe(
+    Schema.decodeTo(Schema.String, {
+      decode: SchemaGetter.passthrough(),
+      encode: SchemaGetter.transformEffect(() => Effect.die("encoder defect")),
+    }),
+  )
+  const env = memory({ ...config, routes: { BrokenEncoder: route } })
+  const live = Task.toLayer(() =>
+    Activity.make({ name: "encode", success: schema, execute: Effect.succeed("value") }),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Task.execute({ id: "broken" }, { discard: true })
+    expect(yield* driver.drive(env.ticket("run", id)).pipe(Effect.result)).toMatchObject({
+      failure: { _tag: "WorkflowWireError", operation: "Encode", entity: "ActivityExit" },
+    })
+    expect(env.rows("ActivityExit")).toHaveLength(0)
+    expect(env.rows("RunResult")).toHaveLength(0)
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+for (const transition of [
+  "resume",
+  "callback",
+  "interrupt",
+  "hard interrupt",
+  "forget",
+  "racing resume",
+  "hard settlement",
+  "new kind",
+] as const) {
+  it.effect(`preserves a future result wire version during ${transition}`, () => {
+    const Future = Workflow.make("FutureResult", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    const ready = DurableDeferred.make("ready")
+    const env = memory({ ...config, retentionMs: 0, routes: { FutureResult: route } })
+    const live = Future.toLayer(() =>
+      transition === "forget" ? Effect.void : DurableDeferred.await(ready),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      const id = yield* Future.execute({ id: "future" }, { discard: true })
+      yield* driver.drive(env.ticket("run", id))
+      if (transition === "forget") {
+        yield* driver.drive(env.ticket("in", id))
+        yield* driver.drive(env.ticket("out", id))
+      }
+      const result = env.rows("RunResult")[0]!
+      const fixture = {
+        ...result,
+        wire: { N: "2" },
+        kind: transition === "new kind" ? { S: "future-kind" } : result.kind!,
+        data: { S: "future-format-data" },
+      }
+      const replace = () => env.table.items.set(keyText(result.pk!.S!, result.sk!.S!), fixture)
+      if (transition === "racing resume") {
+        env.faults.beforeTransaction = (input) =>
+          Effect.sync(() => {
+            if (input.TransactItems?.some(({ Delete }) => Delete?.Key?.pk?.S === result.pk?.S)) {
+              replace()
+              env.faults.beforeTransaction = undefined
+            }
+          })
+      } else if (transition === "hard settlement") {
+        yield* engine.interruptUnsafe(Future, id)
+        replace()
+      } else {
+        replace()
+      }
+      const before = env.run(id)
+      const signal: Effect.Effect<unknown, unknown, WorkflowEngine.WorkflowEngine> =
+        transition === "resume" || transition === "racing resume" || transition === "new kind"
+          ? Future.resume(id)
+          : transition === "interrupt"
+            ? Future.interrupt(id)
+            : transition === "hard interrupt"
+              ? engine.interruptUnsafe(Future, id)
+              : transition === "forget" || transition === "hard settlement"
+                ? driver.drive(env.ticket(transition === "forget" ? "forget" : "settle", id))
+                : DurableDeferred.succeed(ready, {
+                    token: DurableDeferred.tokenFromExecutionId(ready, {
+                      workflow: Future,
+                      executionId: id,
+                    }),
+                    value: undefined,
+                  })
+      const signaling = yield* signal.pipe(Effect.forkScoped)
+      yield* TestClock.adjust(100)
+      const outcome = yield* Fiber.await(signaling)
+      expect(Exit.isFailure(outcome) && Cause.squash(outcome.cause)).toMatchObject({
+        _tag: "WorkflowWireError",
+        entity: "RunResult",
+        wire: 2,
+      })
+      expect(env.rows("RunResult")).toEqual([fixture])
+      expect(env.run(id)).toEqual(before)
+      expect(env.rows("DeferredExit")).toHaveLength(0)
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+}

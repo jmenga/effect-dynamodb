@@ -390,3 +390,41 @@ describeConnected("Interrupt-only durable queue handlers on DynamoDB", () => {
       }).pipe(Effect.scoped),
   )
 })
+
+describeConnected("Queue redrive races on DynamoDB", () => {
+  for (const next of ["replacement incarnation", "later failed delivery"] as const) {
+    it.live(`keeps the ${next} failed when a stale redrive reaches DynamoDB`, () =>
+      Effect.gen(function* () {
+        const env = yield* setup()
+        yield* Effect.gen(function* () {
+          const driver = yield* WorkflowDriver
+          const queue = yield* persisted(1)
+          const failDelivery = () => queue.take(() => Effect.fail("failed")).pipe(Effect.flip)
+          yield* queue.offer(1, { id: "same" })
+          expect(yield* failDelivery()).toBe("failed")
+          const planned = yield* Deferred.make<void>()
+          const send = yield* Deferred.make<void>()
+          env.faults.hook = (phase, request) => {
+            if (phase !== "before" || puts(request, "QueueSequence").length === 0)
+              return Effect.void
+            env.faults.hook = undefined
+            return Deferred.succeed(planned, undefined).pipe(Effect.andThen(Deferred.await(send)))
+          }
+          const delayed = yield* driver.redrive("raw", "same").pipe(Effect.forkScoped)
+          yield* Deferred.await(planned)
+          if (next === "replacement incarnation") {
+            yield* queue.offer(2, { id: "same", deduplicate: "untilExecuted" })
+          } else {
+            expect(yield* driver.redrive("raw", "same")).toBe("reopened")
+          }
+          expect(yield* failDelivery()).toBe("failed")
+          const successor = yield* env.rows("QueueItem")
+          expect(successor[0]?.state?.S).toBe("failed")
+          yield* Deferred.succeed(send, undefined)
+          expect(yield* Fiber.join(delayed)).toBe("ineligible")
+          expect(yield* env.rows("QueueItem")).toEqual(successor)
+        }).pipe(Effect.provide(env.backend()))
+      }).pipe(Effect.scoped),
+    )
+  }
+})

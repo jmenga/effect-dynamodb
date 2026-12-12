@@ -747,51 +747,66 @@ export function queueStorage(
     return yield* operation(
       name,
       itemId(key),
-      conflicts(
-        name,
-        itemId(key),
-        Effect.gen(function* () {
-          const [row, ticket] = yield* read(name, key)
-          if (!row || row.state !== "failed") return "ineligible" as const
-          yield* requireWire(row.wire, "QueueItem")
-          if (!ticket) return yield* badWire(name, "DueWork")
-          yield* checkTicket(row, ticket)
-          const next = yield* sequence(name, key)
-          const now = yield* wallMillis
-          const moved = ticketFor(key, "queue", now)
-          const item = {
-            ...stripRevision(row),
-            seq: next.seq,
-            state: "pending" as const,
-            attempts: 0,
-            visibleAt: now,
-            dueAt: now,
-            delayed: false,
-            settledAt: undefined,
-            lastFailureKind: undefined,
-          }
-          const written = yield* commit(
-            name,
-            itemId(key),
-            [
-              next.write,
-              e.QueueItem.put(item).condition(settleGuard(row)),
-              e.QueueOrder.create(orderOf(item)),
-              storage.tmove(ticket, moved),
-            ],
-            {
-              reconciled: read(name, key).pipe(
-                Effect.map(
-                  ([saved]) => saved?.incarnation === row.incarnation && saved.seq === item.seq,
+      Effect.gen(function* () {
+        let selected: { incarnation: string; seq: number; generation: string } | undefined
+        return yield* conflicts(
+          name,
+          itemId(key),
+          Effect.gen(function* () {
+            const [row, ticket] = yield* read(name, key)
+            if (!row || row.state !== "failed") return "ineligible" as const
+            if (
+              selected &&
+              (row.incarnation !== selected.incarnation ||
+                row.seq !== selected.seq ||
+                ticket?.generation !== selected.generation)
+            )
+              return "ineligible" as const
+            yield* requireWire(row.wire, "QueueItem")
+            if (!ticket) return yield* badWire(name, "DueWork")
+            yield* checkTicket(row, ticket)
+            selected ??= {
+              incarnation: row.incarnation,
+              seq: row.seq,
+              generation: ticket.generation,
+            }
+            const next = yield* sequence(name, key)
+            const now = yield* wallMillis
+            const moved = ticketFor(key, "queue", now)
+            const item = {
+              ...stripRevision(row),
+              seq: next.seq,
+              state: "pending" as const,
+              attempts: 0,
+              visibleAt: now,
+              dueAt: now,
+              delayed: false,
+              settledAt: undefined,
+              lastFailureKind: undefined,
+            }
+            const written = yield* commit(
+              name,
+              itemId(key),
+              [
+                next.write,
+                e.QueueItem.put(item).condition(settleGuard(row)),
+                e.QueueOrder.create(orderOf(item)),
+                storage.tmove(ticket, moved),
+              ],
+              {
+                reconciled: read(name, key).pipe(
+                  Effect.map(
+                    ([saved]) => saved?.incarnation === row.incarnation && saved.seq === item.seq,
+                  ),
                 ),
-              ),
-            },
-          )
-          if (!written) return undefined
-          yield* notification(moved)
-          return "reopened" as const
-        }),
-      ),
+              },
+            )
+            if (!written) return undefined
+            yield* notification(moved)
+            return "reopened" as const
+          }),
+        )
+      }),
     )
   })
 

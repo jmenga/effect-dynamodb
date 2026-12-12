@@ -1,7 +1,7 @@
 import { Effect, Option, type Schema } from "effect"
 import { Expression, Transaction } from "effect-dynamodb"
 import { type ExecutionKey, WorkflowExpired } from "../Errors.js"
-import type { ActiveHeader, Header, ResultRow, Ticket } from "./Definitions.js"
+import type { ActiveHeader, Header, Ticket } from "./Definitions.js"
 import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
 import { claimCheck, claimUseMargin, currentClaim, currentClaimGuard } from "./QueueClaim.js"
 import {
@@ -14,6 +14,7 @@ import {
   observeDelivery,
   observePins,
   operation,
+  type ResultGuard,
   type Source,
   type Storage,
   sameKey,
@@ -82,7 +83,11 @@ export function execution(storage: Storage) {
       readonly releasePin?: boolean
       readonly bodyAdmission?: boolean
     },
-  ): { readonly actions: readonly Write[]; readonly hint?: Ticket } {
+  ): {
+    readonly actions: readonly Write[]
+    readonly hint?: Ticket
+    readonly resultGuard?: ResultGuard
+  } {
     const next = withoutRevision(h)
     const cancel = options?.cancel && h.cancel !== "delivering" ? "cooperative" : h.cancel
     const pins = options?.releasePin ? h.pins - 1 : h.pins
@@ -100,10 +105,11 @@ export function execution(storage: Storage) {
       return {
         actions: [
           replace({ state: "ready", failedPark: false, pending: "none" }),
-          e.RunResult.delete(h),
+          storage.deleteResult(h, "suspended"),
           e.DueWork.create(hint),
         ],
         hint,
+        resultGuard: { header: h, expected: "suspended" },
       }
     }
     return {
@@ -328,9 +334,11 @@ export function execution(storage: Storage) {
                   { bodyAdmission: own !== undefined && fresh },
                 ),
                 current ? storage.tmove(current, ticket) : e.DueWork.create(ticket),
-                ...(h.state === "parked" ? [e.RunResult.delete(key)] : []),
+                ...(h.state === "parked" ? [storage.deleteResult(key, "suspended")] : []),
               ],
               {
+                resultGuard:
+                  h.state === "parked" ? { header: h, expected: "suspended" } : undefined,
                 reconciled: readRun(name, key).pipe(
                   Effect.map(
                     ([next, due]) =>
@@ -355,6 +363,7 @@ export function execution(storage: Storage) {
           })
           if (
             !(yield* commit(name, target(key), [...extra, ...plan.actions], {
+              resultGuard: plan.resultGuard,
               reconciled: readRun(name, key).pipe(
                 Effect.map(([next, due]) =>
                   plan.hint
@@ -564,7 +573,7 @@ export function execution(storage: Storage) {
               ),
               ...(park
                 ? [
-                    e.RunResult.put({
+                    e.RunResult.create({
                       ...owner.key,
                       wire,
                       kind: "suspended",
@@ -576,6 +585,7 @@ export function execution(storage: Storage) {
             ],
             {
               ...(park && {
+                resultGuard: { header: h, expected: undefined },
                 payload: {
                   entity: "RunResult",
                   field: "data",
@@ -640,7 +650,7 @@ export function execution(storage: Storage) {
   const finish = (
     key: ExecutionKey,
     recovery: Ticket,
-    kind: Exclude<ResultRow["kind"], "suspended">,
+    kind: NonNullable<Header["terminalKind"]>,
     data: Schema.Json,
     ownership?: { readonly owner: Owner; readonly interrupted: boolean },
   ) => {
@@ -708,13 +718,14 @@ export function execution(storage: Storage) {
                 margin,
                 ownership ? undefined : { revocation: h.epoch },
               ),
-              e.RunResult.put({ ...key, wire, kind, data }),
+              e.RunResult.create({ ...key, wire, kind, data }),
               storage.tdelete(current, ownership ? undefined : now),
               e.DueWork.create(inbound),
               e.DueWork.create(outbound),
               ...(forget ? [e.DueWork.create(forget)] : []),
             ],
             {
+              resultGuard: { header: h, expected: undefined },
               payload: { entity: "RunResult", field: "data", value: data, internal: !ownership },
               reconciled: snapshot(
                 name,
@@ -727,7 +738,8 @@ export function execution(storage: Storage) {
                     actual?.state === "terminal" &&
                     actual.epoch === h.epoch &&
                     actual.terminalKind === kind &&
-                    result?.kind === kind,
+                    result?.wire === wire &&
+                    result.kind === kind,
                 ),
               ),
             },

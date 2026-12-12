@@ -35,10 +35,10 @@ export function results(execution: Execution, registrations: Registrations, watc
       if (row) return yield* badWire("ReadResult", "RunResult")
       return { kind: "empty" }
     }
-    if (!row || (h.state === "parked" ? row.kind !== "suspended" : row.kind !== h.terminalKind)) {
-      return yield* badWire("ReadResult", "RunResult")
-    }
+    if (!row) return yield* badWire("ReadResult", "RunResult")
     yield* requireWire(row.wire, "RunResult")
+    if (h.state === "parked" ? row.kind !== "suspended" : row.kind !== h.terminalKind)
+      return yield* badWire("ReadResult", "RunResult")
     const active = yield* activeHeader(h, "ReadResult")
     if (row.kind === "interruptedHard") {
       const restored = yield* decodeExit(row.data, "RunResult")

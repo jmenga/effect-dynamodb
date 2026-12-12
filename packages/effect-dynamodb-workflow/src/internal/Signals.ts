@@ -102,6 +102,7 @@ export function signals(storage: Storage, execution: Execution) {
               ...plan.actions,
             ],
             {
+              resultGuard: plan.resultGuard,
               payload: { entity: "DeferredExit", field: "exit", value: exit },
               reconciled: read.pipe(Effect.map(([, d]) => d?.completionId === completionId)),
             },
@@ -280,6 +281,7 @@ export function signals(storage: Storage, execution: Execution) {
                   : [e.DeferredExit.create({ ...dKey, wire, completionId, exit: clockExit })]),
             ],
             {
+              resultGuard: plan.resultGuard,
               reconciled: snapshot(
                 name,
                 target(key),

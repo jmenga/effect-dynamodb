@@ -9,3 +9,8 @@
 - Run fenced finalizer activities after ordinary completion as well as delivered cooperative interruption. Recovery after delivered cancellation replays stored evidence and finalizers while fencing fresh body work.
 - Keep executions recoverable when replay encounters a storage, blob hydration, or codec failure. Driver diagnostics stay out of stored workflow outcomes.
 - Require independent consumers for generic queue takes. An interrupted finite queue handler releases its claim for retry, and a stored interrupt-only deferred outcome is exposed as a catchable defect.
+- Preserve application schema defects as activity outcomes under the workflow’s capture and suspension settings. Report failures from the backend codec boundary as wire errors.
+- Retry transient transactional read conflicts in place so a worker can record completed activity work without repeating it.
+- Bind redrive to its first observed queue failure. Protect replacement incarnations and later failed deliveries.
+- Use registration-layer application services for workflow handlers, codecs and finite queue consumers, with the worker’s live clock and telemetry context.
+- Preserve unsupported result wire versions during wake, cancellation, settlement and retention. Keep historical codecs registered throughout result retention.

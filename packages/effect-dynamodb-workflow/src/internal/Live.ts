@@ -1,4 +1,17 @@
-import { Cause, Context, Data, Deferred, Effect, type Fiber, Latch, Option, Schema } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Data,
+  Deferred,
+  Effect,
+  type Fiber,
+  Latch,
+  Option,
+  References,
+  Schema,
+  Tracer,
+} from "effect"
 import { Activity, Workflow, WorkflowEngine } from "effect/workflow"
 import { ConsumedCapacity } from "effect-dynamodb"
 import type { DriverError, WorkflowPayloadTooLarge } from "../Errors.js"
@@ -7,7 +20,7 @@ import { component, tuple } from "./Protocol.js"
 import { QueueClaim } from "./QueueClaim.js"
 import type { Signals } from "./Signals.js"
 import { type Owner, operation, type Source, signalMetrics, target } from "./Storage.js"
-import { badWire, decodeExit, defectCodec, encodeExit, requireWire } from "./Wire.js"
+import { badWire, codecDefects, decodeExit, defectCodec, encodeExit, requireWire } from "./Wire.js"
 
 type Instance = WorkflowEngine.WorkflowInstance["Service"]
 type Result = Workflow.Result<unknown, unknown>
@@ -73,6 +86,23 @@ export const cleanWorkerContext = <R>(context: Context.Context<R>): Context.Cont
     WorkflowEngine.WorkflowInstance,
     Activity.CurrentAttempt,
   )(ConsumedCapacity.detachContext(context)) as Context.Context<R>
+
+// Only runtime services supplied by the worker cross into a registered handler.
+export const workerRuntimeContext = <R>(context: Context.Context<R>): Context.Context<never> =>
+  Context.pick(
+    Tracer.ParentSpan,
+    References.TracerEnabled,
+    References.TracerTimingEnabled,
+    References.TracerSpanAnnotations,
+    References.TracerSpanLinks,
+    References.CurrentLoggers,
+    References.CurrentLogAnnotations,
+    References.CurrentLogSpans,
+    References.MinimumLogLevel,
+  )(context).pipe(
+    Context.add(Clock.Clock, Context.get(context, Clock.Clock)),
+    Context.add(Tracer.Tracer, Context.get(context, Tracer.Tracer)),
+  ) as Context.Context<never>
 
 export const currentActivation = Effect.serviceOption(Activation).pipe(
   Effect.map(Option.getOrUndefined),
@@ -346,18 +376,29 @@ export function runActivity(
                 })
               }
               if (h.cancel !== "none" && !source.closing) return new Workflow.Suspended({})
-              // Any erases the activity's requirements. The public Activity
-              // effect already carries them, and this producer inherits its caller's context.
-              const encodedActivity: Effect.Effect<unknown, unknown> =
-                activity.executeEncoded as Effect.Effect<unknown, unknown>
+              // Activity.execute keeps Effect's interruption retry. Encode only
+              // its returned success or typed failure at a separate boundary.
+              const executable = activity as Activity.Activity<Schema.Top, Schema.Top, never>
+              const encode = (schema: Schema.Top, value: unknown) =>
+                hook(
+                  (
+                    Schema.encodeUnknownEffect(Schema.toCodecJson(schema))(value) as Effect.Effect<
+                      unknown,
+                      Schema.SchemaError
+                    >
+                  ).pipe(
+                    Effect.mapError((error) => badWire("Encode", "ActivityExit", error)),
+                    (effect) => codecDefects("Encode", "ActivityExit", effect),
+                  ),
+                )
               const result = yield* Workflow.intoResult(
-                encodedActivity.pipe(
-                  Effect.catchCause((cause: Cause.Cause<unknown>) => {
-                    const refusal = cause.reasons.find(
-                      (reason) => Cause.isDieReason(reason) && Schema.isSchemaError(reason.defect),
-                    )
-                    if (!refusal || !Cause.isDieReason(refusal)) return Effect.failCause(cause)
-                    return hook(Effect.fail(badWire("Encode", "ActivityExit", refusal.defect)))
+                (executable.execute as Effect.Effect<unknown, unknown>).pipe(
+                  Effect.matchEffect({
+                    onFailure: (error) =>
+                      encode(executable.errorSchema, error).pipe(
+                        Effect.flatMap((encoded) => Effect.fail(encoded)),
+                      ),
+                    onSuccess: (value) => encode(executable.successSchema, value),
                   }),
                 ),
               ).pipe(

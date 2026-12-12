@@ -5,7 +5,7 @@ import { Activity, DurableDeferred, WorkflowEngine } from "effect/workflow"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import { describeConnected, fixture } from "./helpers/Connected.js"
-import { layout, puts, timings } from "./helpers/ConnectedClient.js"
+import { cancelledRead, layout, puts, timings } from "./helpers/ConnectedClient.js"
 import { Callback, Job, routes } from "./helpers/WorkerWorkflows.js"
 
 const large = "x".repeat(430_000)
@@ -136,6 +136,48 @@ describeConnected("Real DynamoDB item-size refusals", () => {
           _tag: "Complete",
           exit: action === "resume" ? Exit.succeed("repaired") : Exit.interrupt(),
         })
+      }).pipe(Effect.provide(live))
+    }).pipe(Effect.scoped),
+  )
+})
+
+describeConnected("Transactional workflow snapshots on DynamoDB", () => {
+  it.live("records completed activity work after a transactional read conflict", () =>
+    Effect.gen(function* () {
+      const env = yield* fixture(DynamoWorkflow.makeStore(layout), { ...timings, routes })
+      let calls = 0
+      let injected = false
+      const live = Job.toLayer(() =>
+        Activity.make({
+          name: "external",
+          success: Schema.String,
+          execute: Effect.sync(() => {
+            calls++
+            return "computed"
+          }),
+        }),
+      ).pipe(Layer.provideMerge(env.backend()))
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Job.execute(
+          { id: "conflict", mode: "activity", value: "" },
+          { discard: true },
+        )
+        env.faults.beforeSnapshot = (input) => {
+          if (
+            calls === 0 ||
+            injected ||
+            !input.TransactItems?.some(({ Get }) => Get?.Key?.pk?.S?.includes("Wf1ActivityExit"))
+          )
+            return Effect.void
+          injected = true
+          return Effect.fail(cancelledRead("TransactionConflict", "None"))
+        }
+        expect(yield* driver.drive(yield* env.run(Job._tag, id))).toBe("advanced")
+        expect(yield* Job.execute({ id: "conflict", mode: "activity", value: "" })).toBe("computed")
+        expect(yield* env.rows("ActivityExit")).toHaveLength(1)
+        expect(injected).toBe(true)
+        expect(calls).toBe(1)
       }).pipe(Effect.provide(live))
     }).pipe(Effect.scoped),
   )

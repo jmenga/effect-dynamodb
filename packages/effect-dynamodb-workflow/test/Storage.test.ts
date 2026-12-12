@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest"
-import { Effect, Exit, Layer, Logger, Option, Schema } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, Option, Schema } from "effect"
 import { PersistedQueue } from "effect/persistence"
+import { TestClock } from "effect/testing"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import {
   BlobStore,
@@ -13,6 +14,7 @@ import {
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import { isSizeRefusal } from "../src/internal/Storage.js"
+import { cancelledRead } from "./helpers/ConnectedClient.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 
 const Task = Workflow.make("Task", {
@@ -472,4 +474,114 @@ it.effect("enforces each encoded payload limit before an offload upload", () => 
     expect(env.rows("QueueValue")).toHaveLength(0)
     expect(blobs.inspect().versions).toHaveLength(0)
   }).pipe(Effect.provide(live, { local: true }))
+})
+
+for (const phase of ["activity recording", "renewal", "watch", "polling"] as const) {
+  it.effect(`retries a transient transactional read during ${phase}`, () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const entered = Deferred.makeUnsafe<void>()
+    const finish = Deferred.makeUnsafe<void>()
+    const injected = Deferred.makeUnsafe<void>()
+    let calls = 0
+    let reads = 0
+    const live = Task.toLayer(() =>
+      Activity.make({
+        name: "external",
+        success: Schema.String,
+        execute: Effect.gen(function* () {
+          calls++
+          yield* Deferred.succeed(entered, undefined)
+          if (phase === "renewal" || phase === "watch") yield* Deferred.await(finish)
+          return "computed"
+        }),
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: phase }, { discard: true })
+      const ticket = env.ticket("run", id)
+      const intercept = () => {
+        env.faults.beforeSnapshot = (input) => {
+          const keys = input.TransactItems?.map((item) => item.Get?.Key?.pk?.S ?? "") ?? []
+          const matches =
+            phase === "activity recording"
+              ? calls > 0 && keys.some((key) => key.includes("Wf1ActivityExit"))
+              : phase === "renewal"
+                ? keys.length === 2 && keys.some((key) => key.includes("Wf1DueWork"))
+                : phase === "watch"
+                  ? keys.length === 1 && keys[0]?.includes("Wf1Execution")
+                  : keys.some((key) => key.includes("Wf1RunResult"))
+          if (!matches || reads++ !== 0) return Effect.void
+          const code = phase === "polling" ? "ProvisionedThroughputExceeded" : "TransactionConflict"
+          return Deferred.succeed(injected, undefined).pipe(
+            Effect.andThen(Effect.fail(cancelledRead(code, "None"))),
+          )
+        }
+      }
+      if (phase === "activity recording") intercept()
+      const drive = yield* driver.drive(ticket).pipe(Effect.forkScoped)
+      yield* Deferred.await(entered)
+      if (phase === "watch" || phase === "renewal") {
+        intercept()
+        yield* TestClock.adjust(phase === "watch" ? config.watchMs : config.renewMs)
+      }
+      if (phase !== "polling") {
+        yield* Deferred.await(injected)
+        yield* TestClock.adjust(25)
+        yield* Deferred.succeed(finish, undefined)
+      }
+      expect(yield* Fiber.join(drive)).toBe("advanced")
+      if (phase === "polling") intercept()
+      const polling = yield* Task.poll(id).pipe(Effect.forkScoped)
+      if (phase === "polling") {
+        yield* Deferred.await(injected)
+        yield* TestClock.adjust(25)
+      }
+      const result = Option.getOrThrow(yield* Fiber.join(polling))
+      expect(result._tag === "Complete" && result.exit).toEqual(Exit.succeed("computed"))
+      expect(reads).toBeGreaterThanOrEqual(2)
+      expect(calls).toBe(1)
+      expect(env.rows("ActivityExit")).toHaveLength(1)
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+}
+
+it.effect("does not retry a transactional read cancellation with a validation reason", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  return Effect.gen(function* () {
+    let reads = 0
+    env.faults.beforeSnapshot = () => {
+      reads++
+      return Effect.fail(cancelledRead("ValidationError", "TransactionConflict"))
+    }
+    const result = yield* Task.poll("invalid").pipe(Effect.exit)
+    expect(Exit.isFailure(result) && Cause.squash(result.cause)).toMatchObject({
+      _tag: "WorkflowStorageError",
+      retryable: false,
+    })
+    expect(reads).toBe(1)
+  }).pipe(Effect.provide(env.backend, { local: true }))
+})
+
+it.effect("bounds transactional polling retries when conflicts persist", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  return Effect.gen(function* () {
+    let reads = 0
+    const injected = yield* Deferred.make<void>()
+    env.faults.beforeSnapshot = () => {
+      reads++
+      return Deferred.succeed(injected, undefined).pipe(
+        Effect.andThen(Effect.fail(cancelledRead("TransactionConflict", "None"))),
+      )
+    }
+    const polling = yield* Task.poll("contended").pipe(Effect.forkScoped)
+    yield* Deferred.await(injected)
+    yield* TestClock.adjust(500)
+    const result = yield* Fiber.await(polling)
+    expect(Exit.isFailure(result) && Cause.squash(result.cause)).toMatchObject({
+      _tag: "WorkflowStorageError",
+      retryable: true,
+    })
+    expect(reads).toBe(5)
+  }).pipe(Effect.scoped, Effect.provide(env.backend, { local: true }))
 })

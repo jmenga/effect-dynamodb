@@ -119,7 +119,7 @@ export function delivery(storage: Storage, execution: Execution) {
       return { actions: [check, storage.hcheck(parent)], continuation }
     }
     const plan = execution.wake(yield* activeHeader(parent, "DeliverInbound"), now, "automatic")
-    return { actions: [check, ...plan.actions], hint: plan.hint, continuation }
+    return { ...plan, actions: [check, ...plan.actions], continuation }
   })
 
   const outbound = Effect.fnUntraced(function* (h: ActiveHeader, job: Ticket, now: number) {
@@ -163,12 +163,12 @@ export function delivery(storage: Storage, execution: Execution) {
             ],
           }
     return {
+      ...plan,
       actions: [
         e.ParentOf.delete(pair.inbound).condition({ linkId: a.linkId }),
         e.ChildOf.delete(pair.outbound).condition({ linkId: b.linkId }),
         ...plan.actions,
       ],
-      hint: plan.hint,
       continuation,
       pins: c.pins - 1,
     }
@@ -201,6 +201,7 @@ export function delivery(storage: Storage, execution: Execution) {
               ]
           if (
             !(yield* commit(name, job.workId, [...outer, ...plan.actions], {
+              resultGuard: "resultGuard" in plan ? plan.resultGuard : undefined,
               reconciled: reconcile(name, key, job, flag),
             }))
           )
@@ -208,7 +209,7 @@ export function delivery(storage: Storage, execution: Execution) {
           if ("pins" in plan && typeof plan.pins === "number")
             yield* observePins("release", plan.pins)
           if (!plan.continuation) yield* observeDelivery("complete", backlog - 1)
-          if (plan.hint) yield* storage.notify(plan.hint)
+          if ("hint" in plan && plan.hint) yield* storage.notify(plan.hint)
           if (plan.continuation) yield* storage.notify(plan.continuation)
           return true
         }),
@@ -258,6 +259,8 @@ export function delivery(storage: Storage, execution: Execution) {
               return undefined
             return "deferred" as const
           }
+          const kind = h.terminalKind
+          if (!kind) return yield* badWire("Forget", "RunResult")
           const collect = storage.ticket("collect", key, now, { stage: "invocation" })
           if (
             !(yield* commit(
@@ -267,11 +270,12 @@ export function delivery(storage: Storage, execution: Execution) {
                 storage.hreplace(h, { ...key, state: "forgotten" }, undefined, undefined, {
                   forget: now - settings.skewMs,
                 }),
-                e.RunResult.delete(key),
+                storage.deleteResult(key, kind),
                 storage.tdelete(job, candidate ? now : undefined),
                 e.DueWork.create(collect),
               ],
               {
+                resultGuard: { header: h, expected: kind },
                 reconciled: storage
                   .header("Forget", key)
                   .pipe(Effect.map((row) => Option.isSome(row) && row.value.state === "forgotten")),

@@ -1,5 +1,17 @@
 import { it } from "@effect/vitest"
-import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Schema,
+  SchemaGetter,
+} from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { TestClock } from "effect/testing"
 import { Activity, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
@@ -719,4 +731,120 @@ it.effect("settles a stored interrupt-only exit from the upstream durable queue 
       value: { _tag: "Complete", exit: { _tag: "Failure" } },
     })
   }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+})
+
+it.effect("pins finite queue consumer handler and codec services over driver services", () => {
+  class Backend extends Context.Service<Backend, string>()("workflow-test/QueueBackend") {}
+  const encoded = Schema.String.pipe(
+    Schema.decodeTo(Schema.String, {
+      decode: SchemaGetter.transformEffect((value: string) =>
+        Effect.map(Backend, (service) => `${service}:${value}`),
+      ),
+      encode: SchemaGetter.passthrough(),
+    }),
+  )
+  const jobs = DurableQueue.make({
+    name: "PinnedJobs",
+    payload: { value: encoded },
+    success: Schema.String,
+    idempotencyKey: ({ value }) => value,
+  })
+  const env = memory({ ...fast, routes: { Producer: route } })
+  const registered = Producer.toLayer(({ value }) => DurableQueue.process(jobs, { value })).pipe(
+    Layer.provide(Layer.succeed(Backend, "producer")),
+  )
+  const consume = DynamoWorkflow.queueConsumer(jobs, ({ value }) =>
+    Effect.map(Backend, (service) => `${service}/${value}`),
+  ).pipe(Layer.provide(Layer.succeed(Backend, "consumer")))
+  const live = Layer.merge(registered, consume).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Producer.execute({ value: "job" }, { discard: true })
+    yield* driver.drive(env.ticket("run", id))
+    yield* driver.drive(env.ticket("queue"))
+    yield* driver.drive(env.ticket("run", id))
+    expect(yield* Producer.execute({ value: "job" })).toBe("consumer/consumer:job")
+  }).pipe(Effect.provide(live, { local: true }), Effect.provideService(Backend, "ambient"))
+})
+
+it.effect("uses the registered claim-aware queue factory inside a workflow", () => {
+  const env = memory({ ...fast, routes: { Producer: route } })
+  const live = producer.pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Producer.execute({ value: "factory" }, { discard: true })
+    const ambient = PersistedQueue.PersistedQueueFactory.of({
+      make: () => Effect.die("ambient queue factory was used"),
+    })
+    expect(
+      yield* driver
+        .drive(env.ticket("run", id))
+        .pipe(Effect.provideService(PersistedQueue.PersistedQueueFactory, ambient)),
+    ).toBe("advanced")
+    expect(env.run(id).state?.S).toBe("parked")
+    expect(only(env.rows("QueueItem")).state?.S).toBe("pending")
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
+for (const next of ["replacement incarnation", "later failed delivery"] as const) {
+  it.effect(`cannot redrive a ${next} after a delayed transaction`, () => {
+    const env = memory(fast)
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const queue = yield* persisted("jobs", 1)
+      const failDelivery = () => queue.take(() => Effect.fail("failed")).pipe(Effect.flip)
+      yield* queue.offer(1, { id: "same" })
+      expect(yield* failDelivery()).toBe("failed")
+      const original = only(env.rows("QueueItem"))
+      const planned = yield* Deferred.make<void>()
+      const send = yield* Deferred.make<void>()
+      env.faults.beforeWrite = (items) => {
+        if (!items.some((row) => entity(row) === "Wf1QueueSequence")) return Effect.void
+        env.faults.beforeWrite = undefined
+        return Deferred.succeed(planned, undefined).pipe(Effect.andThen(Deferred.await(send)))
+      }
+      const delayed = yield* driver.redrive("jobs", "same").pipe(Effect.forkScoped)
+      yield* Deferred.await(planned)
+      if (next === "replacement incarnation") {
+        yield* queue.offer(2, { id: "same", deduplicate: "untilExecuted" })
+      } else {
+        expect(yield* driver.redrive("jobs", "same")).toBe("reopened")
+      }
+      expect(yield* failDelivery()).toBe("failed")
+      const successor = only(env.rows("QueueItem"))
+      expect(successor.incarnation?.S === original.incarnation?.S).toBe(
+        next === "later failed delivery",
+      )
+      expect(successor.state?.S).toBe("failed")
+      yield* Deferred.succeed(send, undefined)
+      yield* TestClock.adjust(100)
+      expect(yield* Fiber.join(delayed)).toBe("ineligible")
+      expect(only(env.rows("QueueItem"))).toEqual(successor)
+    }).pipe(Effect.scoped, Effect.provide(env.backend, { local: true }))
+  })
+}
+
+it.effect("redrives the selected failure after an unrelated tail sequence changes", () => {
+  const env = memory(fast)
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const queue = yield* persisted("jobs", 1)
+    yield* queue.offer(1, { id: "same" })
+    yield* queue.take(() => Effect.fail("failed")).pipe(Effect.flip)
+    const planned = yield* Deferred.make<void>()
+    const send = yield* Deferred.make<void>()
+    env.faults.beforeWrite = (items) => {
+      if (!items.some((row) => entity(row) === "Wf1QueueSequence")) return Effect.void
+      env.faults.beforeWrite = undefined
+      return Deferred.succeed(planned, undefined).pipe(Effect.andThen(Deferred.await(send)))
+    }
+    const delayed = yield* driver.redrive("jobs", "same").pipe(Effect.forkScoped)
+    yield* Deferred.await(planned)
+    yield* queue.offer(2, { id: "ahead" })
+    yield* Deferred.succeed(send, undefined)
+    yield* TestClock.adjust(100)
+    expect(yield* Fiber.join(delayed)).toBe("reopened")
+    expect(yield* queue.take((value) => Effect.succeed(value))).toBe(2)
+    expect(yield* queue.take((value) => Effect.succeed(value))).toBe(1)
+  }).pipe(Effect.scoped, Effect.provide(env.backend, { local: true }))
 })

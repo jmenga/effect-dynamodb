@@ -15,6 +15,7 @@ import {
   requestStop,
   retireFlights,
   type Stop,
+  workerRuntimeContext,
 } from "./Live.js"
 import { jsonValue, type Registrations } from "./Registration.js"
 import type { Results } from "./Results.js"
@@ -24,6 +25,7 @@ import {
   leaseRemaining,
   observeMillis,
   operation,
+  SnapshotBudget,
   type Storage,
   sampleTime,
   signalMetrics,
@@ -118,6 +120,13 @@ export function supervisor(
     const withdraw = () => requestStop(run, { kind: "handoff" })
     registration.withdraw.add(withdraw)
 
+    const snapshotBudget = Effect.gen(function* () {
+      if (!owner.open || !run.accepting) return 0
+      return Math.min(
+        leaseRemaining(owner, yield* sampleTime, settings.skewMs),
+        (yield* available) - settings.handoffReserveMs,
+      )
+    })
     const monitor = (effect: Effect.Effect<void, DriverError>) =>
       effect.pipe(
         Effect.catch((error) =>
@@ -130,7 +139,8 @@ export function supervisor(
             ),
           ),
         ),
-        Effect.updateContext<never, never>(ConsumedCapacity.detachContext),
+        Effect.updateContext<never, never>((context) => ConsumedCapacity.detachContext(context)),
+        Effect.provideService(SnapshotBudget, snapshotBudget),
       )
 
     const watchdog = Effect.gen(function* () {
@@ -249,12 +259,13 @@ export function supervisor(
       return { kind: "result", result } as const
     }).pipe(
       Effect.provideService(Activation, run),
+      Effect.provideService(SnapshotBudget, snapshotBudget),
       Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
       Effect.provideService(DurableClock.InMemoryThreshold, Duration.zero),
       // Supplied by the assembly function below. This value is also captured
       // in the registered handler's context.
       Effect.provideService(WorkflowEngine.WorkflowEngine, engine!),
-      Effect.updateContext<never, never>(ConsumedCapacity.detachContext),
+      Effect.updateContext<never, never>((context) => workerRuntimeContext(context)),
     )
 
     const supervise = Effect.uninterruptibleMask((restore) =>

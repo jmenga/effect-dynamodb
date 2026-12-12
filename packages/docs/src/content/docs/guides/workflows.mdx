@@ -39,7 +39,9 @@ const backend = (tableName: string, database = client) =>
 
 ## Define and register
 
-The workflow's idempotency key determines its execution ID. The first accepted start fixes the payload and handler revision. Register each supported revision during rollout and drain old work before removing its handler. Change the revision when replay branches, activity or timer names, retry policy, or codecs change. Keep callback and result codecs compatible for clients of the same public workflow name.
+The workflow's idempotency key determines its execution ID. The first accepted start fixes the payload and handler revision. Change the revision when replay branches, activity or timer names, retry policy, or codecs change. Register each supported revision during rollout. Keep historical result codecs registered on processes that poll or join those executions for the entire result-retention horizon, even after the old work drains. When retention is disabled, those results can be read indefinitely. Keep callback and result codecs compatible for clients of the same public workflow name.
+
+Workflow handlers and their codecs use application services from their revision's registration layer. Finite queue consumers use services from their own registration layer. The driver's clock and tracing and logging context remain live during execution, and the backend supplies the active workflow and queue claim machinery.
 
 ```typescript region="workflow" example="guide-workflow.ts"
 const Import = Workflow.make("Import", {
@@ -340,7 +342,7 @@ A workflow calls `DurableQueue.process` and suspends until the queue handler com
 
 An interrupt-only exit from a finite handler releases the item for retry without spending an attempt. Effect’s long-running `DurableQueue.makeWorker` can commit that exit to the deferred and acknowledge the item. A workflow reading an interrupt-only deferred exit receives a catchable defect.
 
-Attempts can be exhausted before a deferred is completed. Inspect failures and explicitly call `driver.redrive(queueName, itemId)` to reopen a failed item at the tail. Use `PersistedQueue.PersistedQueueStore.cleanup` to clean settled items according to your retention policy. Workflow-owned deduplication evidence is protected while the source execution is retained.
+Attempts can be exhausted before a deferred is completed. Inspect failures and explicitly call `driver.redrive(queueName, itemId)` to reopen the failure observed by that call at the tail. If a replacement or later delivery fails while redrive is in progress, the original call returns `ineligible`. Use `PersistedQueue.PersistedQueueStore.cleanup` to clean settled items according to your retention policy. Workflow-owned deduplication evidence is protected while the source execution is retained.
 
 ## Operating limits
 
@@ -348,7 +350,7 @@ Attempts can be exhausted before a deferred is completed. Inspect failures and e
 - One hot execution, a heavily shared child's pin count, or one queue's sequence can contend. Distinct workflows can form dependency cycles. A finite Lambda slice cannot finish arbitrarily long uninterruptible work.
 - A queue checkpoint write that outlasts the settlement reserve can make a batch adapter report an already settled message as failed. The redelivery finds the item settled and returns `stale`, so the handler does not run again, but expect an occasional redundant batch retry when the reserve is tight or checkpoint writes are slow.
 - DynamoDB item and transaction limits apply. Optional `DynamoWorkflow.makeStore({ external: { threshold: 65_536 } })` requires a versioned BlobStore such as the S3 layer from `effect-dynamodb/blob/s3`. Use its BlobGc integration. Align pointer-capable readers, bucket, and keys across the fleet before enabling offload. Blob availability is required to hydrate offloaded data. A hydration failure during replay leaves the execution recoverable for a later activation. Configure `store.layer({ routes, payloadLimits })` to set maximum UTF-8 bytes of each JSON wire payload before packing or upload. With offload enabled, `invocation`, `result`, and `activity` default to 1 MiB each, and `deferred` and `queue` default to 256 KiB each. Inline-only stores apply configured limits and defer DynamoDB item-size enforcement to the service. Choose positive integer byte limits based on request memory, latency, and cost. Refusals report `WorkflowPayloadTooLarge`. An oversized owner activity or result write parks the execution for repair or explicit resume.
-- Optional `retentionMs` enables collection after delivery and pin release. A forgotten execution ID cannot be reused. Forgotten markers and callbacks for IDs that never start consume permanent storage. Application-managed names, counters, and absolute deadlines are bounded.
+- Optional `retentionMs` enables collection after delivery and pin release. An unsupported result wire version blocks transitions that would replace or remove its row and reports `WorkflowWireError`. A forgotten execution ID cannot be reused. Forgotten markers and callbacks for IDs that never start consume permanent storage. Application-managed names, counters, and absolute deadlines are bounded.
 
 Enforce HTTP body and per-principal rate limits at callback ingress. Set per-tenant quotas for admissions, handler fan-out, concurrent queue work, and outstanding early callbacks. Alarm on callback volume, combined queue backlog and oldest due age. Restrict who can write to the hint queue and use a recurring sweep to maintain recovery independently of hint delivery.
 

@@ -9719,7 +9719,9 @@ counted.
 ## 17. Workflow Engine (@effect-dynamodb/workflow)
 
 The sibling package in #295 implements Effect 4.2.0’s `WorkflowEngine.Encoded` and
-`PersistedQueueStore` over public ORM operations. Admission pins the handler revision.
+`PersistedQueueStore` over public ORM operations. Admission pins the handler revision and
+its registration supplies the application services. Retain each revision’s codecs for the full
+result-retention horizon. Result transitions preserve unsupported wire versions.
 Every live owner has an epoch and a durable recovery ticket. Publishing an outcome and
 creating its paged link-delivery obligations is one transaction. A recurring driver
 can recover work after all processes stop. Replay-time infrastructure failures leave

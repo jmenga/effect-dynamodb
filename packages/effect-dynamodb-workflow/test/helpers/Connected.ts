@@ -45,6 +45,11 @@ export function fixture<B>(store: DynamoWorkflow.Backend<B>, options: Options) {
     }).pipe(Effect.provide(access))
     const faults: {
       hook?: Parameters<typeof intercept>[1] | undefined
+      beforeSnapshot?:
+        | ((
+            input: Parameters<DynamoClient["Service"]["transactGetItems"]>[0],
+          ) => Effect.Effect<void, import("effect-dynamodb").DynamoClientError>)
+        | undefined
       readonly commits: Request[]
       readonly refused: Request[]
     } = {
@@ -54,6 +59,10 @@ export function fixture<B>(store: DynamoWorkflow.Backend<B>, options: Options) {
     const client = intercept(
       DynamoClient.of({
         ...raw,
+        transactGetItems: (input) =>
+          Effect.suspend(() => faults.beforeSnapshot?.(input) ?? Effect.void).pipe(
+            Effect.andThen(raw.transactGetItems(input)),
+          ),
         transactWriteItems: (input) =>
           raw.transactWriteItems(input).pipe(
             Effect.tapError(() =>

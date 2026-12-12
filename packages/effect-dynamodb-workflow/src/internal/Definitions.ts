@@ -33,7 +33,7 @@ const execution = Schema.Struct({
 const result = Schema.Struct({
   ...x,
   wire: integer,
-  kind: Schema.Literals(["suspended", "complete", "fault", "interruptedHard"]),
+  kind: text,
   data: Schema.Unknown,
 })
 const deferred = Schema.Struct({

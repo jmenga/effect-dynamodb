@@ -1,4 +1,8 @@
-import type { AttributeValue, TransactWriteItemsCommandInput } from "@aws-sdk/client-dynamodb"
+import {
+  type AttributeValue,
+  TransactionCanceledException,
+  type TransactWriteItemsCommandInput,
+} from "@aws-sdk/client-dynamodb"
 import { Config, ConfigProvider, Data, Effect, Layer } from "effect"
 import { DynamoClient, type DynamoClientError, DynamoError } from "effect-dynamodb"
 
@@ -63,6 +67,16 @@ export function intercept(raw: DynamoClient["Service"], hook: Hook) {
       ),
   })
 }
+
+export const cancelledRead = (...codes: string[]) =>
+  new DynamoError({
+    operation: "TransactGetItems",
+    cause: new TransactionCanceledException({
+      $metadata: { httpStatusCode: 400 },
+      message: "Transaction cancelled",
+      CancellationReasons: codes.map((Code) => ({ Code })),
+    }),
+  })
 
 export class LostReply extends Data.TaggedError("LostReply") {}
 export const lostReply = () =>

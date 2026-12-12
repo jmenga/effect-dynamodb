@@ -5,8 +5,8 @@ import type { DriverError } from "../Errors.js"
 import { WorkflowStorageError } from "../Errors.js"
 import { WorkflowDriver } from "../WorkflowDriver.js"
 import { bridgeOf } from "./DriverBridge.js"
-import { cleanWorkerContext } from "./Live.js"
-import { type FiniteTake, isEmpty } from "./QueueStore.js"
+import { cleanWorkerContext, workerRuntimeContext } from "./Live.js"
+import { FiniteTake, isEmpty } from "./QueueStore.js"
 import { digestTarget } from "./Storage.js"
 
 type QueueCodecServices<P extends Schema.Top, S extends Schema.Top, E extends Schema.Top> =
@@ -84,7 +84,10 @@ export function queueConsumer<P extends Schema.Top, S extends Schema.Top, E exte
         .pipe(
           Effect.as(true),
           Effect.updateContext((caller: Context.Context<FiniteTake>) =>
-            Context.merge(context, caller),
+            Context.merge(
+              context,
+              Context.merge(workerRuntimeContext(caller), Context.pick(FiniteTake)(caller)),
+            ),
           ),
           Effect.catchCause((cause) => {
             if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause as Cause.Cause<never>)

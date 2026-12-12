@@ -1,4 +1,16 @@
-import { Clock, Context, Data, Duration, Effect, Fiber, Metric, Option, Schedule } from "effect"
+import {
+  Clock,
+  Context,
+  Data,
+  Duration,
+  Effect,
+  Fiber,
+  Metric,
+  Option,
+  Random,
+  Result,
+  Schedule,
+} from "effect"
 import {
   ConsumedCapacity,
   DynamoClient,
@@ -6,6 +18,7 @@ import {
   Expression,
   type TableConfig,
   Transaction,
+  TransactionCancelled,
   type TypedClient,
 } from "effect-dynamodb"
 import {
@@ -21,6 +34,7 @@ import type { Hint } from "../WorkflowDriver.js"
 import type { ActiveHeader, definitions, Header, Ticket } from "./Definitions.js"
 import {
   checkedInt,
+  keyOf,
   maintenanceLane,
   runLane,
   type Settings,
@@ -28,6 +42,7 @@ import {
   type TicketKind,
   uuid,
   type WorkKind,
+  wire,
   workId,
 } from "./Protocol.js"
 import { badWire, requireWire } from "./Wire.js"
@@ -205,6 +220,33 @@ function isConflict(error: unknown) {
   }
 }
 
+const transientReadReasons = new Set([
+  "TransactionConflict",
+  "ProvisionedThroughputExceeded",
+  "ThrottlingError",
+])
+
+function isTransientReadConflict(error: unknown) {
+  if (error instanceof TransactionCancelled) {
+    const reasons = error.reasons.flatMap(({ code }) => (code && code !== "None" ? [code] : []))
+    return reasons.length > 0 && reasons.every((code) => transientReadReasons.has(code))
+  }
+  const cause = nestedCause(error)
+  return (
+    error instanceof DynamoError &&
+    typeof cause === "object" &&
+    cause !== null &&
+    "name" in cause &&
+    (cause.name === "TransactionConflictException" ||
+      cause.name === "TransactionInProgressException")
+  )
+}
+
+export const SnapshotBudget = Context.Reference<Effect.Effect<number> | undefined>(
+  "@effect-dynamodb/workflow/SnapshotBudget",
+  { defaultValue: () => undefined },
+)
+
 function nestedCause(error: unknown) {
   return typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined
 }
@@ -250,7 +292,7 @@ const storageError = Effect.fnUntraced(function* (
     tag === "DynamoError" ||
     tag === "ThrottlingError" ||
     tag === "InternalServerError" ||
-    tag === "TransactionCancelled" ||
+    (tag === "TransactionCancelled" && (write || isTransientReadConflict(cause))) ||
     tag === "BlobStoreError"
   const uncertain = write && (tag === "DynamoError" || tag === "InternalServerError")
   const error = new WorkflowStorageError({
@@ -321,8 +363,55 @@ export const bindStorage: (
     Effect.Success<ReturnType<typeof Transaction.transactGet<T>>>,
     WorkflowStorageError
   > {
-    return read(name, key, Transaction.transactGet(items).pipe(Effect.provide(context)))
+    const get = Transaction.transactGet(items).pipe(Effect.provide(context))
+    return read(
+      name,
+      key,
+      Effect.gen(function* () {
+        const budget = yield* SnapshotBudget
+        for (let attempt = 0; ; attempt++) {
+          const result = yield* Effect.result(get)
+          if (Result.isSuccess(result)) return result.success
+          const error = result.failure
+          if (attempt === 4 || !isTransientReadConflict(error)) return yield* Effect.fail(error)
+
+          const delay = (yield* Random.nextBetween(10, 20)) * 2 ** attempt
+          if (budget && (yield* budget) <= delay) return yield* Effect.fail(error)
+          yield* Effect.sleep(delay)
+          if (budget && (yield* budget) <= 0) return yield* Effect.fail(error)
+          yield* signalMetrics(name, "snapshot-retry")
+        }
+      }),
+    )
   }
+
+  const checkResultGuard = Effect.fnUntraced(function* (
+    name: string,
+    { header, expected }: ResultGuard,
+  ) {
+    // Only inspect metadata. An older process may be unable to unpack the
+    // result itself. If a concurrent transition changed H, replan normally.
+    const { items } = yield* read(
+      name,
+      target(header),
+      entities.RunResult.primary(keyOf(header.workflowName, header.executionId))
+        .consistentRead()
+        .select((row) => [row.wire, row.kind] as const)
+        .limit(1)
+        .fetch(),
+    )
+    const [current] = yield* snapshot(name, target(header), entities.Execution.get(header))
+    if (current?.revision !== header.revision) return
+    const result = items[0]
+    if (result) {
+      const version = typeof result.wire === "number" ? result.wire : undefined
+      yield* requireWire(version, "RunResult")
+    }
+    if (result?.kind !== expected) return yield* badWire(name, "RunResult")
+  })
+
+  const deleteResult = (key: ExecutionKey, kind: ResultKind) =>
+    entities.RunResult.delete(key).condition({ wire, kind })
 
   function commit(
     name: string,
@@ -398,6 +487,7 @@ export const bindStorage: (
                 return yield* error.cause.deadline
               if (isConflict(error)) {
                 yield* signalMetrics(name, "conflict")
+                if (options?.resultGuard) yield* checkResultGuard(name, options.resultGuard)
                 return false
               }
               const payload = options?.payload
@@ -553,6 +643,7 @@ export const bindStorage: (
     entities,
     read,
     snapshot,
+    deleteResult,
     commit,
     header,
     hcheck,
@@ -581,6 +672,7 @@ export type Storage = {
     Effect.Success<ReturnType<typeof Transaction.transactGet<T>>>,
     WorkflowStorageError
   >
+  readonly deleteResult: (key: ExecutionKey, kind: ResultKind) => Write
   readonly commit: (
     name: string,
     key: string,
@@ -612,7 +704,15 @@ export type Storage = {
   readonly settings: Settings
 }
 
+type ResultKind = "suspended" | NonNullable<Header["terminalKind"]>
+
+export type ResultGuard = {
+  readonly header: Header
+  readonly expected: ResultKind | undefined
+}
+
 type CommitOptions = {
+  readonly resultGuard?: ResultGuard | undefined
   readonly payload?: PayloadField
   readonly reconciled?: Effect.Effect<boolean, DriverError>
   readonly requireBudget?: Effect.Effect<void, WorkflowDeadline> | undefined
