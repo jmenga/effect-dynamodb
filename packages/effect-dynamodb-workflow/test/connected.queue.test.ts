@@ -9,6 +9,12 @@ import { describeConnected, fixture, until } from "./helpers/Connected.js"
 import { layout, lostReply, puts, timings } from "./helpers/ConnectedClient.js"
 import { frozenAt } from "./helpers/ControlledClock.js"
 import { worker } from "./helpers/Processes.js"
+import {
+  History,
+  historyHandler,
+  populateHistory,
+  protectedCount,
+} from "./helpers/ProtectedQueue.js"
 import { handler, Job, Jobs, routes } from "./helpers/WorkerWorkflows.js"
 
 const store = DynamoWorkflow.makeStore(layout)
@@ -22,6 +28,43 @@ const persisted = (maxAttempts = 2) =>
   PersistedQueue.make({ name: "raw", schema: Schema.NumberFromString, maxAttempts })
 
 describeConnected("Persisted queue on DynamoDB", () => {
+  it.live(
+    "limits cleanup of retained workflow-owned queue entries and reaches an eligible tail",
+    () =>
+      Effect.gen(function* () {
+        const env = yield* fixture(DynamoWorkflow.makeStore({ shards: 1, slices: 1 }), {
+          ...timings,
+          routes: { History: routes.Job },
+        })
+        const live = historyHandler().pipe(Layer.provideMerge(env.backend()))
+        yield* Effect.gen(function* () {
+          yield* populateHistory((id) => env.run(History._tag, id), Effect.sleep(1))
+          const settled = (yield* env.rows("DueWork")).filter(
+            (row) => row.kind?.S === "queueCompleted",
+          )
+          expect(settled).toHaveLength(protectedCount + 1)
+          yield* until(
+            env.raw.query({
+              TableName: env.name,
+              IndexName: "workflowDue",
+              KeyConditionExpression: "duePk = :pk",
+              ExpressionAttributeValues: { ":pk": settled[0]!.duePk! },
+            }),
+            (page) => page.Count === protectedCount + 1,
+          )
+          yield* Effect.sleep(timings.skewMs + 1)
+          const raw = yield* PersistedQueue.PersistedQueueStore
+          const ttl = { timeToLive: Duration.zero, failedTimeToLive: undefined }
+          yield* raw.cleanup(ttl)
+          expect(yield* env.rows("QueueItem")).toHaveLength(protectedCount + 1)
+          yield* raw.cleanup(ttl)
+          const remaining = yield* env.rows("QueueItem")
+          expect(remaining).toHaveLength(protectedCount)
+          expect(remaining.every((row) => row.itemId?.S !== "tail")).toBe(true)
+        }).pipe(Effect.provide(live, { local: true }))
+      }).pipe(Effect.scoped),
+  )
+
   it.live(
     "kills the upstream worker between deferred completion and ack, reconciling a lost successor ack",
     () =>

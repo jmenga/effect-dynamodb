@@ -105,6 +105,37 @@ it.effect("bounds work by reserve and scopes the worker loop so it stops on inte
   }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
 })
 
+it.effect("backs off idle recurring sweeps to the configured ceiling and resets on work", () => {
+  const env = memory({ ...config, routes: { Task: route } })
+  const live = Task.toLayer(({ id }) => Effect.succeed(id)).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const options = { intervalMs: 10, maxIdleIntervalMs: 40, maxPages: 7 }
+    yield* driver.run(options).pipe(Effect.forkScoped)
+    const idleDelay = yield* TestClock.testClockWith((clock) =>
+      Effect.succeed(
+        Effect.gen(function* () {
+          while (true) {
+            const { timestamp, sleeps } = clock.stateUnsafe()
+            const delay = (sleeps[0]?.[0] ?? Infinity) - timestamp
+            if (sleeps.length === 1 && delay <= 40) return delay
+            yield* Effect.sleep(1)
+          }
+        }).pipe(Effect.timeout(2000), TestClock.withLive),
+      ),
+    )
+    for (const expected of [10, 20, 40, 40]) {
+      expect(yield* idleDelay).toBe(expected)
+      yield* TestClock.adjust(expected)
+    }
+    expect(yield* idleDelay).toBe(40)
+    const id = yield* Task.execute({ id: "reset-idle" }, { discard: true })
+    yield* TestClock.adjust(40)
+    expect(yield* idleDelay).toBe(10)
+    expect(env.run(id).state?.S).toBe("terminal")
+  }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+})
+
 it.effect(
   "persists a page before driving it and resumes its buffer on the next cold rotation",
   () => {
@@ -200,9 +231,14 @@ it.effect("resets a rejected durable cursor and revisits the lane on wrap", () =
   return Effect.gen(function* () {
     const driver = yield* WorkflowDriver
     const pass = () => driver.sweep({ maxPages: 1, maxClaims: 1, pageSize: 1 })
-    for (let i = 0; i < 7; i++) yield* pass()
+    const first = yield* Task.execute({ id: "earlier" }, { discard: true })
+    yield* TestClock.adjust(1)
     const id = yield* Task.execute({ id: "reset" }, { discard: true })
+    for (let i = 0; i < 7; i++) yield* pass()
+    expect(env.run(first).state?.S).toBe("terminal")
+    expect(env.run(id).state?.S).toBe("ready")
     const cursor = env.rows("SweepCursor").find((row) => row.lane?.S?.startsWith("run."))!
+    expect(cursor.position?.S).toBeTruthy()
     const key = keyText(cursor.pk!.S!, cursor.sk!.S!)
     env.table.items.set(key, { ...cursor, cutoff: { N: "0" }, position: { S: "!invalid!" } })
     for (let i = 0; i < 7; i++) {

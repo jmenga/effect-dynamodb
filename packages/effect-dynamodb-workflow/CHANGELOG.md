@@ -14,3 +14,6 @@
 - Bind redrive to its first observed queue failure. Protect replacement incarnations and later failed deliveries.
 - Use registration-layer application services for workflow handlers, codecs and finite queue consumers, with the worker’s live clock and telemetry context.
 - Preserve unsupported result wire versions during wake, cancellation, settlement and retention. Keep historical codecs registered throughout result retention.
+- Distribute work independently across logical slices and physical shards. The layout check rejects the prerelease FNV slice hash. Use a fresh table when upgrading from that build.
+- Reduce sweep requests by reserving slot groups and only saving cursor progress needed for recovery. Recurring sweeps back off when idle with a configurable `maxIdleIntervalMs`.
+- Report deadline handoffs that replay cached activity evidence without starting a fresh activity. Bound queue cleanup to one page per eligible state and slice per call, with continuation across calls on the same backend.

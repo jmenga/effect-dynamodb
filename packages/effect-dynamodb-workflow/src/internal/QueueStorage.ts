@@ -1,4 +1,4 @@
-import { Array, Duration, Effect, Fiber, Option } from "effect"
+import { Array, Duration, Effect, Fiber, Option, Semaphore } from "effect"
 import type { PersistedQueue } from "effect/persistence"
 import { Expression, Transaction } from "effect-dynamodb"
 import type { DriverError, WorkflowDeadline } from "../Errors.js"
@@ -857,35 +857,52 @@ export function queueStorage(
     )
   })
 
-  const cleanup = Effect.fnUntraced(function* (options: Parameters<QueueStore["cleanup"]>[0]) {
-    const now = yield* wallMillis
-    const lanes = [
-      ["queueCompleted", options.timeToLive],
-      ["queueFailed", options.failedTimeToLive],
-    ] as const
-    for (const [kind, ttl] of lanes) {
-      if (!ttl || !Duration.isFinite(ttl)) continue
-      const cutoff = now - settings.skewMs - Math.ceil(Duration.toMillis(ttl))
-      if (cutoff < 0) continue
-      const lane = cleanupLane(kind)
-      for (let slice = 0; slice < slices; slice++) {
-        let position: string | undefined
-        do {
-          let query = e.DueWork.byDue({ lane, slice })
-            .where((t, op) => op.lte(t.due, cutoff))
-            .limit(32)
-            .concurrency(2)
-          if (position) query = query.startFrom(position)
-          const page = yield* storage.read("QueueCleanup", lane, query.fetch())
-          for (const ticket of page.items) yield* cleanupCandidate(ticket, cutoff)
-          const next = Option.getOrUndefined(page.cursor)
-          if (next !== undefined && next === position)
-            return yield* badWire("QueueCleanup", "DueWork")
-          position = next
-        } while (position !== undefined)
-      }
-    }
-  })
+  // Keep one continuation per slot for repeated cleanup on this backend.
+  // Cold starts revisit the oldest entries. All deletes still use their
+  // original authority checks, even when two backends overlap.
+  const cleanupTurns = new Map<
+    string,
+    { readonly ttlMs: number; readonly cutoff: number; readonly position: string }
+  >()
+  const cleanupLock = Semaphore.makeUnsafe(1)
+  const cleanup = (options: Parameters<QueueStore["cleanup"]>[0]) =>
+    cleanupLock.withPermit(
+      Effect.gen(function* () {
+        const now = yield* wallMillis
+        const lanes = [
+          ["queueCompleted", options.timeToLive],
+          ["queueFailed", options.failedTimeToLive],
+        ] as const
+        for (const [kind, ttl] of lanes) {
+          if (!ttl || !Duration.isFinite(ttl)) continue
+          const ttlMs = Math.ceil(Duration.toMillis(ttl))
+          const eligible = now - settings.skewMs - ttlMs
+          if (eligible < 0) continue
+          const lane = cleanupLane(kind)
+          for (let slice = 0; slice < slices; slice++) {
+            const slot = `${lane}:${slice}`
+            const saved = cleanupTurns.get(slot)
+            const compatible = saved?.ttlMs === ttlMs && saved.cutoff <= eligible
+            const cutoff = compatible ? saved.cutoff : eligible
+            const position = compatible ? saved.position : undefined
+            if (!compatible) cleanupTurns.delete(slot)
+
+            let query = e.DueWork.byDue({ lane, slice })
+              .where((t, op) => op.lte(t.due, cutoff))
+              .limit(32)
+              .concurrency(2)
+            if (position) query = query.startFrom(position)
+            const page = yield* storage.read("QueueCleanup", lane, query.fetch())
+            for (const ticket of page.items) yield* cleanupCandidate(ticket, cutoff)
+            const next = Option.getOrUndefined(page.cursor)
+            if (next === undefined || next === position) cleanupTurns.delete(slot)
+            else cleanupTurns.set(slot, { ttlMs, cutoff, position: next })
+            if (next !== undefined && next === position)
+              return yield* badWire("QueueCleanup", "DueWork")
+          }
+        }
+      }),
+    )
 
   return {
     offer,

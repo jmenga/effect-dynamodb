@@ -9728,6 +9728,12 @@ can recover work after all processes stop. Replay-time infrastructure failures l
 the recovery ticket in place. Once cooperative cancellation is delivered, body replay
 can use stored evidence and reconstruct finalizers. Generic queue takes require an
 independent consumer. Use `DurableQueue.process` for workflow-owned work.
+Logical slices use MurmurHash3 separately from the ORM's physical shard hash.
+The layout check refuses the prerelease FNV slice layout. Sweep workers reserve
+groups of slots with a shared turn, and the recurring loop backs off on empty passes.
+Every activation must fit the full replay prefix and its next step. Queue cleanup
+walks bounded pages and retains workflow-owned queue evidence until the source
+is forgotten.
 The request plans, wire formats, limits
 and connected conformance suite are specified in [Workflow engine](docs/designs/workflow-engine.md).
 

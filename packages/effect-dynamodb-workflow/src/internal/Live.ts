@@ -42,7 +42,8 @@ type Flight = {
 }
 
 export type Stop =
-  | { readonly kind: "handoff" | "revoked" }
+  | { readonly kind: "handoff"; readonly reason: "deadline" | "withdrawal" }
+  | { readonly kind: "revoked" }
   | { readonly kind: "problem"; readonly error: DriverError }
   | { readonly kind: "block"; readonly error: WorkflowPayloadTooLarge }
 
@@ -58,6 +59,7 @@ export type LiveRun = {
   readonly flights: Map<string, Flight>
   readonly interruptedAdmissions: Set<string>
   bodyFiber?: number | undefined
+  activityProgress: "none" | "replayed" | "fresh"
   accepting: boolean
   closing: boolean
 }
@@ -198,6 +200,7 @@ export function makeLive(owner: Owner, instance: Instance): LiveRun {
     writing: new Set(),
     flights: new Map(),
     interruptedAdmissions: new Set(),
+    activityProgress: "none",
     accepting: true,
     closing: false,
   }
@@ -329,6 +332,7 @@ export function runActivity(
       const source = (yield* currentSource)!
       const { h, cached } = yield* execution.readActivity(source, activity.name, attempt)
       if (cached) {
+        if (run.activityProgress === "none") run.activityProgress = "replayed"
         yield* signalMetrics("Activity", "replay")
         yield* Effect.annotateCurrentSpan({ attempt })
         return new Workflow.Complete({
@@ -370,12 +374,14 @@ export function runActivity(
                 attempt,
               )
               if (cached) {
+                if (run.activityProgress === "none") run.activityProgress = "replayed"
                 yield* signalMetrics("Activity", "replay")
                 return new Workflow.Complete({
                   exit: yield* decodeExit(cached.exit, "ActivityExit", { die: defectCodec }),
                 })
               }
               if (h.cancel !== "none" && !source.closing) return new Workflow.Suspended({})
+              run.activityProgress = "fresh"
               // Activity.execute keeps Effect's interruption retry. Encode only
               // its returned success or typed failure at a separate boundary.
               const executable = activity as Activity.Activity<Schema.Top, Schema.Top, never>

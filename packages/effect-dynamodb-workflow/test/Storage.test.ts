@@ -243,6 +243,24 @@ it.effect(
   },
 )
 
+it.effect("refuses the prerelease FNV slice layout without rewriting it", () => {
+  const env = memory({ ...config, routes: {} })
+  return Effect.gen(function* () {
+    yield* Effect.provide(WorkflowDriver, env.backend, { local: true })
+    const stored = env.rows("Layout")[0]!
+    const old = { ...stored, sliceHash: { S: "fnv1a32" } }
+    env.table.seed("workflow", old)
+    const result = yield* Effect.provide(WorkflowDriver, env.backend, { local: true }).pipe(
+      Effect.result,
+    )
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "WorkflowConfigError", setting: "layout" },
+    })
+    expect(env.rows("Layout")).toEqual([old])
+  })
+})
+
 it.effect(
   "pins the physical layout and rejects a mismatched cold worker without rewriting it",
   () => {

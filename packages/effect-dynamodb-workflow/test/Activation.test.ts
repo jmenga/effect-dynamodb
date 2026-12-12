@@ -7,6 +7,13 @@ import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { WorkflowDriver } from "../src/index.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
+import {
+  expectReplayHandoffs,
+  Replay,
+  replayHandler,
+  secondActivityRead,
+  wakeReplay,
+} from "./helpers/ReplayCeiling.js"
 
 const Task = Workflow.make("Task", {
   payload: { id: Schema.String },
@@ -20,6 +27,38 @@ const complete = (id: string, value: string) =>
     token: DurableDeferred.tokenFromExecutionId(done, { workflow: Task, executionId: id }),
     exit: Exit.succeed(value),
   })
+
+it.effect(
+  "reports repeated timed handoffs that replay cached activities without reaching fresh work",
+  () => {
+    const env = memory({ ...config, routes: { ReplayCeiling: route } })
+    const live = replayHandler().pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Replay.execute({ id: "prefix" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(env.run(id).state?.S).toBe("parked")
+      yield* wakeReplay(id)
+      for (let step = 0; step < 2; step++) {
+        const replaying = yield* Deferred.make<void>()
+        env.faults.beforeSnapshot = (input) =>
+          secondActivityRead(input)
+            ? Deferred.succeed(replaying, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.void
+        const activation = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+        yield* Deferred.await(replaying)
+        yield* TestClock.adjust(config.activationSliceMs - config.handoffReserveMs)
+        expect(yield* Fiber.join(activation)).toBe("yielded")
+        expect(env.rows("ActivityExit")).toHaveLength(2)
+      }
+      yield* expectReplayHandoffs(2)
+      env.faults.beforeSnapshot = undefined
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(env.rows("ActivityExit")).toHaveLength(3)
+      expect(env.run(id).state?.S).toBe("terminal")
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  },
+)
 
 it.effect(
   "preempts a live body miss and replays the callback while abandoning unrecorded work",

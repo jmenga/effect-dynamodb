@@ -11,6 +11,8 @@ Create a dedicated table from `Table.definition(store.table)`. It uses string ke
 
 Use one writer region and the same shard and slice layout on every worker. Set `skewMs` to bound clock skew between any pair of writers and keep `renewMs + 2 * skewMs < leaseMs`. Configure invocation slices and handoff reserve for your runtime budget. When changing the skew setting, deploy readers that understand persisted queue deadlines first. New queue readers honor both the writer's persisted due time and their own safe cutoff. Set `WORKFLOW_TABLE_NAME` to the provisioned table for Lambda. The example uses dummy credentials when `DYNAMODB_ENDPOINT` points to Local. Set `AWS_REGION` for deployment and let the SDK use workload credentials.
 
+If you used a prerelease build that stored the `fnv1a32` slice hash, provision a fresh table for 1.49.0. The layout check rejects the prerelease hash.
+
 ```typescript region="bindings" example="guide-workflow.ts"
 const store = DynamoWorkflow.makeStore()
 const localClient = (endpoint: string) =>
@@ -146,6 +148,8 @@ const result = await worker.runPromise(
 ```
 
 A long-running process can instead fork the recurring driver in its worker scope. The driver and queue worker should be interrupted on shutdown and given time for handoff. Expired leases make abandoned work claimable again.
+
+`driver.run()` starts with a one-second delay between passes and doubles the delay on consecutive empty passes up to 30 seconds by default. Finding candidates resets the delay. Set `intervalMs` and `maxIdleIntervalMs` to fit your recovery target. Set them equal for a fixed interval. The backoff adds to the time needed to rotate through all slots. Lambda uses the schedule you provision. In a recording-table benchmark with two routes and the default four shards and four slices, one pass took 52 DynamoDB requests when empty, 63 with one due no-op workflow, and 449 when it drove 32 due no-op workflows.
 
 ```typescript region="worker" example="guide-workflow.ts"
 const runWorker = Effect.scoped(
@@ -344,9 +348,12 @@ An interrupt-only exit from a finite handler releases the item for retry without
 
 Attempts can be exhausted before a deferred is completed. Inspect failures and explicitly call `driver.redrive(queueName, itemId)` to reopen the failure observed by that call at the tail. If a replacement or later delivery fails while redrive is in progress, the original call returns `ineligible`. Use `PersistedQueue.PersistedQueueStore.cleanup` to clean settled items according to your retention policy. Workflow-owned deduplication evidence is protected while the source execution is retained.
 
+Cleanup visits up to 32 candidates per eligible settled state and slice per call. Reuse the same backend across calls to resume each walk. Protected history costs queue and source reads on each traversal. The upstream defaults make completed items eligible for checking after 30 days and retain failed items indefinitely. For workflow-owned items, deletion also requires a forgotten source execution. If the value is offloaded, its row holds the blob version until cleanup removes it. Use BlobGc to reclaim the version afterward.
+
 ## Operating limits
 
 - Recovery requires recurring sweeps, available DynamoDB, compatible registered handlers, and enough throughput to drain work. Timers have no hard latency SLA.
+- Every activation replays the handler from the start, including a two-item transactional read per cached activity. Set `activationSliceMs` to fit the full replay prefix, the next new step, claim and payload loading, and `handoffReserveMs` at representative tail latency. The default leaves at most 25 seconds before handoff. Heartbeats renew the lease within that slice, including on long-running workers. Repeated `Activate/replay-only-handoff` events indicate a deadline handoff after cached activity reads with no fresh activity started. Increase the slice within the host's budget or split long runs into bounded child workflows or successive executions with fresh IDs and explicit state.
 - One hot execution, a heavily shared child's pin count, or one queue's sequence can contend. Distinct workflows can form dependency cycles. A finite Lambda slice cannot finish arbitrarily long uninterruptible work.
 - A queue checkpoint write that outlasts the settlement reserve can make a batch adapter report an already settled message as failed. The redelivery finds the item settled and returns `stale`, so the handler does not run again, but expect an occasional redundant batch retry when the reserve is tight or checkpoint writes are slow.
 - DynamoDB item and transaction limits apply. Optional `DynamoWorkflow.makeStore({ external: { threshold: 65_536 } })` requires a versioned BlobStore such as the S3 layer from `effect-dynamodb/blob/s3`. Use its BlobGc integration. Align pointer-capable readers, bucket, and keys across the fleet before enabling offload. Blob availability is required to hydrate offloaded data. A hydration failure during replay leaves the execution recoverable for a later activation. Configure `store.layer({ routes, payloadLimits })` to set maximum UTF-8 bytes of each JSON wire payload before packing or upload. With offload enabled, `invocation`, `result`, and `activity` default to 1 MiB each, and `deferred` and `queue` default to 256 KiB each. Inline-only stores apply configured limits and defer DynamoDB item-size enforcement to the service. Choose positive integer byte limits based on request memory, latency, and cost. Refusals report `WorkflowPayloadTooLarge`. An oversized owner activity or result write parks the execution for repair or explicit resume.

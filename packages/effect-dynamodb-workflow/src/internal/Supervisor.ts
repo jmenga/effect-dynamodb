@@ -117,7 +117,7 @@ export function supervisor(
       requestStop(superseded, { kind: "revoked" })
     }
     local.set(id, run)
-    const withdraw = () => requestStop(run, { kind: "handoff" })
+    const withdraw = () => requestStop(run, { kind: "handoff", reason: "withdrawal" })
     registration.withdraw.add(withdraw)
 
     const snapshotBudget = Effect.gen(function* () {
@@ -155,7 +155,7 @@ export function supervisor(
           return
         }
         if (budget <= 0) {
-          requestStop(run, { kind: "handoff" })
+          requestStop(run, { kind: "handoff", reason: "deadline" })
           return
         }
         yield* Effect.sleep(Math.max(1, Math.min(leaseLeft, budget, settings.watchMs, 250)))
@@ -391,7 +391,14 @@ export function supervisor(
         case "revoked":
           return Effect.succeed("stale")
         case "handoff":
-          return execution.pause(owner, recovery).pipe(Effect.as("yielded"))
+          return execution.pause(owner, recovery).pipe(
+            Effect.andThen(() =>
+              event.reason === "deadline" && run.activityProgress === "replayed"
+                ? signalMetrics("Activate", "replay-only-handoff")
+                : Effect.void,
+            ),
+            Effect.as("yielded"),
+          )
         case "problem":
           return event.error._tag === "WorkflowOwnershipLost"
             ? Effect.succeed("stale")

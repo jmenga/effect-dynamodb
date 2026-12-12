@@ -353,7 +353,7 @@ export const driver = Effect.fnUntraced(function* (
     return Option.some(hint)
   })
 
-  const reserve = (group: string, ring: readonly Slot[]) =>
+  const reserve = (group: string, ring: readonly Slot[], width: number) =>
     operation(
       "SweepTurn",
       group,
@@ -362,19 +362,23 @@ export const driver = Effect.fnUntraced(function* (
         group,
         Effect.gen(function* () {
           const [previous] = yield* snapshot("SweepTurn", group, e.SweepTurn.get({ group }))
-          const offset = previous
-            ? ring.findIndex(
-                (slot) => slot.lane === previous.nextLane && slot.slice === previous.nextSlice,
-              )
-            : 0
-          const current = ring[Math.max(offset, 0)]!
-          const next = ring[(Math.max(offset, 0) + 1) % ring.length]!
+          const offset = Math.max(
+            previous
+              ? ring.findIndex(
+                  (slot) => slot.lane === previous.nextLane && slot.slice === previous.nextSlice,
+                )
+              : 0,
+            0,
+          )
+          const next = ring[(offset + width) % ring.length]!
           const value = { group, nextLane: next.lane, nextSlice: next.slice }
           const write = previous
             ? e.SweepTurn.put(value).condition({ revision: previous.revision })
             : e.SweepTurn.create(value)
-          // A lost reply can skip a slot. Reserve again on the next invocation.
-          return (yield* commit("SweepTurn", group, [write])) ? current : undefined
+          // An uncertain reply can skip this wave. Only visit a group after
+          // confirming its reservation. Skipped slots recur on wrap.
+          if (!(yield* commit("SweepTurn", group, [write]))) return undefined
+          return Array.from({ length: width }, (_, i) => ring[(offset + i) % ring.length]!)
         }),
       ),
     )
@@ -439,22 +443,34 @@ export const driver = Effect.fnUntraced(function* (
       "ascending",
     ])
     const base = { ...slot, fingerprint }
-    let current: CursorRow | undefined = yield* readCursor(slot)
-    if (current?.fingerprint !== fingerprint || current.cutoff === undefined) {
-      if (current && current.fingerprint !== fingerprint)
+    const seen = yield* readCursor(slot)
+    let progress = seen?.fingerprint === fingerprint && seen.cutoff !== undefined ? seen : undefined
+    const cutoff = progress?.cutoff ?? (yield* wallMillis)
+    const position = progress?.position
+    let buffer = progress?.buffer
+    let pageEnd = progress?.pageEnd
+    let offset = 0
+    if (buffer) {
+      const savedOffset = progress?.offset
+      if (
+        savedOffset === undefined ||
+        savedOffset > buffer.length ||
+        progress?.end !== (pageEnd === undefined)
+      ) {
         yield* signalMetrics("SweepCursor", "reset")
-      current = yield* putCursor(slot, current, { ...base, cutoff: yield* wallMillis })
-      if (!current) return 0
-    }
-    if (!current.buffer) {
-      const cutoff = current.cutoff
-      if (cutoff === undefined) return yield* badWire("Sweep", "SweepCursor")
+        yield* putCursor(slot, seen, base)
+        return
+      }
+      offset = savedOffset
+    } else {
+      const layoutChanged = seen !== undefined && seen.fingerprint !== fingerprint
+      if (layoutChanged) yield* signalMetrics("SweepCursor", "reset")
       let query = e.DueWork.byDue(slot)
         .where((t, op) => op.lte(t.due, cutoff))
         .select(["pk", "sk", "workId", "generation", "due"])
         .limit(size)
         .concurrency(2)
-      if (current.position) query = query.startFrom(current.position)
+      if (position) query = query.startFrom(position)
       const read = yield* within(
         "SweepPage",
         slot.lane,
@@ -466,14 +482,20 @@ export const driver = Effect.fnUntraced(function* (
           invalidCursor(error) ? Effect.succeed(Option.none()) : Effect.fail(error),
         ),
       )
-      const next = Option.isSome(read) ? Option.getOrUndefined(read.value.cursor) : undefined
-      if (Option.isNone(read) || (next !== undefined && next === current.position)) {
+      pageEnd = Option.isSome(read) ? Option.getOrUndefined(read.value.cursor) : undefined
+      if (Option.isNone(read) || (pageEnd !== undefined && pageEnd === position)) {
         yield* signalMetrics("SweepCursor", "reset")
-        yield* putCursor(slot, current, base)
-        return 0
+        if (seen) yield* putCursor(slot, seen, base)
+        return
+      }
+      if (read.value.items.length === 0) {
+        if (pageEnd !== undefined)
+          yield* putCursor(slot, seen, { ...base, cutoff, position: pageEnd })
+        else if (progress || layoutChanged) yield* putCursor(slot, seen, base)
+        return
       }
       const now = yield* wallMillis
-      const buffer = yield* Effect.forEach(read.value.items, (row) =>
+      buffer = yield* Effect.forEach(read.value.items, (row) =>
         Effect.gen(function* () {
           const candidate = yield* parseHint({
             v: 1,
@@ -493,18 +515,21 @@ export const driver = Effect.fnUntraced(function* (
           return { poison: yield* digestTarget(JSON.stringify([row.pk, row.sk]), "sweep-poison") }
         }),
       )
-      current = yield* putCursor(slot, current, {
-        ...base,
-        cutoff,
-        position: current.position,
-        buffer,
-        offset: 0,
-        pageEnd: next,
-        end: next === undefined,
-      })
-      if (!current) return 0
+      // A single final candidate can be rediscovered from the same position.
+      // Buffer longer pages and pages that must advance a continuation.
+      if (pageEnd !== undefined || buffer.length > 1) {
+        progress = yield* putCursor(slot, seen, {
+          ...base,
+          cutoff,
+          position,
+          buffer,
+          offset,
+          pageEnd,
+          end: pageEnd === undefined,
+        })
+        if (!progress) return
+      }
     }
-    const buffer = current.buffer!
     const reportPoison = (digest: string) =>
       signalMetrics("SweepTarget", "poison").pipe(
         Effect.andThen(
@@ -513,29 +538,9 @@ export const driver = Effect.fnUntraced(function* (
           ),
         ),
       )
-    let progress: CursorRow = current
-    let attempts = 0
-    while (true) {
-      const offset = progress.offset
-      if (
-        offset === undefined ||
-        offset > buffer.length ||
-        progress.end !== (progress.pageEnd === undefined)
-      ) {
-        yield* signalMetrics("SweepCursor", "reset")
-        yield* putCursor(slot, progress, base)
-        return attempts
-      }
-      if (offset === buffer.length) {
-        yield* putCursor(
-          slot,
-          progress,
-          progress.end ? base : { ...base, cutoff: progress.cutoff, position: progress.pageEnd },
-        )
-        return attempts
-      }
-      if (attempts >= size || remainingMillis() <= settings.handoffReserveMs) return attempts
-      attempts++
+    const stopAt = Math.min(offset + size, buffer.length)
+    while (offset < stopAt) {
+      if (remainingMillis() <= settings.handoffReserveMs) return
       stats.examined++
       const candidate = buffer[offset]!
       if ("poison" in candidate) {
@@ -562,11 +567,19 @@ export const driver = Effect.fnUntraced(function* (
       }
       // A known yielded claim has handed off durably. A candidate we could
       // not start will be found again on wrap.
-      const { revision: _, ...position } = progress
-      const saved = yield* putCursor(slot, progress, { ...position, offset: offset + 1 })
-      if (!saved) return attempts
-      progress = saved
+      offset++
+      if (offset < buffer.length && progress) {
+        const { revision: _, ...cursor } = progress
+        progress = yield* putCursor(slot, progress, { ...cursor, offset })
+        if (!progress) return
+      }
     }
+    if (offset === buffer.length && progress)
+      yield* putCursor(
+        slot,
+        progress,
+        pageEnd === undefined ? base : { ...base, cutoff, position: pageEnd },
+      )
   })
 
   const sweep: DriverService["sweep"] = (options: SweepOptions = {}) =>
@@ -606,18 +619,14 @@ export const driver = Effect.fnUntraced(function* (
           ring.length,
         )
         const size = Math.min(pageSize, Math.floor((maxClaims - stats.examined) / width))
-        const slots: Slot[] = []
-        for (let i = 0; i < width; i++) {
-          if (remainingMillis() <= settings.handoffReserveMs) break
-          slots.push(
-            yield* within(
-              "SweepTurn",
-              group,
-              Math.min(30000, remainingMillis()),
-              reserve(group, ring),
-            ),
-          )
-        }
+        // Reserve only the slots this wave can attempt within its claim
+        // budget. Whole-pass reservations could skip busy rings' tails.
+        const slots = yield* within(
+          "SweepTurn",
+          group,
+          Math.min(30000, remainingMillis()),
+          reserve(group, ring, width),
+        )
         stats.pages += slots.length
         const outcomes = yield* Effect.forEach(
           slots,
@@ -652,14 +661,23 @@ export const driver = Effect.fnUntraced(function* (
         Number.MAX_SAFE_INTEGER,
         "intervalMs",
       )
+      const maxIdleInterval = yield* bounded(
+        options.maxIdleIntervalMs,
+        Math.max(interval, 30_000),
+        Number.MAX_SAFE_INTEGER,
+        "maxIdleIntervalMs",
+      )
+      if (maxIdleInterval < interval)
+        return yield* new WorkflowConfigError({ operation: "Sweep", setting: "maxIdleIntervalMs" })
       const retry = Schedule.exponential("1 second").pipe(
         Schedule.jittered,
         Schedule.modifyDelay(({ duration }) =>
           Effect.succeed(Duration.min(Duration.seconds(30), duration)),
         ),
       )
+      let idleInterval = interval
       while (true) {
-        yield* sweep(options).pipe(
+        const stats = yield* sweep(options).pipe(
           Effect.tapError((error) => signalMetrics("Run", error._tag)),
           Effect.retry({
             schedule: retry,
@@ -669,7 +687,10 @@ export const driver = Effect.fnUntraced(function* (
               (!(error instanceof WorkflowStorageError) || error.retryable),
           }),
         )
-        yield* Effect.sleep(interval)
+        const idle = stats.pages > 0 && stats.examined === 0 && stats.errors === 0
+        if (!idle) idleInterval = interval
+        yield* Effect.sleep(idleInterval)
+        if (idle) idleInterval = Math.min(idleInterval * 2, maxIdleInterval)
       }
     }).pipe(Effect.scoped, Effect.updateContext<never, never>(cleanWorkerContext))
 

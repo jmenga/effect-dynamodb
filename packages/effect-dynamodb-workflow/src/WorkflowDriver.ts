@@ -40,7 +40,11 @@ export type DriverService = {
   readonly drive: (hint: Hint, options?: DriveOptions) => Effect.Effect<Disposition, DriverError>
   readonly sweep: (options?: SweepOptions) => Effect.Effect<SweepStats, DriverError>
   readonly run: (
-    options?: SweepOptions & { readonly intervalMs?: number },
+    options?: SweepOptions & {
+      readonly intervalMs?: number
+      /** Maximum delay between successive idle sweeps. Set to intervalMs for a fixed delay. */
+      readonly maxIdleIntervalMs?: number
+    },
   ) => Effect.Effect<never, DriverError>
   readonly redrive: (
     queue: string,

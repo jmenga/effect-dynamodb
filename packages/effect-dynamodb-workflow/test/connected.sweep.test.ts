@@ -1,12 +1,19 @@
 import { it } from "@effect/vitest"
-import { Clock, Effect, Layer, Schema } from "effect"
+import { Clock, Deferred, Effect, Layer, Schema } from "effect"
 import { expect, vi } from "vitest"
 import { DynamoWorkflow, type Hint, Lambda, WorkflowDriver } from "../src/index.js"
-import { sliceOf, workId } from "../src/internal/Protocol.js"
+import { maintenanceLane, sliceOf, workId } from "../src/internal/Protocol.js"
 import { describeConnected, fixture, until } from "./helpers/Connected.js"
-import { type Item, puts, timings } from "./helpers/ConnectedClient.js"
+import { type Item, puts, route, timings } from "./helpers/ConnectedClient.js"
 import { frozenAt } from "./helpers/ControlledClock.js"
 import { worker } from "./helpers/Processes.js"
+import {
+  expectReplayHandoffs,
+  Replay,
+  replayHandler,
+  secondActivityRead,
+  wakeReplay,
+} from "./helpers/ReplayCeiling.js"
 import { handler, Job, routes } from "./helpers/WorkerWorkflows.js"
 
 const layout = { shards: 1, slices: 2 }
@@ -22,6 +29,70 @@ const savedHints = Schema.decodeUnknownEffect(
 )
 const runCursor = (rows: readonly Item[]) =>
   rows.find((row) => row.lane?.S?.startsWith("run.") && row.offset?.N === "0")
+
+describeConnected("Shared sweep turn", () => {
+  it.live("reserves disjoint slot groups when cold sweep workers contend", () =>
+    Effect.gen(function* () {
+      const env = yield* fixture(DynamoWorkflow.makeStore(), { ...timings, routes })
+      const cold = WorkflowDriver.use((driver) => driver.sweep({ maxPages: 2 })).pipe(
+        Effect.provide(env.backend(), { local: true }),
+      )
+      const bothReady = yield* Deferred.make<void>()
+      let arrivals = 0
+      env.faults.hook = (phase, request) =>
+        Effect.gen(function* () {
+          if (phase !== "before" || !puts(request, "SweepTurn").length || arrivals === 2) return
+          arrivals++
+          if (arrivals === 2) yield* Deferred.succeed(bothReady, undefined)
+          yield* Deferred.await(bothReady)
+        })
+      const results = yield* Effect.all([cold, cold], { concurrency: 2 })
+      expect(results).toMatchObject([
+        { pages: 2, examined: 0 },
+        { pages: 2, examined: 0 },
+      ])
+      expect(env.faults.refused.flatMap((request) => puts(request, "SweepTurn"))).toHaveLength(1)
+      const reservations = env.faults.commits
+        .flatMap((request) => puts(request, "SweepTurn"))
+        .sort((a, b) => Number(a.revision?.N) - Number(b.revision?.N))
+      expect(reservations.map((row) => [row.nextLane?.S, row.nextSlice?.N])).toEqual([
+        [maintenanceLane("collect"), "2"],
+        [maintenanceLane("clock"), "0"],
+      ])
+      expect(yield* env.rows("SweepTurn")).toHaveLength(1)
+    }).pipe(Effect.scoped),
+  )
+})
+
+describeConnected("Activation replay ceiling", () => {
+  it.live("reports real-table replay handoffs when cached reads exhaust the activation slice", () =>
+    Effect.gen(function* () {
+      const env = yield* fixture(DynamoWorkflow.makeStore(), {
+        ...timings,
+        activationSliceMs: 1400,
+        handoffReserveMs: 250,
+        routes: { ReplayCeiling: route },
+      })
+      const live = replayHandler().pipe(Layer.provideMerge(env.backend()))
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Replay.execute({ id: "prefix" }, { discard: true })
+        const hint = env.run(Replay._tag, id)
+        expect(yield* driver.drive(yield* hint)).toBe("advanced")
+        expect((yield* env.header(id)).state?.S).toBe("parked")
+        yield* wakeReplay(id)
+        env.faults.beforeSnapshot = (input) =>
+          secondActivityRead(input) ? Effect.sleep(3000) : Effect.void
+        expect(yield* driver.drive(yield* hint)).toBe("yielded")
+        expect(yield* env.rows("ActivityExit")).toHaveLength(2)
+        yield* expectReplayHandoffs(1)
+        env.faults.beforeSnapshot = undefined
+        expect(yield* driver.drive(yield* hint)).toBe("advanced")
+        expect((yield* env.header(id)).state?.S).toBe("terminal")
+      }).pipe(Effect.provide(live, { local: true }))
+    }).pipe(Effect.scoped),
+  )
+})
 
 describeConnected("Cold sweep of the real due index", () => {
   it.live(

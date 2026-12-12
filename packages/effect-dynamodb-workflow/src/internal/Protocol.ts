@@ -44,7 +44,7 @@ export type Options = {
 }
 
 export const indexName = "workflowDue"
-export const sliceHash = "fnv1a32"
+export const sliceHash = "murmur3-x86-32"
 export const wire = 1
 
 function integer(value: number, min: number, max = Number.MAX_SAFE_INTEGER) {
@@ -219,8 +219,27 @@ export const runLane = (workflowName: string, revision: string) =>
 export const maintenanceLane = (kind: Exclude<WorkKind, "run">) => tuple("maintenance", kind)
 
 export function sliceOf(id: string, slices: number) {
-  let hash = 2166136261
-  for (const byte of encoder.encode(id)) hash = Math.imul(hash ^ byte, 16777619)
+  if (slices === 1) return 0
+  // MurmurHash3 x86_32, seed zero. Its low bits are independent of the
+  // case-folded FNV-1a used for the ORM's physical GSI shards.
+  const bytes = encoder.encode(id)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const blocksEnd = bytes.length - (bytes.length % 4)
+  let hash = 0
+  const mix = (block: number) => {
+    const multiplied = Math.imul(block, 0xcc9e2d51)
+    return Math.imul((multiplied << 15) | (multiplied >>> 17), 0x1b873593)
+  }
+  for (let i = 0; i < blocksEnd; i += 4) {
+    hash ^= mix(view.getUint32(i, true))
+    hash = Math.imul((hash << 13) | (hash >>> 19), 5) + 0xe6546b64
+  }
+  let tail = 0
+  for (let i = blocksEnd; i < bytes.length; i++) tail |= bytes[i]! << (8 * (i - blocksEnd))
+  hash ^= mix(tail) ^ bytes.length
+  hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b)
+  hash = Math.imul(hash ^ (hash >>> 13), 0xc2b2ae35)
+  hash ^= hash >>> 16
   return (hash >>> 0) % slices
 }
 

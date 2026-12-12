@@ -20,6 +20,7 @@ import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver, WorkflowOwnershipLost } from "../src/index.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
+import { historyHandler, populateHistory, protectedCount } from "./helpers/ProtectedQueue.js"
 
 const fast = { ...config, routes: {} }
 const persisted = (name = "jobs", maxAttempts = 2) =>
@@ -29,6 +30,32 @@ const only = <A>(rows: readonly A[]) => {
   expect(rows).toHaveLength(1)
   return rows[0]!
 }
+
+it.effect("bounds protected queue cleanup and resumes beyond the oldest page", () => {
+  const env = memory({ ...config, routes: { History: route } })
+  const live = historyHandler().pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    yield* populateHistory((id) => Effect.sync(() => env.ticket("run", id)), TestClock.adjust(1))
+    const store = yield* PersistedQueue.PersistedQueueStore
+    const inspected = () =>
+      env.table
+        .take()
+        .filter(
+          ({ command, input }) =>
+            command === "TransactGetItems" &&
+            JSON.stringify(input.TransactItems).includes("Wf1QueueItem"),
+        ).length
+    env.table.take()
+    yield* store.cleanup(cleanup)
+    expect(inspected()).toBe(32)
+    expect(env.rows("QueueItem")).toHaveLength(protectedCount + 1)
+    yield* TestClock.adjust(1)
+    yield* store.cleanup(cleanup)
+    expect(inspected()).toBe(2)
+    expect(env.rows("QueueItem")).toHaveLength(protectedCount)
+    expect(env.rows("QueueItem").every((row) => row.itemId?.S !== "tail")).toBe(true)
+  }).pipe(Effect.provide(live, { local: true }))
+})
 
 it.effect("retains per-offer dedup, visibility and tail sequence across reopen and cleanup", () => {
   const env = memory({ ...fast, skewMs: 5 }, { shards: 2, slices: 2 })
@@ -525,7 +552,7 @@ it.effect("rejects a delayed cleanup transaction after an untilExecuted reopen",
 })
 
 it.effect(
-  "pages a strong order walk past delayed entries and cleans up several pages across queues",
+  "pages a strong order walk past delayed entries and resumes cleanup across queues",
   () => {
     const env = memory(fast)
     return Effect.gen(function* () {
@@ -547,6 +574,8 @@ it.effect(
         yield* TestClock.adjust(1)
         expect(yield* queue.take((value) => Effect.succeed(value))).toBe(i)
       }
+      yield* store.cleanup(cleanup)
+      expect(env.rows("QueueItem")).toHaveLength(4)
       yield* store.cleanup(cleanup)
       expect(env.rows("QueueItem")).toHaveLength(0)
       expect(env.rows("QueueOrder")).toHaveLength(0)
