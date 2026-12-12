@@ -237,7 +237,6 @@ export function queues(storage: Storage, execution: Execution, slices: number) {
                         refund: true,
                         delay: Duration.zero,
                       })
-                      return
                     } else if (attempts >= options.maxAttempts) {
                       yield* durable.settle(claim, { state: "failed", reason: "exhausted" })
                     } else {

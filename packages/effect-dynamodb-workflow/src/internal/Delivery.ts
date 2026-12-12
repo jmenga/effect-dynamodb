@@ -324,7 +324,25 @@ export function delivery(storage: Storage, execution: Execution) {
                   return yield* badWire("Collect", "ActivityExit")
                 actions.push(e.ActivityExit.delete({ ...key, activityName, attempt }))
               }
-              continuation = advance(job, p.next, p.reset || p.next ? "activity" : "deferred")
+              continuation = advance(job, p.next, p.reset || p.next ? "activity" : "signal")
+              break
+            }
+            case "signal": {
+              const p = yield* page(
+                "Collect",
+                job,
+                e.SignalReceipt.primary(key)
+                  .consistentRead()
+                  .limit(1)
+                  .pageSize(1)
+                  .select((t) => [t.signalId] as const),
+              )
+              if (!p.reset && p.row) {
+                const { signalId } = p.row
+                if (typeof signalId !== "string") return yield* badWire("Collect", "SignalReceipt")
+                actions.push(e.SignalReceipt.delete({ ...key, signalId }))
+              }
+              continuation = advance(job, p.next, p.reset || p.next ? "signal" : "deferred")
               break
             }
             case "deferred": {

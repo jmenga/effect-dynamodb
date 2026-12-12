@@ -18,24 +18,44 @@ it.effect("records an activity across a same-epoch renewal using only the source
   const env = memory({ ...config, routes: { Task: route } })
   const arrived = Deferred.makeUnsafe<void>()
   const release = Deferred.makeUnsafe<void>()
+  const allowRenewal = Deferred.makeUnsafe<void>()
+  const renewed = Deferred.makeUnsafe<void>()
   const live = Task.toLayer(() =>
     Activity.make({ name: "once", success: Schema.String, execute: Effect.succeed("once") }),
   ).pipe(Layer.provideMerge(env.backend))
   return Effect.gen(function* () {
     const driver = yield* WorkflowDriver
     env.faults.beforeWrite = (items) => {
-      if (!items.some((item) => entity(item) === "Wf1ActivityExit")) return Effect.void
-      env.faults.beforeWrite = undefined
-      return Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      if (items.some((item) => entity(item) === "Wf1ActivityExit"))
+        return Deferred.succeed(arrived, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      if (items.some((row) => entity(row) === "Wf1Execution" && row.leaseUntil?.N === "1100"))
+        return Deferred.await(allowRenewal)
+      return Effect.void
     }
     const id = yield* Task.execute({ id: "fenced" }, { discard: true })
     const drive = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
     yield* Deferred.await(arrived)
     const recovery = env.ticket("run", id)
     const revision = Number(env.run(id).revision?.N)
-    env.faults.afterWrite = (items) =>
-      items.some((row) => entity(row) === "Wf1Execution" && row.leaseUntil?.N === "1100")
+    env.faults.afterWrite = (items) => {
+      const hit = items.some(
+        (row) => entity(row) === "Wf1Execution" && row.leaseUntil?.N === "1100",
+      )
+      if (hit) Deferred.doneUnsafe(renewed, Exit.void)
+      return hit
+    }
+    // Wait for the heartbeat timer to be armed at virtual time zero.
+    yield* TestClock.testClockWith((clock) =>
+      Effect.gen(function* () {
+        while (!clock.stateUnsafe().sleeps.some(([due]) => due === config.renewMs)) {
+          yield* Effect.sleep(1)
+        }
+      }).pipe(Effect.timeout(2000), TestClock.withLive),
+    )
     yield* TestClock.adjust(config.renewMs)
+    // Advancing the clock wakes the heartbeat. Its storage work can suspend.
+    yield* Deferred.succeed(allowRenewal, undefined)
+    yield* Deferred.await(renewed).pipe(Effect.timeout(2000), TestClock.withLive)
     expect(env.faults.afterWrite).toBeUndefined()
     expect(env.ticket("run", id).generation).not.toBe(recovery.generation)
     expect(Number(env.run(id).revision?.N)).toBe(revision + 1)

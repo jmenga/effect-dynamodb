@@ -1,11 +1,28 @@
 import { it } from "@effect/vitest"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Schedule, Schema } from "effect"
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Schedule,
+  Schema,
+  SchemaGetter,
+} from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { TestClock } from "effect/testing"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { WorkflowDriver } from "../src/index.js"
+import {
+  cancellationReplay,
+  cancellationReplayRoutes,
+  cleanupRead,
+  unavailableCleanup,
+} from "./helpers/CancellationReplay.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 import {
   expectReplayHandoffs,
@@ -758,6 +775,84 @@ it.live(
       expect(env.run(id).cancelChildren?.BOOL).toBe(true)
       expect(env.rows("QueueItem")).toHaveLength(0)
       expect(env.rows("QueueValue")).toHaveLength(0)
+    }).pipe(Effect.provide(live, { local: true }))
+  },
+)
+
+it.effect(
+  "replays a previously executed resume and reconstructs compensation after cancellation takeover",
+  () => {
+    const env = memory({ ...config, routes: cancellationReplayRoutes })
+    return cancellationReplay(env.backend, {
+      run: (_, id) => Effect.sync(() => env.ticket("run", id)),
+      state: (id) => Effect.sync(() => env.run(id).state?.S),
+      expire: (id) =>
+        Effect.sync(() => {
+          expect(env.run(id).cancel?.S).toBe("delivering")
+        }).pipe(Effect.andThen(TestClock.adjust(config.leaseMs))),
+      failCleanupRead: () => {
+        env.faults.beforeSnapshot = (input) => {
+          if (!cleanupRead(input)) return Effect.void
+          env.faults.beforeSnapshot = undefined
+          return Effect.fail(unavailableCleanup())
+        }
+      },
+    })
+  },
+)
+
+it.effect(
+  "refuses detached child admission when the encoding activity loses its last waiter",
+  () => {
+    const encoding = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    const encoded = Deferred.makeUnsafe<void>()
+    const childPayload = Schema.String.pipe(
+      Schema.decodeTo(Schema.String, {
+        decode: SchemaGetter.passthrough(),
+        encode: SchemaGetter.transformEffect((id: string) =>
+          Effect.uninterruptible(
+            Deferred.succeed(encoding, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as(id),
+            ),
+          ),
+        ),
+      }),
+    )
+    const Child = Workflow.make("EncodingChild", {
+      payload: { id: childPayload },
+      idempotencyKey: ({ id }) => id,
+    })
+    const env = memory({ ...config, routes: { Task: route, EncodingChild: route } })
+    const childId = "child"
+    const live = Layer.merge(
+      Child.toLayer(() => Effect.void),
+      Task.toLayer(() =>
+        Effect.gen(function* () {
+          const activity = Activity.make({
+            name: "encoding-child",
+            execute: Child.execute({ id: childId }, { discard: true, detached: true }).pipe(
+              Effect.ensuring(Deferred.succeed(encoded, undefined)),
+              Effect.uninterruptible,
+            ),
+          })
+          const waiter = yield* activity.pipe(Effect.forkChild)
+          yield* Deferred.await(encoding)
+          yield* Fiber.interrupt(waiter)
+          yield* Deferred.succeed(release, undefined)
+          yield* Deferred.await(encoded)
+          return "parent still active"
+        }),
+      ),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "cancel-encoding" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(yield* Task.execute({ id: "cancel-encoding" })).toBe("parent still active")
+      expect(env.rows("ActivityExit")).toHaveLength(0)
+      expect(env.rows("Execution").map((row) => row.workflowName?.S)).toEqual(["Task"])
     }).pipe(Effect.provide(live, { local: true }))
   },
 )

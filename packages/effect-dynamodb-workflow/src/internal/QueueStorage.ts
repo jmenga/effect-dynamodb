@@ -571,7 +571,8 @@ export function queueStorage(
             ),
           )
           const checkpoint = saveProgress(order.seq, through)
-          // Advance on terminal settlement. A refunded claim keeps its place in line.
+          // Advance on terminal settlement or interruption refund, so a repeatedly
+          // interrupted item cannot pin the finite walk here.
           if (result) return { ...result, checkpoint }
           yield* checkpoint
         }

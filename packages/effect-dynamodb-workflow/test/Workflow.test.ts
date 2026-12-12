@@ -180,7 +180,7 @@ it.effect("settles an unsafe interrupt and collects the run behind a permanent m
       yield* driver.drive(env.ticket("in", id))
       yield* driver.drive(env.ticket("out", id))
       expect(yield* driver.forget(key)).toBe("marked")
-      for (let i = 0; i < 6; i++) yield* driver.drive(env.ticket("collect", id))
+      for (let i = 0; i < 7; i++) yield* driver.drive(env.ticket("collect", id))
       expect(env.rows("Invocation")).toHaveLength(0)
       expect(env.rows("DueWork")).toHaveLength(0)
       expect(env.rows("Execution")[0]?.handlerRevision).toBeUndefined()

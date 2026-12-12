@@ -19,7 +19,14 @@ import type { Execution } from "./Execution.js"
 import { component, tuple } from "./Protocol.js"
 import { QueueClaim } from "./QueueClaim.js"
 import type { Signals } from "./Signals.js"
-import { type Owner, operation, type Source, signalMetrics, target } from "./Storage.js"
+import {
+  digestTarget,
+  type Owner,
+  operation,
+  type Source,
+  signalMetrics,
+  target,
+} from "./Storage.js"
 import { badWire, codecDefects, decodeExit, defectCodec, encodeExit, requireWire } from "./Wire.js"
 
 type Instance = WorkflowEngine.WorkflowInstance["Service"]
@@ -34,8 +41,10 @@ type Interest = {
 }
 
 type Flight = {
+  readonly id: string
   readonly instance: Instance
   readonly exit: Deferred.Deferred<Result, DriverError>
+  readonly signals: Map<string, number>
   fiber?: Fiber.Fiber<void>
   waiters: number
   open: boolean
@@ -57,6 +66,7 @@ export type LiveRun = {
   readonly consumed: Set<string>
   readonly writing: Set<number>
   readonly flights: Map<string, Flight>
+  readonly signals: Map<string, number>
   readonly interruptedAdmissions: Set<string>
   bodyFiber?: number | undefined
   activityProgress: "none" | "replayed" | "fresh"
@@ -133,6 +143,22 @@ export const currentSource = Effect.gen(function* () {
   return run ? workflowOwner(run, closing, producer) : undefined
 })
 
+export const nextSignalId = Effect.fnUntraced(function* (
+  run: LiveRun,
+  name: string,
+  target: string,
+) {
+  const producer = Option.getOrUndefined(yield* Effect.serviceOption(Producer))
+  const signals = producer?.signals ?? run.signals
+  const key = tuple(name, target)
+  const occurrence = (signals.get(key) ?? 0) + 1
+  signals.set(key, occurrence)
+  return yield* digestTarget(
+    tuple("signal", producer?.id ?? "body", key, String(occurrence)),
+    "signal",
+  )
+})
+
 export function markAbandoned(run: LiveRun, current?: Instance) {
   run.accepting = false
   run.instance.abandoned = true
@@ -199,6 +225,7 @@ export function makeLive(owner: Owner, instance: Instance): LiveRun {
     consumed: new Set(),
     writing: new Set(),
     flights: new Map(),
+    signals: new Map(),
     interruptedAdmissions: new Set(),
     activityProgress: "none",
     accepting: true,
@@ -357,8 +384,10 @@ export function runActivity(
             )
             instance.interrupted = source.closing && run.instance.interrupted
             const created: Flight = {
+              id,
               instance,
               exit: Deferred.makeUnsafe(),
+              signals: new Map(),
               waiters: 0,
               open: true,
             }

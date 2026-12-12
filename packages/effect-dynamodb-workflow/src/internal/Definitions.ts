@@ -74,7 +74,9 @@ const ticketSchema = Schema.Struct({
   slice: integer,
   due: integer,
   revocationEpoch: optional(integer),
-  stage: optional(Schema.Literals(["invocation", "activity", "deferred", "clock", "in", "out"])),
+  stage: optional(
+    Schema.Literals(["invocation", "activity", "signal", "deferred", "clock", "in", "out"]),
+  ),
   cursor: optional(text),
 })
 const sweepCursor = Schema.Struct({
@@ -238,6 +240,14 @@ export function definitions(shards: number, external?: { readonly threshold: num
       primaryKey: {
         pk: { field: "pk", composite: ["workflowName", "executionId"] },
         sk: { field: "sk", composite: ["activityName", "attempt"] },
+      },
+    }),
+    SignalReceipt: Entity.make({
+      entityType: "Wf1SignalReceipt",
+      model: Schema.Struct({ ...x, signalId: text, receiptId: text, wire: integer }),
+      primaryKey: {
+        pk: { field: "pk", composite: ["workflowName", "executionId"] },
+        sk: { field: "sk", composite: ["signalId"] },
       },
     }),
     DeferredExit: Entity.make({

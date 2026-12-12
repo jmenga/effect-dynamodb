@@ -84,8 +84,9 @@ export function supervisor(
         ),
       ),
     )
+    const sliceBudget = available.pipe(Effect.map((left) => left - settings.handoffReserveMs))
     const requireBudget = Effect.gen(function* () {
-      if ((yield* available) <= settings.handoffReserveMs)
+      if ((yield* sliceBudget) <= 0)
         return yield* new WorkflowDeadline({
           operation: "Activate",
           target: yield* digestTarget(id),
@@ -100,13 +101,22 @@ export function supervisor(
         (revision) => registrations.require(key.workflowName, revision).pipe(Effect.asVoid),
         requireBudget,
       )
-      .pipe(Effect.catchTag("WorkflowOwnershipLost", () => Effect.succeed(Option.none())))
+      .pipe(
+        Effect.provideService(SnapshotBudget, sliceBudget),
+        Effect.catchTag("WorkflowOwnershipLost", () => Effect.succeed(Option.none())),
+      )
     if (Option.isNone(claimed)) return "stale" as const
     const { owner, revision } = claimed.value
     let recovery = claimed.value.recovery
+    const ownerSnapshotBudget = Effect.gen(function* () {
+      if (!owner.open) return 0
+      return Math.min(leaseRemaining(owner, yield* sampleTime, settings.skewMs), yield* sliceBudget)
+    })
     const registration = registrations.get(key.workflowName, revision)
     if (!registration) {
-      yield* execution.pause(owner, recovery)
+      yield* execution
+        .pause(owner, recovery)
+        .pipe(Effect.provideService(SnapshotBudget, ownerSnapshotBudget))
       return "yielded" as const
     }
     const instance = WorkflowEngine.WorkflowInstance.initial(registration.workflow, key.executionId)
@@ -120,13 +130,9 @@ export function supervisor(
     const withdraw = () => requestStop(run, { kind: "handoff", reason: "withdrawal" })
     registration.withdraw.add(withdraw)
 
-    const snapshotBudget = Effect.gen(function* () {
-      if (!owner.open || !run.accepting) return 0
-      return Math.min(
-        leaseRemaining(owner, yield* sampleTime, settings.skewMs),
-        (yield* available) - settings.handoffReserveMs,
-      )
-    })
+    const snapshotBudget = Effect.suspend(() =>
+      run.accepting ? ownerSnapshotBudget : Effect.succeed(0),
+    )
     const monitor = (effect: Effect.Effect<void, DriverError>) =>
       effect.pipe(
         Effect.catch((error) =>
@@ -425,6 +431,7 @@ export function supervisor(
     }
 
     return yield* supervise.pipe(
+      Effect.provideService(SnapshotBudget, ownerSnapshotBudget),
       Effect.catchTag("WorkflowOwnershipLost", () => Effect.succeed("stale" as const)),
       Effect.ensuring(
         Effect.sync(() => {

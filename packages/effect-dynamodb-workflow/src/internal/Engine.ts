@@ -9,6 +9,7 @@ import {
   currentSource,
   hook,
   isHookFailure,
+  nextSignalId,
   observeDeferred,
   runActivity,
   writing,
@@ -194,7 +195,9 @@ export function makeEngine(
           run.interruptedAdmissions.has(target(key))
         )
           return
-        const changed = yield* execution.signal(name, key, source)
+        const signalId =
+          run && source && !source.closing ? yield* nextSignalId(run, name, target(key)) : undefined
+        const changed = yield* execution.signal(name, key, source, signalId)
         if (changed !== true) {
           if (changed.displaced) yield* supervisor.revoked(key, changed.displaced)
           yield* storage.notify(changed.ticket)

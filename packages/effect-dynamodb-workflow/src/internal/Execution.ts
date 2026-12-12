@@ -55,11 +55,19 @@ export function execution(storage: Storage) {
       ? sampleOwner(owner, settings, name).pipe(Effect.map(Option.some))
       : Effect.succeed(Option.none<number>())
 
-  const confirmOwner = Effect.fnUntraced(function* (owner: Owner, name: string) {
-    const row = Option.getOrUndefined(yield* storage.header(name, owner.key))
+  const checkOwner = Effect.fnUntraced(function* (
+    row: Header | undefined,
+    owner: Owner,
+    name: string,
+  ) {
     const margin = yield* sampleOwner(owner, settings, name)
     if (!hasOwner(row, owner, margin)) return yield* lost(owner, name)
     return yield* activeHeader(row!, name)
+  })
+
+  const confirmOwner = Effect.fnUntraced(function* (owner: Owner, name: string) {
+    const row = Option.getOrUndefined(yield* storage.header(name, owner.key))
+    return yield* checkOwner(row, owner, name)
   })
 
   const bodyAdmission = (source: Source | undefined) => source !== undefined && !source.closing
@@ -217,8 +225,9 @@ export function execution(storage: Storage) {
             yield* observePins("acquire", pins)
             return true
           }
-          const margin = yield* admissionMargin(source, name)
+          yield* admissionMargin(source, name)
           prepared ??= yield* invocation
+          const margin = Option.getOrUndefined(yield* sourceMargin(source, name))
           const now = yield* wallMillis
           const h = {
             ...key,
@@ -279,33 +288,75 @@ export function execution(storage: Storage) {
     )
   })
 
-  const signal = (name: Signal, key: ExecutionKey, source: Source | undefined) =>
-    operation(
+  const signal = (
+    name: Signal,
+    key: ExecutionKey,
+    source: Source | undefined,
+    signalId: string | undefined,
+  ) => {
+    const receipt =
+      source && signalId ? { ...source.key, signalId, receiptId: uuid(), wire } : undefined
+    const recorded = receipt
+      ? snapshot(name, target(key), e.SignalReceipt.get(receipt)).pipe(
+          Effect.map(([row]) => row?.receiptId === receipt.receiptId),
+        )
+      : undefined
+    const record = receipt ? [e.SignalReceipt.create(receipt)] : []
+    return operation(
       name,
       target(key),
       conflicts(
         name,
         target(key),
         Effect.gen(function* () {
-          if (source) yield* confirmOwner(source, name)
+          let sourceHeader: ActiveHeader | undefined
+          if (source && receipt) {
+            const [header, prior] = yield* snapshot(
+              name,
+              target(key),
+              e.Execution.get(source.key),
+              e.SignalReceipt.get(receipt),
+            )
+            sourceHeader = yield* checkOwner(header, source, name)
+            if (prior) {
+              yield* requireWire(prior.wire, "SignalReceipt")
+              return true
+            }
+          } else if (source) {
+            sourceHeader = yield* confirmOwner(source, name)
+          }
           const [row, current] = yield* readRun(name, key)
+          const noOp = Effect.gen(function* () {
+            if (!receipt || !source || sourceHeader?.cancel === "delivering") return true as const
+            const claim = yield* currentClaimGuard(storage, name)
+            const margin = yield* sampleOwner(source, settings, name)
+            const saved = yield* commit(
+              name,
+              target(key),
+              [...claim, storage.scheck(source, margin, true), ...record],
+              recorded ? { reconciled: recorded } : undefined,
+            )
+            return saved ? (true as const) : undefined
+          })
           if (
             !row ||
             row.state === "terminal" ||
             row.state === "hardStop" ||
             row.state === "forgotten"
           )
-            return true
+            return yield* noOp
           const h = yield* activeHeader(row, name)
-          if (name === "Interrupt" && h.cancel !== "none") return true
-          if (name === "Resume" && h.state === "ready") return true
-          const now = yield* wallMillis
-          const margin = yield* admissionMargin(source, name)
+          if (name === "Interrupt" && h.cancel !== "none") return yield* noOp
+          if (name === "Resume" && h.state === "ready") return yield* noOp
           const fresh = bodyAdmission(source)
+          if (fresh && sourceHeader?.cancel === "delivering") return yield* Effect.interrupt
+          const now = yield* wallMillis
+          const margin = Option.getOrUndefined(yield* sourceMargin(source, name))
           const own = source && sameKey(source.key, key) ? source : undefined
           const extra = [
             ...(yield* currentClaimGuard(storage, name)),
             ...(own ? [] : guard(source, margin, fresh)),
+            ...record,
           ]
 
           if (name === "HardInterrupt") {
@@ -339,14 +390,16 @@ export function execution(storage: Storage) {
               {
                 resultGuard:
                   h.state === "parked" ? { header: h, expected: "suspended" } : undefined,
-                reconciled: readRun(name, key).pipe(
-                  Effect.map(
-                    ([next, due]) =>
-                      next?.epoch === epoch &&
-                      ((next.state === "hardStop" && due?.generation === ticket.generation) ||
-                        (next.state === "terminal" && next.terminalKind === "interruptedHard")),
+                reconciled:
+                  recorded ??
+                  readRun(name, key).pipe(
+                    Effect.map(
+                      ([next, due]) =>
+                        next?.epoch === epoch &&
+                        ((next.state === "hardStop" && due?.generation === ticket.generation) ||
+                          (next.state === "terminal" && next.terminalKind === "interruptedHard")),
+                    ),
                   ),
-                ),
               },
             )
             if (!changed) return undefined
@@ -364,16 +417,18 @@ export function execution(storage: Storage) {
           if (
             !(yield* commit(name, target(key), [...extra, ...plan.actions], {
               resultGuard: plan.resultGuard,
-              reconciled: readRun(name, key).pipe(
-                Effect.map(([next, due]) =>
-                  plan.hint
-                    ? due?.generation === plan.hint.generation
-                    : next?.epoch === h.epoch &&
-                      (name === "Interrupt"
-                        ? next?.cancel !== "none"
-                        : next?.pending === "explicit"),
+              reconciled:
+                recorded ??
+                readRun(name, key).pipe(
+                  Effect.map(([next, due]) =>
+                    plan.hint
+                      ? due?.generation === plan.hint.generation
+                      : next?.epoch === h.epoch &&
+                        (name === "Interrupt"
+                          ? next?.cancel !== "none"
+                          : next?.pending === "explicit"),
+                  ),
                 ),
-              ),
             }))
           )
             return undefined
@@ -382,6 +437,7 @@ export function execution(storage: Storage) {
         }),
       ),
     )
+  }
 
   const claim = (
     candidate: Ticket,

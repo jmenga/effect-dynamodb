@@ -20,7 +20,7 @@ import { DynamoError } from "effect-dynamodb"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver, WorkflowOwnershipLost } from "../src/index.js"
 import { frozenAt } from "./helpers/ControlledClock.js"
-import { config, entity, memory, route } from "./helpers/Memory.js"
+import { config, entity, hint, memory, route } from "./helpers/Memory.js"
 import { historyHandler, populateHistory, protectedCount } from "./helpers/ProtectedQueue.js"
 
 const fast = { ...config, routes: {} }
@@ -911,4 +911,39 @@ it.effect("redrives the selected failure after an unrelated tail sequence change
     expect(yield* queue.take((value) => Effect.succeed(value))).toBe(2)
     expect(yield* queue.take((value) => Effect.succeed(value))).toBe(1)
   }).pipe(Effect.scoped, Effect.provide(env.backend, { local: true }))
+})
+
+it.effect("processes B from B's hint despite an always-interrupting earlier item A", () => {
+  const env = memory({ ...fast, routes: { Producer: route } })
+  const calls: string[] = []
+  const live = Layer.merge(
+    producer,
+    DynamoWorkflow.queueConsumer(Jobs, ({ value }) =>
+      Effect.suspend(() => {
+        calls.push(value)
+        return value === "A" ? Effect.interrupt : Effect.succeed("processed B")
+      }),
+    ),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const a = yield* Producer.execute({ value: "A" }, { discard: true })
+    yield* driver.drive(env.ticket("run", a))
+    const aHint = env.ticket("queue")
+    const b = yield* Producer.execute({ value: "B" }, { discard: true })
+    yield* driver.drive(env.ticket("run", b))
+    const bHint = hint(
+      env.rows("DueWork").find((row) => row.kind?.S === "queue" && row.workId?.S !== aHint.workId)!,
+    )
+
+    expect(yield* driver.drive(bHint)).toBe("yielded")
+    const refunded = env.rows("QueueItem").find((row) => row.seq?.N === "1")
+    expect(refunded).toMatchObject({ state: { S: "pending" }, attempts: { N: "0" } })
+    for (let i = 0; i < 4 && !calls.includes("B"); i++) {
+      yield* driver.drive(bHint)
+    }
+    expect(calls).toEqual(["A", "B"])
+    expect(yield* driver.drive(env.ticket("run", b))).toBe("advanced")
+    expect(yield* Producer.execute({ value: "B" })).toBe("processed B")
+  }).pipe(Effect.provide(live, { local: true }))
 })

@@ -603,3 +603,49 @@ it.effect("bounds transactional polling retries when conflicts persist", () => {
     expect(reads).toBe(5)
   }).pipe(Effect.scoped, Effect.provide(env.backend, { local: true }))
 })
+
+for (const operation of ["Claim", "Handoff"] as const) {
+  it.effect(`stops ${operation} snapshot retries at the activation reserve`, () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    let ran = false
+    const live = Task.toLayer(() =>
+      Effect.sync(() => {
+        ran = true
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "snapshot-budget" }, { discard: true })
+      let remaining = config.activationSliceMs
+      let reads = 0
+      const conflicted = yield* Deferred.make<void>()
+      env.faults.beforeSnapshot = (input) => {
+        const items = input.TransactItems ?? []
+        const due = items.some(({ Get }) => Get?.Key?.pk?.S?.includes("Wf1DueWork"))
+        const execution = items.some(({ Get }) => Get?.Key?.pk?.S?.includes("Wf1Execution"))
+        if (!due || (operation === "Claim" ? !execution : !ran || items.length !== 1))
+          return Effect.void
+        reads++
+        remaining = config.handoffReserveMs
+        return Deferred.succeed(conflicted, undefined).pipe(
+          Effect.andThen(Effect.fail(cancelledRead("TransactionConflict", "None"))),
+        )
+      }
+      const drive = yield* driver
+        .drive(env.ticket("run", id), {
+          remainingMillis: () => remaining,
+        })
+        .pipe(Effect.result, Effect.forkScoped)
+      yield* Deferred.await(conflicted)
+      yield* TestClock.adjust(400)
+      const result = yield* Fiber.join(drive)
+      expect(reads).toBe(1)
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "WorkflowStorageError", operation, retryable: true },
+      })
+      expect(env.run(id).state?.S).toBe(operation === "Claim" ? "ready" : "running")
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+}

@@ -377,6 +377,42 @@ describeConnected("Persisted queue on DynamoDB", () => {
 })
 
 describeConnected("Interrupt-only durable queue handlers on DynamoDB", () => {
+  it.live("processes B from B's hint despite an always-interrupting earlier item A", () =>
+    Effect.gen(function* () {
+      const env = yield* setup()
+      const calls: string[] = []
+      const live = Layer.merge(
+        registration,
+        DynamoWorkflow.queueConsumer(Jobs, ({ id }) =>
+          Effect.suspend(() => {
+            calls.push(id)
+            return id === "A" ? Effect.interrupt : Effect.succeed("processed B")
+          }),
+        ),
+      ).pipe(Layer.provideMerge(env.backend()))
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const a = yield* Job.execute(input("A"), { discard: true })
+        yield* driver.drive(yield* env.run(Job._tag, a))
+        const b = yield* Job.execute(input("B"), { discard: true })
+        yield* driver.drive(yield* env.run(Job._tag, b))
+        const items = yield* env.rows("QueueItem")
+        const aItem = items.find((row) => row.seq?.N === "1")!
+        const bItem = items.find((row) => row.seq?.N === "2")!
+        const bHint = yield* env.ticket(itemId(queueKey(bItem.queueName!.S!, bItem.itemId!.S!)))
+
+        expect(yield* driver.drive(bHint)).toBe("yielded")
+        expect(
+          (yield* env.rows("QueueItem")).find((row) => row.itemId?.S === aItem.itemId?.S),
+        ).toMatchObject({ state: { S: "pending" }, attempts: { N: "0" } })
+        for (let i = 0; i < 4 && !calls.includes("B"); i++) yield* driver.drive(bHint)
+        expect(calls).toEqual(["A", "B"])
+        expect(yield* driver.drive(yield* env.run(Job._tag, b))).toBe("advanced")
+        expect(yield* Job.execute(input("B"))).toBe("processed B")
+      }).pipe(Effect.provide(live, { local: true }))
+    }).pipe(Effect.scoped),
+  )
+
   it.live.each(["finite", "upstream"] as const)(
     "settles work after a %s handler interrupts",
     (kind) =>

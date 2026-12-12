@@ -277,7 +277,7 @@ it.effect("returns tagged adapter configuration errors for a public driver decor
 })
 
 it.effect(
-  "sweeps registered queue lanes, keeps oldest order, and refunds a timed-out bounded handler",
+  "sweeps registered queue lanes, refunds a timed-out handler and advances the walk",
   () => {
     const env = memory({ ...config, routes: { Source: route } })
     const handles: string[] = []
@@ -318,7 +318,7 @@ it.effect(
       for (let i = 0; i < 3 && handles.length < 3; i++) {
         yield* Lambda.scheduled({}, ctx, { maxPages: 8, concurrency: 1 })
       }
-      expect(handles).toEqual(["first", "first", "next"])
+      expect(handles).toEqual(["first", "next", "first"])
     }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
   },
 )

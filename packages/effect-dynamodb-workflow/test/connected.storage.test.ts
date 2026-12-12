@@ -4,7 +4,13 @@ import { PersistedQueue } from "effect/persistence"
 import { Activity, DurableDeferred, WorkflowEngine } from "effect/workflow"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
-import { describeConnected, fixture } from "./helpers/Connected.js"
+import {
+  cancellationReplay,
+  cancellationReplayRoutes,
+  cleanupRead,
+  unavailableCleanup,
+} from "./helpers/CancellationReplay.js"
+import { describeConnected, fixture, until } from "./helpers/Connected.js"
 import { cancelledRead, layout, puts, timings } from "./helpers/ConnectedClient.js"
 import { Callback, Job, routes } from "./helpers/WorkerWorkflows.js"
 
@@ -180,5 +186,38 @@ describeConnected("Transactional workflow snapshots on DynamoDB", () => {
         expect(calls).toBe(1)
       }).pipe(Effect.provide(live))
     }).pipe(Effect.scoped),
+  )
+})
+
+describeConnected("Cancellation replay on DynamoDB", () => {
+  it.live(
+    "replays a previously executed resume and reconstructs compensation after cancellation takeover",
+    () =>
+      Effect.gen(function* () {
+        const env = yield* fixture(DynamoWorkflow.makeStore(layout), {
+          ...timings,
+          routes: cancellationReplayRoutes,
+        })
+        yield* cancellationReplay(env.backend(), {
+          run: (workflow, id) => env.run(workflow, id),
+          state: (id) => env.header(id).pipe(Effect.map((row) => row.state?.S)),
+          expire: (id) =>
+            Effect.gen(function* () {
+              const row = yield* env.header(id)
+              expect(row.cancel?.S).toBe("delivering")
+              yield* until(
+                Effect.sync(() => Date.now()),
+                (now) => now > Number(row.leaseUntil?.N) + timings.skewMs,
+              )
+            }),
+          failCleanupRead: () => {
+            env.faults.beforeSnapshot = (input) => {
+              if (!cleanupRead(input)) return Effect.void
+              env.faults.beforeSnapshot = undefined
+              return Effect.fail(unavailableCleanup())
+            }
+          },
+        })
+      }).pipe(Effect.scoped),
   )
 })

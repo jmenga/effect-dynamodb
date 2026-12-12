@@ -9726,7 +9726,7 @@ Every live owner has an epoch and a durable recovery ticket. Publishing an outco
 creating its paged link-delivery obligations is one transaction. A recurring driver
 can recover work after all processes stop. Replay-time infrastructure failures leave
 the recovery ticket in place. Once cooperative cancellation is delivered, body replay
-can use stored evidence and reconstruct finalizers. Generic queue takes require an
+can replay recorded workflow signals and reconstruct finalizers. Generic queue takes require an
 independent consumer. Use `DurableQueue.process` for workflow-owned work.
 Logical slices use MurmurHash3 separately from the ORM's physical shard hash.
 The layout check refuses the prerelease FNV slice layout. Sweep workers reserve
@@ -9735,8 +9735,9 @@ It reports partial sweep failures with a counter and logs hashed target identifi
 Hosts restart an unhealthy worker runtime, including a cached Lambda runtime.
 Every activation must fit the full replay prefix and its next step. Queue cleanup
 walks bounded pages and retains workflow-owned queue evidence until the source
-is forgotten. A finite queue consumer resumes its sequence walk from a checkpoint,
-so a retry behind the checkpoint can wait until the scan wraps.
+is forgotten. A finite queue consumer resumes its sequence walk from a checkpoint.
+An interrupt-only handler refunds its attempt and advances the walk when the checkpoint
+write succeeds. A retry behind the checkpoint can wait until the scan wraps.
 The request plans, wire formats, limits
 and connected conformance suite are specified in [Workflow engine](docs/designs/workflow-engine.md).
 
