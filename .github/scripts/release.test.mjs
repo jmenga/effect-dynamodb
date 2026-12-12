@@ -36,6 +36,7 @@ function fixture(t, missing, registryError) {
     registryError,
     tags: [],
     releases: [],
+    previousVersion: "1.48.0",
   })
   symlinkSync(fileURLToPath(new URL("..", import.meta.url)), join(dir, ".github"))
   const command = join(dir, "fake.cjs")
@@ -66,6 +67,11 @@ switch (basename(process.argv[1])) {
     break
   }
   case "git":
+    if (action === "show") {
+      if (state.previousVersion === null) process.exit(128)
+      console.log(JSON.stringify({ version: state.previousVersion }))
+      process.exit(0)
+    }
     if (action === "show-ref") {
       process.exit(state.tags.includes(process.argv.at(-1).slice("refs/tags/".length)) ? 0 : 1)
     }
@@ -137,6 +143,21 @@ test("reconciles all tags and releases after a partial npm publish and on a no-o
   assert.notEqual(premature.status, 0)
   assert.match(premature.stderr, /Unavailable on npm after 3 checks: @effect-dynamodb\/workflow@1\.49\.0/)
   assert.deepEqual(pending.state().tags, [], "publication must be confirmed for the entire group")
+})
+
+test("reconciles tags only on the commit that introduced the version", (t) => {
+  for (const step of [perPackage, aggregate]) {
+    const body = workflow.split(`      - name: ${step}\n`)[1]
+    assert.match(body, /^        if: steps\.detect\.outputs\.release_commit == 'true'\n/)
+  }
+  const release = fixture(t, [])
+  succeeds(release.run(detect))
+  assert.match(release.output(), /release_commit=true/)
+  const later = fixture(t, [])
+  later.save({ ...later.state(), previousVersion: version })
+  succeeds(later.run(detect))
+  assert.match(later.output(), /release_commit=false/)
+  assert.match(later.output(), /should_publish=false/)
 })
 
 test("waits for npm to serve a just-published version before tagging", (t) => {

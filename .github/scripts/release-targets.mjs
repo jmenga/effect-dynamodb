@@ -44,7 +44,16 @@ if (mode === "plan") {
     console.error(`${target.name}@${target.version}: ${published ? "already published" : "will publish"}`)
     return !published
   })
-  process.stdout.write(JSON.stringify({ group, toPublish }))
+  // Tags and GitHub releases are reconciled only on the commit that introduced
+  // this version (its first parent holds another version), so a later push to
+  // main never tags its own commit with a release it didn't build.
+  const previous = spawnSync("git", ["show", "HEAD^1:packages/effect-dynamodb/package.json"], {
+    encoding: "utf8",
+  })
+  const releaseCommit =
+    previous.status !== 0 || JSON.parse(previous.stdout).version !== group[0].version
+  console.error(`release commit: ${releaseCommit}`)
+  process.stdout.write(JSON.stringify({ group, toPublish, releaseCommit }))
 } else if (mode === "verify") {
   // A version npm has just accepted can take several minutes to be served by
   // `npm view`, so an E404 here is retried before the release is called failed.

@@ -49,6 +49,7 @@ jobs:
         run: |
           node .github/scripts/release-targets.mjs plan > /tmp/publish.json
           COUNT=$(node -p "require('/tmp/publish.json').toPublish.length")
+          echo "release_commit=$(node -p "require('/tmp/publish.json').releaseCommit")" >> "$GITHUB_OUTPUT"
           if [ "$COUNT" = "0" ]; then
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
           else
@@ -89,6 +90,7 @@ jobs:
           EOF
 
       - name: Create per-package GitHub Releases
+        if: steps.detect.outputs.release_commit == 'true'
         run: |
           node .github/scripts/release-targets.mjs verify /tmp/publish.json
           for ROW in $(node -e "for (const t of require('/tmp/publish.json').group) console.log(t.name + '@' + t.version)"); do
@@ -107,6 +109,7 @@ jobs:
       # single aggregate vX.Y.Z tag + release and label every PR merged into
       # this release window with vX.Y.Z for downstream traceability.
       - name: Create aggregate vX.Y.Z tag, release, and PR labels
+        if: steps.detect.outputs.release_commit == 'true'
         run: |
           AGG_VER=$(node -e "
             const { group } = require('/tmp/publish.json');
