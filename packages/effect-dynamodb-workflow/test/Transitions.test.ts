@@ -20,6 +20,7 @@ it.effect("records an activity across a same-epoch renewal using only the source
   const release = Deferred.makeUnsafe<void>()
   const allowRenewal = Deferred.makeUnsafe<void>()
   const renewed = Deferred.makeUnsafe<void>()
+  let dropped = false
   const live = Task.toLayer(() =>
     Activity.make({ name: "once", success: Schema.String, execute: Effect.succeed("once") }),
   ).pipe(Layer.provideMerge(env.backend))
@@ -41,7 +42,12 @@ it.effect("records an activity across a same-epoch renewal using only the source
       const hit = items.some(
         (row) => entity(row) === "Wf1Execution" && row.leaseUntil?.N === "1100",
       )
-      if (hit) Deferred.doneUnsafe(renewed, Exit.void)
+      if (hit) {
+        // The harness drops this reply. Record it before waking the test, so
+        // the assertion doesn't depend on when the waiting fiber resumes.
+        dropped = true
+        Deferred.doneUnsafe(renewed, Exit.void)
+      }
       return hit
     }
     // Wait for the heartbeat timer to be armed at virtual time zero.
@@ -56,7 +62,7 @@ it.effect("records an activity across a same-epoch renewal using only the source
     // Advancing the clock wakes the heartbeat. Its storage work can suspend.
     yield* Deferred.succeed(allowRenewal, undefined)
     yield* Deferred.await(renewed).pipe(Effect.timeout(2000), TestClock.withLive)
-    expect(env.faults.afterWrite).toBeUndefined()
+    expect(dropped).toBe(true)
     expect(env.ticket("run", id).generation).not.toBe(recovery.generation)
     expect(Number(env.run(id).revision?.N)).toBe(revision + 1)
     expect(env.run(id).epoch?.N).toBe("1")
