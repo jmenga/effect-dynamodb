@@ -5,7 +5,6 @@
  * the corresponding #region in the backing example file.
  */
 
-import { resolve } from "node:path"
 import type { CodeBlock } from "./extract.js"
 import { extractFromFile } from "./extract.js"
 import { extractRegions, regionMap } from "./regions.js"
@@ -37,7 +36,10 @@ export interface SyncCheck {
 /**
  * Verify all region-attributed code blocks in an MDX file match their example.
  */
-export function verifySyncForPage(mdxPath: string, examplesDir: string): SyncResult {
+export function verifySyncForPage(
+  mdxPath: string,
+  examplePathOf: (filename: string) => string,
+): SyncResult {
   const page = extractFromFile(mdxPath)
   const regionBlocks = page.blocks.filter(
     (b): b is CodeBlock & { region: string; example: string } =>
@@ -49,7 +51,7 @@ export function verifySyncForPage(mdxPath: string, examplesDir: string): SyncRes
   // Group by example file to avoid re-parsing
   const byExample = new Map<string, Array<CodeBlock & { region: string; example: string }>>()
   for (const block of regionBlocks) {
-    const examplePath = resolve(examplesDir, block.example)
+    const examplePath = examplePathOf(block.example)
     const existing = byExample.get(examplePath)
     if (existing) {
       existing.push(block)

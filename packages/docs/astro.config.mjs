@@ -52,6 +52,7 @@ export default defineConfig({
             { label: "Aggregates & Refs", slug: "guides/aggregates" },
             { label: "Vector Search", slug: "guides/vector-search" },
             { label: "Geospatial", slug: "guides/geospatial" },
+            { label: "Workflows", slug: "guides/workflows" },
             { label: "DynamoDB Streams", slug: "guides/streams" },
             { label: "Projections from Streams", slug: "guides/projections" },
             {

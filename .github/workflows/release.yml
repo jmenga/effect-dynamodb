@@ -47,33 +47,13 @@ jobs:
       - name: Detect packages with new versions
         id: detect
         run: |
-          node <<'EOF' > /tmp/publish.json
-          const { execSync } = require('child_process');
-          const PUBLISHABLE = ['effect-dynamodb', '@effect-dynamodb/schema', '@effect-dynamodb/geo', '@effect-dynamodb/language-service'];
-          const workspace = JSON.parse(execSync('pnpm -r list --depth -1 --json', { encoding: 'utf8' }));
-          const toPublish = [];
-          for (const name of PUBLISHABLE) {
-            const entry = workspace.find((p) => p.name === name);
-            if (!entry) {
-              console.error(`Workspace package not found: ${name}`);
-              process.exit(1);
-            }
-            const current = entry.version;
-            let published = '0.0.0';
-            try {
-              published = execSync(`npm view ${name}@latest version`, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] }).trim() || '0.0.0';
-            } catch { /* not yet published */ }
-            if (current !== published) {
-              console.error(`${name}: ${published} -> ${current} (will publish)`);
-              toPublish.push({ name, version: current, dir: entry.path });
-            } else {
-              console.error(`${name}: ${current} already published, skipping`);
-            }
-          }
-          process.stdout.write(JSON.stringify(toPublish));
-          EOF
-          COUNT=$(node -p "require('/tmp/publish.json').length")
+          node .github/scripts/release-targets.mjs plan > /tmp/publish.json
+          COUNT=$(node -p "require('/tmp/publish.json').toPublish.length")
+          echo "release_commit=$(node -p "require('/tmp/publish.json').releaseCommit")" >> "$GITHUB_OUTPUT"
           if [ "$COUNT" = "0" ]; then
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$(node -p "require('/tmp/publish.json').releaseCommit")" != "true" ]; then
+            echo "::warning::$COUNT package(s) at this version are not on npm, but this commit did not introduce the version. Rerun the workflow run of the commit that did."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
@@ -94,7 +74,7 @@ jobs:
         run: |
           node <<'EOF'
           const { execSync } = require('child_process');
-          const targets = require('/tmp/publish.json');
+          const { toPublish: targets } = require('/tmp/publish.json');
           execSync('mkdir -p /tmp/pkgs');
           for (const { name, version, dir } of targets) {
             console.log(`Packing ${name}@${version} from ${dir}`);
@@ -113,60 +93,66 @@ jobs:
           EOF
 
       - name: Create per-package GitHub Releases
-        if: steps.detect.outputs.should_publish == 'true'
+        if: steps.detect.outputs.release_commit == 'true'
         run: |
-          for ROW in $(node -e "for (const t of require('/tmp/publish.json')) console.log(t.name + '@' + t.version)"); do
-            git tag "$ROW"
-            git push origin "$ROW"
-            gh release create "$ROW" --title "$ROW" --generate-notes
+          node .github/scripts/release-targets.mjs verify /tmp/publish.json
+          for ROW in $(node -e "for (const t of require('/tmp/publish.json').group) console.log(t.name + '@' + t.version)"); do
+            if ! git show-ref --verify --quiet "refs/tags/$ROW"; then
+              git tag "$ROW"
+              git push origin "refs/tags/$ROW"
+            fi
+            if ! gh release view "$ROW" >/dev/null 2>&1; then
+              gh release create "$ROW" --verify-tag --title "$ROW" --generate-notes
+            fi
           done
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # When all four lockstep packages bump to the same version, also cut a
+      # When all five lockstep packages bump to the same version, also cut a
       # single aggregate vX.Y.Z tag + release and label every PR merged into
       # this release window with vX.Y.Z for downstream traceability.
       - name: Create aggregate vX.Y.Z tag, release, and PR labels
-        if: steps.detect.outputs.should_publish == 'true'
+        if: steps.detect.outputs.release_commit == 'true'
         run: |
           AGG_VER=$(node -e "
-            const PUBLISHABLE = ['effect-dynamodb', '@effect-dynamodb/schema', '@effect-dynamodb/geo', '@effect-dynamodb/language-service'];
-            const targets = require('/tmp/publish.json');
-            const byName = Object.fromEntries(targets.map(t => [t.name, t.version]));
-            const allPresent = PUBLISHABLE.every(n => byName[n]);
-            const versions = new Set(PUBLISHABLE.map(n => byName[n]));
-            if (allPresent && versions.size === 1) process.stdout.write([...versions][0]);
+            const { group } = require('/tmp/publish.json');
+            const versions = new Set(group.map(t => t.version));
+            if (versions.size === 1) process.stdout.write([...versions][0]);
           ")
           if [ -z "$AGG_VER" ]; then
-            echo "Not a lockstep bump across all four packages; skipping aggregate tag."
+            echo "Not a lockstep bump across all five packages; skipping aggregate tag."
             exit 0
           fi
           AGG_TAG="v$AGG_VER"
           echo "Aggregate release tag: $AGG_TAG"
 
-          PREV_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -vx "$AGG_TAG" | head -1 || true)
+          if ! git show-ref --verify --quiet "refs/tags/$AGG_TAG"; then
+            # Annotated tags require a committer identity on hosted runners.
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git config user.name "github-actions[bot]"
+            git tag -a "$AGG_TAG" -m "$AGG_TAG"
+            git push origin "refs/tags/$AGG_TAG"
+          fi
+          if gh release view "$AGG_TAG" >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          PREV_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --merged "$AGG_TAG" --sort=-v:refname | grep -vx "$AGG_TAG" | head -1 || true)
           echo "Previous aggregate tag: ${PREV_TAG:-<none>}"
 
-          # Annotated tags require a committer identity; runners don't have one
-          # by default. Use the GitHub Actions bot identity.
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config user.name "github-actions[bot]"
-          git tag -a "$AGG_TAG" -m "$AGG_TAG"
-          git push origin "$AGG_TAG"
-
           if [ -n "$PREV_TAG" ]; then
-            gh release create "$AGG_TAG" --title "$AGG_TAG" --generate-notes --notes-start-tag "$PREV_TAG"
-            RANGE="$PREV_TAG..HEAD"
+            gh release create "$AGG_TAG" --verify-tag --title "$AGG_TAG" --generate-notes --notes-start-tag "$PREV_TAG"
+            RANGE="$PREV_TAG..$AGG_TAG"
           else
-            gh release create "$AGG_TAG" --title "$AGG_TAG" --generate-notes
-            RANGE="HEAD"
+            gh release create "$AGG_TAG" --verify-tag --title "$AGG_TAG" --generate-notes
+            RANGE="$AGG_TAG"
           fi
 
           gh label create "$AGG_TAG" --color 0366d6 --description "Shipped in $AGG_TAG" 2>/dev/null || true
 
-          git log --pretty=%H "$RANGE" | while read SHA; do
+          git log --pretty=%H "$RANGE" | while read -r SHA; do
             gh api "repos/${{ github.repository }}/commits/$SHA/pulls" --jq '.[].number' 2>/dev/null || true
-          done | sort -u | while read PR; do
+          done | sort -u | while read -r PR; do
             if [ -n "$PR" ]; then
               echo "Labeling PR #$PR with $AGG_TAG"
               gh pr edit "$PR" --add-label "$AGG_TAG" || true

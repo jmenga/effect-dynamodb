@@ -9447,6 +9447,7 @@ for unrelated errors and the collision was caught only at review.
 | 9177–9180 | Aggregate concurrency: `versioned`, `expectedVersion` (#168) |
 | 9181–9182 | Per-value shard layouts: tables supplied at run time (#287) |
 | 9183–9184 | EventStore `commandHandler` `checkStateUse`: the state contract checked (#290) |
+| 9187–9192 | DynamoDB workflow engine (#295): configuration, registration, wire compatibility, expiration, identity and payload limits |
 
 | Code | Raised in | Condition |
 |------|-----------|-----------|
@@ -9609,11 +9610,17 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9184` | `internal/StateUseCheck.ts` (`watchInitialState`), through `EventStore.commandHandler` with `checkStateUse: true` (#290, `docs/designs/eventstore-command-path.md` §8); a defect after a load or after the fold of the new events, before the append; not retried | `decider.initialState` is a value (it read as the same object twice) and it changed during the attempt: an `evolve` changing its state in place changed it when a fold started from it, so every later new stream would start from the change. The message names the stream, the command, the first changed path and whether the load or the fold changed it, and says to declare `initialState` as a getter or have `evolve` return new state. |
 | `EDD-9185` | `effect-dynamodb-geo`'s `GeoIndex.make` (`bucketMillis`; #292), thrown at the call | `fields.timePartition.bucket` is neither `"hourly"` nor a `Duration` input of a positive, finite, safe whole number of milliseconds: zero, negative, fractional, infinite or `NaN`, under a millisecond (a bigint is nanoseconds), or not a duration at all. The message names the value given |
 | `EDD-9186` | `effect-dynamodb-geo`'s `GeoIndex.make` (`claimFields`; #292), thrown at the call; a refused definition records nothing | Two geo indexes of one entity definition (or one geo index by itself) would use one attribute two ways: write it as cells of different resolutions, parents of different resolutions or of cells of different resolutions, or time partitions of different widths or sources; or write an attribute one of them reads as its timestamp `source`. The message names the attribute, the entity, both uses and the indexes |
+| `EDD-9187` | `@effect-dynamodb/workflow` store definition / layer acquisition | Invalid protocol configuration, including lease timing, shard/slice counts, retention, missing routes, or a stored layout incompatible with the requested one. |
+| `EDD-9188` | Workflow registration / revision lookup | Conflicting scoped workflow or queue-consumer registration, or missing handler/codec for the selected (including previously pinned) workflow revision. |
+| `EDD-9189` | Workflow wire and state reader | Unsupported wire version, undecodable durable value or inconsistent protocol rows. Preserve the evidence for repair. |
+| `EDD-9190` | Workflow admission / join | A permanent forgotten marker already reserves the execution ID. |
+| `EDD-9191` | Workflow identity, counter and deadline construction | A protocol component exceeds its declared domain (name, monotone integer or representable finite deadline). |
+| `EDD-9192` | Workflow payload write | DynamoDB rejected a particular payload-bearing item for size, as identified by the ORM diagnosis. Name the operation and field and retain the original error. |
 
 `EDD-9076` and `EDD-9077` also cover `DynamoModel.External` binary fields from #179 (the same
 condition — an attribute DynamoDB sees as one opaque value — raised by the same walker).
 
-Next free code: `9187` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
+Next free code: `9193` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
 
 ## 16. Consumed Capacity
 
@@ -9708,6 +9715,31 @@ No DynamoDB error shape in the AWS SDK models `ConsumedCapacity`, so a failed re
 `unreportedRequests`. An error that does carry it (on the error or its `cause`) is counted. A
 write `TransactPlan` records for a transaction but never sends is marked "not sent" and is not
 counted.
+
+## 17. Workflow Engine (@effect-dynamodb/workflow)
+
+The sibling package in #295 implements Effect 4.2.0’s `WorkflowEngine.Encoded` and
+`PersistedQueueStore` over public ORM operations. Admission pins the handler revision and
+its registration supplies the application services. Retain each revision’s codecs for the full
+result-retention horizon. Result transitions preserve unsupported wire versions.
+Every live owner has an epoch and a durable recovery ticket. Publishing an outcome and
+creating its paged link-delivery obligations is one transaction. A recurring driver
+can recover work after all processes stop. Replay-time infrastructure failures leave
+the recovery ticket in place. Once cooperative cancellation is delivered, body replay
+can replay recorded workflow signals and reconstruct finalizers. Generic queue takes require an
+independent consumer. Use `DurableQueue.process` for workflow-owned work.
+Logical slices use MurmurHash3 separately from the ORM's physical shard hash.
+The layout check refuses the prerelease FNV slice layout. Sweep workers reserve
+groups of slots with a shared turn, and the recurring loop backs off on empty passes.
+It reports partial sweep failures with a counter and logs hashed target identifiers.
+Hosts restart an unhealthy worker runtime, including a cached Lambda runtime.
+Every activation must fit the full replay prefix and its next step. Queue cleanup
+walks bounded pages and retains workflow-owned queue evidence until the source
+is forgotten. A finite queue consumer resumes its sequence walk from a checkpoint.
+An interrupt-only handler refunds its attempt and advances the walk when the checkpoint
+write succeeds. A retry behind the checkpoint can wait until the scan wraps.
+The request plans, wire formats, limits
+and connected conformance suite are specified in [Workflow engine](docs/designs/workflow-engine.md).
 
 ## Appendix A: Migration Guide (v1 → v2 → v3)
 

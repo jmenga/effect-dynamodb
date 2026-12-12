@@ -66,10 +66,13 @@ jobs:
       - name: Packed manifests pin the lockstep packages
         run: |
           mkdir -p /tmp/packed
-          for dir in packages/schema packages/effect-dynamodb packages/effect-dynamodb-geo packages/language-service; do
+          for dir in packages/schema packages/effect-dynamodb packages/effect-dynamodb-geo packages/effect-dynamodb-workflow packages/language-service; do
             (cd "$dir" && pnpm pack --silent --pack-destination /tmp/packed)
           done
           node .github/scripts/check-lockstep-pins.mjs /tmp/packed/*.tgz
+
+      - name: Release script tests
+        run: node --test .github/scripts/release.test.mjs
 
       - name: Type check
         run: pnpm check
@@ -135,9 +138,14 @@ jobs:
           # Or if a publishable package's version differs from base branch
           HAS_VERSION_BUMP=false
           git fetch origin ${{ github.base_ref }} --depth=1
-          for PKG_FILE in packages/effect-dynamodb/package.json packages/schema/package.json packages/effect-dynamodb-geo/package.json packages/language-service/package.json; do
+          for PKG_FILE in packages/effect-dynamodb/package.json packages/schema/package.json packages/effect-dynamodb-geo/package.json packages/effect-dynamodb-workflow/package.json packages/language-service/package.json; do
             CURRENT=$(node -p "require('./$PKG_FILE').version")
-            BASE=$(git show origin/${{ github.base_ref }}:$PKG_FILE 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{process.stdout.write(JSON.parse(d).version)}catch{process.stdout.write('')}})")
+            if ! BASE_MANIFEST=$(git show origin/${{ github.base_ref }}:$PKG_FILE 2>/dev/null); then
+              echo "New package in $PKG_FILE: $CURRENT"
+              HAS_VERSION_BUMP=true
+              continue
+            fi
+            BASE=$(printf '%s' "$BASE_MANIFEST" | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{process.stdout.write(JSON.parse(d).version)}catch{process.stdout.write('')}})")
             if [ -n "$BASE" ] && [ "$CURRENT" != "$BASE" ]; then
               echo "Version bump in $PKG_FILE: $BASE -> $CURRENT"
               HAS_VERSION_BUMP=true
@@ -168,13 +176,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Does THIS PR bump a publishable package?
+          # Does THIS PR bump or introduce a publishable package?
           BUMPS=false
-          for PKG_FILE in packages/effect-dynamodb/package.json packages/schema/package.json packages/effect-dynamodb-geo/package.json packages/language-service/package.json; do
+          for PKG_FILE in packages/effect-dynamodb/package.json packages/schema/package.json packages/effect-dynamodb-geo/package.json packages/effect-dynamodb-workflow/package.json packages/language-service/package.json; do
             [ -f "$PKG_FILE" ] || continue
             CURRENT=$(node -p "require('./$PKG_FILE').version")
-            BASE=$(git show origin/${{ github.base_ref }}:$PKG_FILE 2>/dev/null \
-              | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{process.stdout.write(JSON.parse(d).version)}catch{process.stdout.write('')}})")
+            if ! BASE_MANIFEST=$(git show origin/${{ github.base_ref }}:$PKG_FILE 2>/dev/null); then
+              echo "New package in $PKG_FILE: $CURRENT"
+              BUMPS=true
+              continue
+            fi
+            BASE=$(printf '%s' "$BASE_MANIFEST" | node -e "let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{try{process.stdout.write(JSON.parse(d).version)}catch{process.stdout.write('')}})")
             if [ -n "$BASE" ] && [ "$CURRENT" != "$BASE" ]; then BUMPS=true; fi
           done
 
@@ -199,7 +211,7 @@ jobs:
           for N in $(gh pr list --base main --state open --json number --jq '.[].number'); do
             [ "$N" = "${{ github.event.pull_request.number }}" ] && continue
             FILES=$(gh pr view "$N" --json files --jq '.files[].path')
-            if echo "$FILES" | grep -qE '^\.changeset/.+\.md$|^packages/(effect-dynamodb|schema|effect-dynamodb-geo|language-service)/src/'; then
+            if echo "$FILES" | grep -qE '^\.changeset/.+\.md$|^packages/(effect-dynamodb|schema|effect-dynamodb-geo|effect-dynamodb-workflow|language-service)/src/'; then
               TITLE=$(gh pr view "$N" --json title --jq '.title')
               BLOCKING="$BLOCKING\n  #$N  $TITLE"
             fi

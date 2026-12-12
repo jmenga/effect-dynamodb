@@ -10,6 +10,8 @@ on:
       - 'packages/effect-dynamodb/examples/**'
       - 'packages/effect-dynamodb-geo/src/**'
       - 'packages/effect-dynamodb-geo/examples/**'
+      - 'packages/effect-dynamodb-workflow/src/**'
+      - 'packages/effect-dynamodb-workflow/examples/**'
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
 

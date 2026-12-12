@@ -32,6 +32,7 @@ import {
   putItem,
   query,
   type Tables,
+  transactGet,
   transactWrite,
   UnreadableRequest,
   updateItem,
@@ -49,6 +50,7 @@ export const calls = {
   query: 0,
   getItem: 0,
   putItem: 0,
+  transactGetItems: 0,
   transactWriteItems: 0,
   updateItem: 0,
   deleteItem: 0,
@@ -326,6 +328,14 @@ const operations: Partial<DynamoClientService> = {
       }
       for (const { item, key } of inserts) store.set(key, item)
       return Effect.succeed({} as never)
+    }),
+  transactGetItems: (input) =>
+    Effect.suspend(() => {
+      calls.transactGetItems++
+      return answering(
+        () => Effect.succeed(transactGet(input as never, tables) as never),
+        failure("TransactGetItems"),
+      )
     }),
   transactWriteItems: (input) =>
     Effect.suspend(() => {

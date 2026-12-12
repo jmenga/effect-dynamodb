@@ -3,9 +3,9 @@ import { join, resolve } from "node:path"
 import { describe, expect, it } from "vitest"
 import { extractFromFile } from "../src/extract.js"
 import { verifySyncForPage } from "../src/sync.js"
+import { examples } from "./examples.js"
 
 const DOCS_DIR = resolve(import.meta.dirname, "../../docs/src/content/docs")
-const EXAMPLES_DIR = resolve(import.meta.dirname, "../../effect-dynamodb/examples")
 
 /**
  * Discover all MDX files that have region-attributed code blocks.
@@ -46,7 +46,12 @@ describe("Doc snippet sync", () => {
 
   for (const { mdxPath, slug } of pages) {
     it(`${slug} — snippets match example regions`, () => {
-      const result = verifySyncForPage(mdxPath, EXAMPLES_DIR)
+      const result = verifySyncForPage(mdxPath, (file) => {
+        const matches = examples.filter((example) => example.file === file)
+        if (matches.length !== 1)
+          expect.fail(`Expected one example named ${file}, found ${matches.length}`)
+        return matches[0]!.path
+      })
 
       for (const check of result.checks) {
         if (!check.matches) {
