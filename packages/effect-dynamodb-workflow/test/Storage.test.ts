@@ -243,6 +243,35 @@ it.effect(
   },
 )
 
+it.effect(
+  "charges both claim reads and the hard-stop planning read to their workflow operations",
+  () => {
+    const reports: ConsumedCapacity.OperationReport[] = []
+    const observe = ConsumedCapacity.layer({
+      onOperation: (report) => Effect.sync(() => void reports.push(report)),
+    })
+    const env = memory({ ...config, routes: { Task: route } })
+    const deferred = DurableDeferred.make("capacity", { success: Schema.String })
+    const live = Task.toLayer(() => DurableDeferred.await(deferred)).pipe(
+      Layer.provideMerge(env.backend),
+    )
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "claim-and-settle-capacity" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      yield* WorkflowEngine.WorkflowEngine.use((engine) => engine.interruptUnsafe(Task, id))
+      expect(yield* driver.drive(env.ticket("settle", id))).toBe("advanced")
+      const transactionalReads = (operation: string) =>
+        reports.find((report) => report.operation === operation)?.requestsByCommand
+          .TransactGetItems ?? 0
+      expect({
+        claim: transactionalReads("Workflow.Claim"),
+        settle: transactionalReads("Workflow.SettleHardStop"),
+      }).toEqual({ claim: 2, settle: 1 })
+    }).pipe(Effect.provide(live, { local: true }), Effect.provide(observe, { local: true }))
+  },
+)
+
 it.effect("refuses the prerelease FNV slice layout without rewriting it", () => {
   const env = memory({ ...config, routes: {} })
   return Effect.gen(function* () {

@@ -1,9 +1,17 @@
 import { it } from "@effect/vitest"
 import { Deferred, Effect, Fiber, Layer, Option, Schema, Tracer } from "effect"
 import { TestClock } from "effect/testing"
-import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
+import {
+  Activity,
+  DurableClock,
+  DurableDeferred,
+  DurableQueue,
+  Workflow,
+  WorkflowEngine,
+} from "effect/workflow"
+import { ConsumedCapacity } from "effect-dynamodb"
 import { expect } from "vitest"
-import { WorkflowDriver } from "../src/index.js"
+import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import { digestTarget, target } from "../src/internal/Storage.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 import { recordedSpan, recordingTracer, spanContext } from "./helpers/RecordingTracer.js"
@@ -20,6 +28,7 @@ const Task = workflow("TracedTask")
 const Child = workflow("TracedChild")
 const Answer = DurableDeferred.make("answer", { success: Schema.String })
 const settings = { ...config, routes: { TracedTask: route, TracedChild: route } }
+const capacity = ConsumedCapacity.layer()
 const admit = () => Task.execute({ id: "private input" }, { discard: true })
 const callback = (id: string) =>
   DurableDeferred.succeed(Answer, {
@@ -54,7 +63,9 @@ it.effect("links admission and the clock wake while keeping replay beneath the d
     const origin = traces.latest("TracedTask.execute")
     // Joining under a different span leaves the successful admission's context in place.
     expect(yield* admit()).toBe(id)
-    const sweep = yield* driver.sweep({ maxPages: 40 }).pipe(Effect.withSpan("First sweep"))
+    const sweep = yield* driver
+      .sweep({ maxPages: 40 })
+      .pipe(Effect.withSpan("First sweep"), Effect.provide(capacity, { local: true }))
     expect(sweep.advanced).toBe(1)
     const first = traces.latest("Workflow.Activate")
     const digest = yield* digestTarget(target({ workflowName: Task._tag, executionId: id }))
@@ -271,7 +282,11 @@ it.effect.each(["ready", "parked", "unsafe"] as const)(
       )
       expect(descendsFrom(signal, traces.latest("Cancel request"))).toBe(true)
       const ticket = env.ticket(mode === "unsafe" ? "settle" : "run", id)
-      expect(yield* driver.drive(ticket).pipe(Effect.withSpan("Cleanup driver"))).toBe("advanced")
+      expect(
+        yield* driver
+          .drive(ticket)
+          .pipe(Effect.withSpan("Cleanup driver"), Effect.provide(capacity, { local: true })),
+      ).toBe("advanced")
       const cleanup = traces.latest("Workflow.Activate")
       expect(recordedSpan(cleanup)).toMatchObject({
         parent: spanContext(traces.latest("Cleanup driver")),
@@ -292,13 +307,13 @@ it.effect.each(["ready", "parked", "unsafe"] as const)(
   },
 )
 
-it.effect(
-  "links a child to the parent activation and the parent wake to child-result delivery",
-  () => {
+it.effect.each([true, false])(
+  "honors child admission tracing enabled=%s and links the parent wake to child-result delivery",
+  (enabled) => {
     const env = memory(settings)
     const traces = recordingTracer()
     const live = Layer.merge(
-      Task.toLayer(({ id }) => Child.execute({ id })),
+      Task.toLayer(({ id }) => Child.execute({ id }).pipe(Effect.withTracerEnabled(enabled))),
       Child.toLayer(() => Effect.succeed("child result")),
     ).pipe(Layer.provideMerge(env.backend))
     return Effect.gen(function* () {
@@ -309,9 +324,10 @@ it.effect(
       const parent = traces.latest("Workflow.Activate")
       expect(env.run(parentId).state?.S).toBe("parked")
       const childId = yield* Child.executionId({ id: "private input" })
+      expect(env.run(childId).originTrace?.M?.spanId?.S).toBe(enabled ? parent.spanId : undefined)
       expect(yield* driver.drive(env.ticket("run", childId))).toBe("advanced")
       const child = traces.latest("Workflow.Activate")
-      expect(recordedSpan(child).links).toEqual([link("origin", parent)])
+      expect(recordedSpan(child).links).toEqual(enabled ? [link("origin", parent)] : [])
       expect(
         yield* driver.drive(env.ticket("in", childId)).pipe(Effect.withSpan("Delivery driver")),
       ).toBe("advanced")
@@ -329,6 +345,64 @@ it.effect(
     )
   },
 )
+
+it.effect("omits the signal context restored from an untraced durable queue producer", () => {
+  const env = memory(settings)
+  const traces = recordingTracer()
+  const queue = DurableQueue.make({
+    name: "TracedJobs",
+    payload: { id: Schema.String },
+    success: Schema.String,
+    idempotencyKey: ({ id }) => id,
+  })
+  const live = Layer.merge(
+    Task.toLayer((payload) => DurableQueue.process(queue, payload)),
+    DynamoWorkflow.queueConsumer(queue, () => Effect.succeed("processed")),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* admit()
+    expect(yield* driver.drive(env.ticket("run", id)).pipe(Effect.withTracerEnabled(false))).toBe(
+      "advanced",
+    )
+    expect(env.run(id).state?.S).toBe("parked")
+    expect(yield* driver.drive(env.ticket("queue"))).toBe("advanced")
+    expect(traces.latest("Workflow.QueueHandler").traceId).toBe("noop")
+    expect(env.rows("DueWork").find((row) => row.kind?.S === "run")?.signalTrace).toBeUndefined()
+    expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+    expect(recordedSpan(traces.latest("Workflow.Activate")).links).toEqual([
+      link("origin", traces.latest("TracedTask.execute")),
+    ])
+    expect((yield* Task.poll(id)).pipe(Option.getOrThrow)._tag).toBe("Complete")
+  }).pipe(
+    Effect.provide(live, { local: true }),
+    Effect.provideService(Tracer.Tracer, traces.tracer),
+  )
+})
+
+it.effect("ignores stored link contexts containing either Effect no-op identifier", () => {
+  const env = memory(settings)
+  const traces = recordingTracer()
+  const live = Task.toLayer(() => DurableDeferred.await(Answer)).pipe(
+    Layer.provideMerge(env.backend),
+  )
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* admit()
+    yield* driver.drive(env.ticket("run", id))
+    const origin = traces.latest("TracedTask.execute")
+    const previous = env.run(id).activationTrace!.M!
+    previous.spanId = { S: "noop" }
+    yield* callback(id)
+    const ready = env.rows("DueWork").find((row) => row.kind?.S === "run")!
+    ready.signalTrace!.M!.traceId = { S: "noop" }
+    expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+    expect(recordedSpan(traces.latest("Workflow.Activate")).links).toEqual([link("origin", origin)])
+  }).pipe(
+    Effect.provide(live, { local: true }),
+    Effect.provideService(Tracer.Tracer, traces.tracer),
+  )
+})
 
 it.effect(
   "reads a legacy header with no context and starts linking from its first traced claim",

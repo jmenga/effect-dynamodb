@@ -739,10 +739,10 @@ it.effect("settles an externally completed interrupt-only deferred without handi
   }).pipe(Effect.provide(live, { local: true }))
 })
 
-it.live(
+it.effect(
   "rejects a body offer sent after cancellation was delivered during transaction planning",
   () => {
-    const env = memory({ ...config, activationSliceMs: 4000, routes: { Task: route } })
+    const env = memory({ ...config, watchMs: config.renewMs, routes: { Task: route } })
     const planned = Deferred.makeUnsafe<void>()
     const release = Deferred.makeUnsafe<void>()
     env.faults.beforeTransaction = (request) => {
@@ -751,12 +751,13 @@ it.live(
       env.faults.beforeTransaction = undefined
       return Deferred.succeed(planned, undefined).pipe(Effect.andThen(Deferred.await(release)))
     }
-    const live = Task.toLayer(() =>
+    const live = Task.toLayer((_, id) =>
       Effect.gen(function* () {
         const queue = yield* PersistedQueue.make({ name: "racing-offer", schema: Schema.String })
         const offer = yield* queue.offer("work", { id: "one" }).pipe(Effect.forkDetach)
         yield* Workflow.addFinalizer(() =>
           Effect.gen(function* () {
+            expect(env.run(id).cancel?.S).toBe("delivering")
             yield* Deferred.succeed(release, undefined)
             const exit = yield* Fiber.await(offer)
             expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
@@ -770,12 +771,25 @@ it.live(
       const driver = yield* WorkflowDriver
       const id = yield* Task.execute({ id: "racing-offer" }, { discard: true })
       yield* Task.interrupt(id)
-      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      const drive = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      // The fenced send backs off before rechecking cancellation. Keep the lease clock fixed
+      // until that retry is armed, then wake only the retry, before the first watch or renewal.
+      const retryAt = yield* TestClock.testClockWith((clock) =>
+        Effect.gen(function* () {
+          while (true) {
+            const retry = clock.stateUnsafe().sleeps.find(([due]) => due < config.renewMs)
+            if (retry) return retry[0]
+            yield* Effect.sleep(1)
+          }
+        }).pipe(Effect.timeout(2000), TestClock.withLive),
+      )
+      yield* TestClock.adjust(retryAt)
+      expect(yield* Fiber.join(drive)).toBe("advanced")
       expect(env.run(id).state?.S).toBe("terminal")
       expect(env.run(id).cancelChildren?.BOOL).toBe(true)
       expect(env.rows("QueueItem")).toHaveLength(0)
       expect(env.rows("QueueValue")).toHaveLength(0)
-    }).pipe(Effect.provide(live, { local: true }))
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
   },
 )
 

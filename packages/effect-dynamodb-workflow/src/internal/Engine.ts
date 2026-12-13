@@ -1,4 +1,4 @@
-import { Cause, Data, Effect, Exit, Option, Schema } from "effect"
+import { Cause, Data, Effect, Exit, Option, References, Schema } from "effect"
 import { Workflow, WorkflowEngine } from "effect/workflow"
 import { WorkflowExpired, WorkflowRevisionError } from "../Errors.js"
 import type { Execution } from "./Execution.js"
@@ -55,11 +55,16 @@ export function makeEngine(
           if (options.parent && !source) return yield* badWire("StartJoin", "Execution")
           const linked = options.parent !== undefined && !options.detached
           const run = yield* currentActivation
+          const originTrace = (yield* References.TracerEnabled)
+            ? run
+              ? run.trace
+              : yield* currentTrace
+            : undefined
           const admission = execution.admit(
             key,
             source,
             linked,
-            run ? run.trace : yield* currentTrace,
+            originTrace,
             Effect.gen(function* () {
               const revision = storage.settings.routes.get(key.workflowName)?.current
               if (revision === undefined)
