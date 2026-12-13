@@ -8,6 +8,7 @@ const flag = Schema.Boolean
 const optional = Schema.optional
 const x = { workflowName: text, executionId: text }
 const q = { queueName: text, itemId: text }
+const traceContext = Schema.Struct({ traceId: text, spanId: text, sampled: flag })
 
 const execution = Schema.Struct({
   ...x,
@@ -28,6 +29,9 @@ const execution = Schema.Struct({
   inDone: optional(flag),
   outDone: optional(flag),
   cancelChildren: optional(flag),
+  originTrace: optional(traceContext),
+  activationTrace: optional(traceContext),
+  pendingTrace: optional(traceContext),
 })
 
 const result = Schema.Struct({
@@ -74,6 +78,8 @@ const ticketSchema = Schema.Struct({
   slice: integer,
   due: integer,
   revocationEpoch: optional(integer),
+  readyReason: optional(Schema.Literals(["wake", "handoff"])),
+  signalTrace: optional(traceContext),
   stage: optional(
     Schema.Literals(["invocation", "activity", "signal", "deferred", "clock", "in", "out"]),
   ),
@@ -112,6 +118,7 @@ const storedLayout = Schema.Struct({
 type Defined<T, K extends keyof T> = { readonly [P in K]-?: Exclude<T[P], undefined> }
 
 export type Header = typeof execution.Type
+export type TraceContext = typeof traceContext.Type
 export type ActiveHeader = Header &
   Defined<
     Header,

@@ -1,5 +1,5 @@
 import node from "node:process"
-import { Cause, Clock, Effect, Exit, Layer, ManagedRuntime } from "effect"
+import { Cause, Clock, Effect, Exit, Layer, ManagedRuntime, Tracer } from "effect"
 import { DurableQueue, WorkflowEngine } from "effect/workflow"
 import { DynamoClient } from "effect-dynamodb"
 import {
@@ -11,6 +11,7 @@ import {
 } from "../../src/index.js"
 import { clientLayer, intercept, layout, puts, type Request, timings } from "./ConnectedClient.js"
 import { frozenAt } from "./ControlledClock.js"
+import { recordedSpan, recordingTracer } from "./RecordingTracer.js"
 import { type Event, handler, Job, Jobs, routes } from "./WorkerWorkflows.js"
 
 export type Barrier = {
@@ -45,6 +46,7 @@ export type Command = {
   readonly frozenTime?: number
   readonly layout?: DynamoWorkflow.Layout
   readonly sweep?: SweepOptions
+  readonly trace?: boolean
 }
 
 function matches(request: Request, transition: Barrier["transition"]) {
@@ -80,7 +82,13 @@ function matches(request: Request, transition: Barrier["transition"]) {
 // barrier can't release itself or mutate the coordinator's sink.
 const releases = new Set<unknown>()
 node.on("message", (message) => releases.add(message))
+const command: Command = JSON.parse(node.argv[2] ?? "{}")
+const traces = command.trace ? recordingTracer() : undefined
+const postTraces = () => {
+  if (traces) node.send?.({ name: "traces", value: traces.spans.map((span) => recordedSpan(span)) })
+}
 const post = (event: Event) => {
+  if (event.name === "barrier") postTraces()
   node.send?.(event)
 }
 const report = (event: Event) => Effect.sync(() => post(event))
@@ -90,7 +98,6 @@ const pause = (event: Event) =>
     while (!releases.delete(event.name)) yield* Effect.sleep(10)
   })
 
-const command: Command = JSON.parse(node.argv[2] ?? "{}")
 const store = DynamoWorkflow.makeStore(command.layout ?? layout)
 let reached = false
 const hooked = Layer.effect(
@@ -191,12 +198,19 @@ const task = Effect.gen(function* () {
 const outcome = await runtime.runPromiseExit(
   Effect.gen(function* () {
     const clock = yield* Clock.Clock
+    const invocation = traces
+      ? task.pipe(
+          Effect.withSpan(`Process.${command.action}`),
+          Effect.provideService(Tracer.Tracer, traces.tracer),
+        )
+      : task
     return yield* command.frozenTime === undefined
-      ? task
-      : task.pipe(Effect.provideService(Clock.Clock, frozenAt(clock, command.frozenTime)))
+      ? invocation
+      : invocation.pipe(Effect.provideService(Clock.Clock, frozenAt(clock, command.frozenTime)))
   }),
 )
 await runtime.dispose()
+postTraces()
 if (Exit.isSuccess(outcome)) node.send?.({ name: "done", value: outcome.value })
 else node.send?.({ name: "error", value: Cause.pretty(outcome.cause) })
 

@@ -20,6 +20,7 @@ import type { Results } from "./Results.js"
 import type { Signals } from "./Signals.js"
 import { digestTarget, type Storage, sameKey, target } from "./Storage.js"
 import type { Supervisor } from "./Supervisor.js"
+import { currentTrace } from "./Tracing.js"
 import { badWire, encodeExit } from "./Wire.js"
 
 class DurableDeferredInterrupted extends Data.TaggedError("DurableDeferredInterrupted")<{}> {
@@ -53,10 +54,12 @@ export function makeEngine(
           const source = yield* currentSource
           if (options.parent && !source) return yield* badWire("StartJoin", "Execution")
           const linked = options.parent !== undefined && !options.detached
+          const run = yield* currentActivation
           const admission = execution.admit(
             key,
             source,
             linked,
+            run ? run.trace : yield* currentTrace,
             Effect.gen(function* () {
               const revision = storage.settings.routes.get(key.workflowName)?.current
               if (revision === undefined)
@@ -70,7 +73,6 @@ export function makeEngine(
             }),
           )
           if (source && linked && !sameKey(source.key, key)) {
-            const run = yield* currentActivation
             yield* admission.pipe(
               Effect.onInterrupt(() =>
                 Effect.sync(() => {

@@ -185,6 +185,16 @@ const redriveFailedIndexItem = (itemId: string) =>
   WorkflowDriver.use((driver) => driver.redrive(indexQueueName, itemId))
 // #endregion
 
+// #region trace-activations
+const tracedSubmit = (key: string) => submit(key).pipe(Effect.withSpan("Import request"))
+const tracedApprove = (token: DurableDeferred.Token) =>
+  approve(token).pipe(Effect.withSpan("Approval callback"))
+const tracedSweep = (context: Deadline) =>
+  Lambda.scheduled({}, context, { maxPages: 40, maxClaims: 32 }).pipe(
+    Effect.withSpan("Scheduled workflow sweep"),
+  )
+// #endregion
+
 // #region trace-redaction
 const redactedTraceJson = Layer.effect(
   OtlpSerialization.OtlpSerialization,
@@ -242,18 +252,21 @@ async function walkthrough() {
   try {
     const db = await provisioning.runPromise(provision(tableName))
     try {
-      const { executionId, token } = await withRuntime(submit("report.csv"))
-      await withRuntime(approve(token))
+      const { executionId, token } = await withRuntime(tracedSubmit("report.csv"))
+      let approved = false
       for (let pass = 0; pass < 20; pass++) {
         // #region cold-sweep
         const worker = ManagedRuntime.make(local)
         const result = await worker.runPromise(
-          Lambda.scheduled({}, { getRemainingTimeInMillis: () => 15_000 }, {
-            maxPages: 40,
-            maxClaims: 32,
-          }).pipe(Effect.andThen(Import.poll(executionId))),
+          tracedSweep({ getRemainingTimeInMillis: () => 15_000 }).pipe(
+            Effect.andThen(Import.poll(executionId)),
+          ),
         ).finally(() => worker.dispose())
         // #endregion
+        if (!approved && result._tag === "Some" && result.value._tag === "Suspended") {
+          await withRuntime(tracedApprove(token))
+          approved = true
+        }
         if (result._tag === "Some" && result.value._tag === "Complete") {
           const value = await Effect.runPromise(result.value.exit)
           if (value !== "imported:report.csv (indexed:report.csv)") {

@@ -1,4 +1,15 @@
-import { Cause, Clock, Duration, Effect, Exit, Fiber, Option, Schedule, Schema } from "effect"
+import {
+  Cause,
+  Clock,
+  type Context,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Option,
+  Schedule,
+  Schema,
+} from "effect"
 import { Entity } from "effect-dynamodb"
 import {
   type DriverError,
@@ -20,7 +31,7 @@ import type { CursorRow } from "./Definitions.js"
 import { type Delivery, invalidCursor } from "./Delivery.js"
 import { bindDriver, type Consume, type StreamRecord } from "./DriverBridge.js"
 import type { Execution } from "./Execution.js"
-import { cleanWorkerContext } from "./Live.js"
+import { cleanWorkerContext, keepParentSpan } from "./Live.js"
 import {
   component,
   indexName,
@@ -107,6 +118,9 @@ function within<A>(
     Effect.flatMap((answer) => (Option.isSome(answer) ? Effect.succeed(answer.value) : deadline)),
   )
 }
+
+const driverContext = (context: Context.Context<never>) =>
+  keepParentSpan(context, cleanWorkerContext(context))
 
 export const driver = Effect.fnUntraced(function* (
   storage: Storage,
@@ -334,7 +348,7 @@ export const driver = Effect.fnUntraced(function* (
         advance,
       )
       return outcome ? "advanced" : "stale"
-    }).pipe(Effect.updateContext<never, never>(cleanWorkerContext))
+    }).pipe(Effect.updateContext<never, never>(driverContext))
 
   const streamHint = Effect.fnUntraced(function* (record: StreamRecord) {
     if (record?.eventName === "REMOVE") return Option.none<Hint>()
@@ -672,7 +686,7 @@ export const driver = Effect.fnUntraced(function* (
       }
       if (completedVisits === 0 && reportedFailure) return yield* reportedFailure
       return stats
-    }).pipe(Effect.updateContext<never, never>(cleanWorkerContext))
+    }).pipe(Effect.updateContext<never, never>(driverContext))
 
   const run: DriverService["run"] = (options = {}) =>
     Effect.gen(function* () {
@@ -714,7 +728,7 @@ export const driver = Effect.fnUntraced(function* (
         yield* Effect.sleep(idleInterval)
         if (idle) idleInterval = Math.min(idleInterval * 2, maxIdleInterval)
       }
-    }).pipe(Effect.scoped, Effect.updateContext<never, never>(cleanWorkerContext))
+    }).pipe(Effect.scoped, Effect.updateContext<never, never>(driverContext))
 
   return bindDriver(
     {

@@ -163,10 +163,9 @@ Scheduled events can run against cold runtimes. There is no need for worker memo
 ```typescript region="cold-sweep" example="guide-workflow.ts"
 const worker = ManagedRuntime.make(local)
 const result = await worker.runPromise(
-  Lambda.scheduled({}, { getRemainingTimeInMillis: () => 15_000 }, {
-    maxPages: 40,
-    maxClaims: 32,
-  }).pipe(Effect.andThen(Import.poll(executionId))),
+  tracedSweep({ getRemainingTimeInMillis: () => 15_000 }).pipe(
+    Effect.andThen(Import.poll(executionId)),
+  ),
 ).finally(() => worker.dispose())
 ```
 
@@ -414,9 +413,25 @@ The `effect_dynamodb.workflow.open_pins` histogram samples an execution's durabl
 
 ### Trace export
 
-Backend spans use domain-separated SHA-256 digests as their `workflow.target` attributes. Effect 4.2.0 attaches the actual durable ID as `executionId` on the public `<WorkflowName>.execute`, `.poll`, `.interrupt`, and `.resume` spans. Effect derives that ID from the workflow name and idempotency key, and the attribute can correlate a trace directly with a stored execution.
+Each `Workflow.Activate` span is a child of the current driver span. Replay, activities, and engine operations appear beneath it. The activation records `workflow.name`, the hashed `workflow.target`, the handler's `workflow.revision`, the owner `workflow.epoch`, and `workflow.reason` (`run`, `wake`, `takeover`, `handoff`, or `cleanup`). Follow the links labeled by `workflow.link` to the admission span (`origin`), the preceding activation (`previous`), or the wake signal (`signal`). A child workflow's origin is its parent's activation. The driver trace determines sampling.
 
-When your telemetry must omit durable IDs, filter `executionId` before export. This OTLP/HTTP JSON configuration uses `Effect` and `Layer` from `effect` and `OtlpSerialization` and `OtlpTracer` from `effect/observability`. Supply the collector's traces URL and an HTTP client layer such as `FetchHttpClient.layer` from `effect/http`. Install the resulting tracer alongside your workflow layer in the runtime that calls `execute` and `poll`. The filter applies to span attributes in the outgoing trace batches. It does not touch span status messages or exception events: when a parent awaits a child that was interrupted, Effect's defect message names the child's execution ID, and the exporter sends it as the span's `status.message` and in its `exception.message` and `exception.stacktrace` event attributes. When durable IDs must not leave the process, sanitize or drop those fields as well.
+The example submits the import, lets a scheduled worker park it, then approves it from a separate runtime. The next sweep shows an activation linked to `Import.execute`, the activation that parked, and the callback's `Workflow.CompleteDeferred` span.
+
+```typescript region="trace-activations" example="guide-workflow.ts"
+const tracedSubmit = (key: string) => submit(key).pipe(Effect.withSpan("Import request"))
+const tracedApprove = (token: DurableDeferred.Token) =>
+  approve(token).pipe(Effect.withSpan("Approval callback"))
+const tracedSweep = (context: Deadline) =>
+  Lambda.scheduled({}, context, { maxPages: 40, maxClaims: 32 }).pipe(
+    Effect.withSpan("Scheduled workflow sweep"),
+  )
+```
+
+Links use optional context saved by the existing DynamoDB transactions. Older rows start linking as new claims and signals record context. During a rolling deploy, 1.49.0 workers can process these rows and may drop trace context when they replace them. A signal that arrives before admission or has no effect on scheduling has no wake link. Several signals coalescing before the next claim share one signal link. A killed worker can leave a link to a span that never reached the collector.
+
+Backend spans use domain-separated SHA-256 digests as their `workflow.target` attributes. The new trace attributes contain workflow metadata and span identifiers. Effect 4.2.0 also attaches the actual durable ID as `executionId` on its own workflow and engine spans.
+
+When your telemetry must omit durable IDs, filter `executionId` before export. This OTLP/HTTP JSON configuration uses `Effect` and `Layer` from `effect` and `OtlpSerialization` and `OtlpTracer` from `effect/observability`. Supply the collector's traces URL and an HTTP client layer such as `FetchHttpClient.layer` from `effect/http`. Install the tracer alongside the workflow layer in the caller, callback, and driver runtimes. The filter covers span attributes. When a parent awaits a child that was interrupted, Effect's defect message names the child's execution ID. The exporter includes it in `status.message` and in the `exception.message` and `exception.stacktrace` event attributes. When durable IDs must stay in the process, sanitize or drop those fields as well.
 
 ```typescript region="trace-redaction" example="guide-workflow.ts"
 const redactedTraceJson = Layer.effect(

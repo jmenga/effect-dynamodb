@@ -19,6 +19,7 @@ import {
   wallMillis,
   withoutRevision,
 } from "./Storage.js"
+import { currentTrace } from "./Tracing.js"
 import { badWire } from "./Wire.js"
 
 export function invalidCursor(error: unknown) {
@@ -118,7 +119,9 @@ export function delivery(storage: Storage, execution: Execution) {
     if (parent.state === "terminal" || parent.state === "hardStop") {
       return { actions: [check, storage.hcheck(parent)], continuation }
     }
-    const plan = execution.wake(yield* activeHeader(parent, "DeliverInbound"), now, "automatic")
+    const plan = execution.wake(yield* activeHeader(parent, "DeliverInbound"), now, "automatic", {
+      signalTrace: yield* currentTrace,
+    })
     return { ...plan, actions: [check, ...plan.actions], continuation }
   })
 
@@ -150,7 +153,11 @@ export function delivery(storage: Storage, execution: Execution) {
     if (c.pins === 0) return yield* badWire("ReleaseOutbound", "Execution")
     const plan =
       h.cancelChildren && c.state !== "terminal" && c.state !== "hardStop"
-        ? execution.wake(c, now, "explicit", { cancel: true, releasePin: true })
+        ? execution.wake(c, now, "explicit", {
+            cancel: true,
+            releasePin: true,
+            signalTrace: yield* currentTrace,
+          })
         : {
             actions: [
               storage.hreplace(

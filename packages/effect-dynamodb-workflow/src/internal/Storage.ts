@@ -621,6 +621,8 @@ export const bindStorage: (
       due,
       clockName: options?.clockName,
       revocationEpoch: options?.revocationEpoch,
+      readyReason: options?.readyReason,
+      signalTrace: options?.signalTrace,
       stage: options?.stage,
     }
   }
@@ -732,6 +734,8 @@ type TicketOptions = {
   readonly revision?: string
   readonly clockName?: string
   readonly revocationEpoch?: number
+  readonly readyReason?: Ticket["readyReason"]
+  readonly signalTrace?: Ticket["signalTrace"]
   readonly stage?: Ticket["stage"]
 }
 

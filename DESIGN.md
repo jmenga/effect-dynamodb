@@ -9732,6 +9732,12 @@ Logical slices use MurmurHash3 separately from the ORM's physical shard hash.
 The layout check refuses the prerelease FNV slice layout. Sweep workers reserve
 groups of slots with a shared turn, and the recurring loop backs off on empty passes.
 It reports partial sweep failures with a counter and logs hashed target identifiers.
+Each `Workflow.Activate` span is a child of the current driver span. It links to the
+admission, previous activation, and wake signal when their trace contexts are available.
+Admission, claim, and signal transitions store those contexts in optional header and
+due-ticket attributes in their existing transactions. A 1.49.0 worker ignores the
+attributes on read and may discard them on replacement, which can leave gaps during
+a rolling deploy. Backend activation attributes use the hashed `workflow.target`.
 Hosts restart an unhealthy worker runtime, including a cached Lambda runtime.
 Every activation must fit the full replay prefix and its next step. Queue cleanup
 walks bounded pages and retains workflow-owned queue evidence until the source
