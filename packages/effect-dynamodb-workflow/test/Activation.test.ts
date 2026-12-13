@@ -290,8 +290,25 @@ it.effect(
       yield* Deferred.await(started)
       const recovery = env.ticket("run", id)
       yield* Task.resume(id)
-      env.faults.afterWrite = (items) => items.some((item) => item.state?.S === "running")
+      let renewedWrite = false
+      env.faults.afterWrite = (items) => {
+        const hit = items.some((item) => item.state?.S === "running")
+        if (hit) renewedWrite = true
+        return hit
+      }
+      // Wait for the heartbeat timer to be armed, advance to it, then wait for
+      // the renewal write to commit: its storage work can still be in flight.
+      yield* TestClock.testClockWith((clock) =>
+        Effect.gen(function* () {
+          while (!clock.stateUnsafe().sleeps.some(([due]) => due === config.renewMs)) {
+            yield* Effect.sleep(1)
+          }
+        }).pipe(Effect.timeout(2000), TestClock.withLive),
+      )
       yield* TestClock.adjust(config.renewMs)
+      yield* Effect.gen(function* () {
+        while (!renewedWrite) yield* Effect.sleep(1)
+      }).pipe(Effect.timeout(2000), TestClock.withLive)
       expect(env.run(id).pending?.S).toBe("explicit")
       expect(Number(env.run(id).leaseUntil?.N)).toBe(config.leaseMs + config.renewMs)
       expect(yield* driver.drive(recovery)).toBe("stale")
