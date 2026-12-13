@@ -427,7 +427,7 @@ const tracedSweep = (context: Deadline) =>
   )
 ```
 
-Links use optional context saved by the existing DynamoDB transactions. Older rows start linking as new claims and signals record context. During a rolling deploy, 1.49.0 workers can process these rows and may drop trace context when they replace them. A signal that arrives before admission or has no effect on scheduling has no wake link. Several signals coalescing before the next claim share one signal link. A killed worker can leave a link to a span that never reached the collector.
+Links use optional context saved by the existing DynamoDB transactions. Older rows start linking as new claims and signals record context. During a rolling deploy, 1.49.0 workers can process these rows and may drop trace context when they replace them. A signal that arrives before admission or has no effect on scheduling has no wake link. Several signals coalescing before the next claim share one signal link. A killed worker can leave a link to a span that never reached the collector. With consumed-capacity spans enabled, the `Workflow.Claim` and `Workflow.SettleHardStop` capacity spans start before the activation span exists, so they sit under the driver's span. Run the driver under a span, as above, to keep them in the activation's trace.
 
 Backend spans use domain-separated SHA-256 digests as their `workflow.target` attributes. The new trace attributes contain workflow metadata and span identifiers. Effect 4.2.0 also attaches the actual durable ID as `executionId` on its own workflow and engine spans.
 
