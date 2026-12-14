@@ -491,6 +491,32 @@ describe("the activation hook", () => {
 })
 
 /** Drives `id`'s run ticket with `decide` as the hook and returns what is left behind. */
+/** Ticks the test clock until `fiber` ends, so a hook that never answers reaches its timeout. */
+const ticks = (fiber: Fiber.Fiber<unknown, unknown>) =>
+  Effect.gen(function* () {
+    for (let i = 0; i < 400 && fiber.pollUnsafe() === undefined; i++) yield* TestClock.adjust(50)
+  })
+
+/**
+ * Moves the test clock only to a sleep due within `horizon` ms, such as a conflict backoff, until
+ * `fiber` ends. Blind ticks also move it while the drive awaits real work, such as a digest, so
+ * under load they spend a tight budget at random; this moves it only while the drive waits on a
+ * sleep, which costs it exactly that sleep.
+ */
+const sleepsWithin = (horizon: number) => (fiber: Fiber.Fiber<unknown, unknown>) =>
+  Effect.gen(function* () {
+    const clock = yield* TestClock.testClockWith(Effect.succeed)
+    for (let i = 0; i < 10_000 && fiber.pollUnsafe() === undefined; i++) {
+      const { timestamp, sleeps } = clock.stateUnsafe()
+      const due = sleeps.find(([at]) => at - timestamp <= horizon)?.[0]
+      if (due === undefined) yield* Effect.sleep(1).pipe(TestClock.withLive)
+      else yield* TestClock.adjust(due - timestamp)
+    }
+  })
+
+/** Leaves the test clock to the faults, which move it themselves. */
+const still = (fiber: Fiber.Fiber<unknown, unknown>) => Fiber.await(fiber).pipe(Effect.asVoid)
+
 const deferredBy = (
   decide: (
     activation: ActivationHook.Activation,
@@ -498,6 +524,7 @@ const deferredBy = (
   options: Partial<Options> = {},
   prepare?: (id: string) => Effect.Effect<void, unknown, DynamoClient | TableConfig>,
   fault?: (env: ReturnType<typeof hooked>, id: string) => void,
+  advance: (fiber: Fiber.Fiber<unknown, unknown>) => Effect.Effect<void> = ticks,
 ) => {
   let calls = 0
   let bodies = 0
@@ -526,9 +553,7 @@ const deferredBy = (
     const header = env.run(id)
     const now = yield* Clock.currentTimeMillis
     const disposition = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
-    // Let a hook that never answers reach its timeout.
-    for (let i = 0; i < 400 && disposition.pollUnsafe() === undefined; i++)
-      yield* TestClock.adjust(50)
+    yield* advance(disposition)
     const outcome = yield* Fiber.await(disposition).pipe(
       Effect.map((exit) => (exit._tag === "Success" ? exit.value : exit.cause)),
     )
@@ -661,7 +686,7 @@ describe("a hook that fails or is refused defers the ticket and claims nothing",
     () =>
       Effect.gen(function* () {
         // 800 ms slice, 100 ms reserve: the retries' backoff would spend the claim's budget.
-        const result = yield* deferredBy(createTaken, {}, takenRow)
+        const result = yield* deferredBy(createTaken, {}, takenRow, undefined, sleepsWithin(250))
         expectDeferred(result)
         expect(result.calls).toBe(1)
       }),
@@ -671,17 +696,25 @@ describe("a hook that fails or is refused defers the ticket and claims nothing",
     Effect.gen(function* () {
       // The claim's round trip takes 600 of the slice's 700 ms, leaving 100 ms: under the
       // 175 ms minBodyMs the claim needed, yet enough for the deferral, which runs no body.
-      const result = yield* deferredBy(createTaken, {}, takenRow, (env) => {
-        let slowed = false
-        env.faults.beforeTransaction = (input) => {
-          const claim = (input.TransactItems ?? []).some(
-            ({ Put }) => entity(Put?.Item) === "Wf1Execution" && Put?.Item?.state?.S === "running",
-          )
-          if (!claim || slowed) return Effect.void
-          slowed = true
-          return Effect.sleep(600)
-        }
-      })
+      // The fault moves the clock itself, so nothing else does: the 100 ms are exact.
+      const result = yield* deferredBy(
+        createTaken,
+        {},
+        takenRow,
+        (env) => {
+          let slowed = false
+          env.faults.beforeTransaction = (input) => {
+            const claim = (input.TransactItems ?? []).some(
+              ({ Put }) =>
+                entity(Put?.Item) === "Wf1Execution" && Put?.Item?.state?.S === "running",
+            )
+            if (!claim || slowed) return Effect.void
+            slowed = true
+            return TestClock.adjust(600)
+          }
+        },
+        still,
+      )
       expectDeferred(result)
       expect(result.calls).toBe(1)
     }),
