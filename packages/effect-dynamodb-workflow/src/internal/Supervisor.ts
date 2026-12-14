@@ -84,8 +84,8 @@ export function supervisor(
     key: ExecutionKey,
     ticket: Ticket,
     options: DriveOptions & {
-      /** Moves the driver's own cap later by the time the claim took (design #302 §9). */
-      readonly extend?: (ms: number) => void
+      /** Restarts the driver's own cap at the claim's commit (design #302 §9). */
+      readonly restartAt?: (at: bigint) => void
     },
   ) {
     const id = target(key)
@@ -116,6 +116,8 @@ export function supervisor(
       })
     const requireBudget = budgetAbove(floor, true)
     const sendBudget = settings.activation ? budgetAbove(floor, false) : requireBudget
+    // A deferral runs no body: any budget left before the reserve sends it (#302 §9).
+    const deferBudget = budgetAbove(0, true)
     yield* requireBudget
     return yield* execution.claim(ticket, key, {
       registered: (revision) =>
@@ -131,15 +133,16 @@ export function supervisor(
           return yield* jsonValue(value, "RunResult")
         }),
       sendBudget,
+      deferBudget,
       snapshotBudget: sliceBudget,
       // With a hook, the body's slice starts at the commit, so neither the
       // snapshot nor the hook comes out of it (#302 §9).
       activate: (claim) =>
         settings.activation
           ? Effect.suspend(() => {
-              // Neither does the claim come out of the driver's own cap; the caller's budget
+              // Nor of the driver's own cap, which restarts there too; the caller's budget
               // still binds.
-              options.extend?.(elapsedMs(began, claim.committed))
+              options.restartAt?.(claim.committed)
               return runClaimed(claim, began, availableFrom(claim.committed))
             })
           : runClaimed(claim, began, available),

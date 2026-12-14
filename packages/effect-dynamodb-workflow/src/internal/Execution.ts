@@ -90,6 +90,8 @@ export type ClaimRun = {
   ) => Effect.Effect<Schema.Json, DriverError>
   /** Gates the claim's planner reads and its send. */
   readonly sendBudget: Effect.Effect<void, WorkflowDeadline>
+  /** Gates a deferral's send, which runs no body, so it needs no `minBodyMs`. */
+  readonly deferBudget: Effect.Effect<void, WorkflowDeadline>
   readonly snapshotBudget: Effect.Effect<number>
   readonly activate: (claim: Claim) => Effect.Effect<Disposition, DriverError>
   /** Publishes a hook park to local result listeners. */
@@ -675,7 +677,7 @@ export function execution(storage: Storage, hook?: HookInternals) {
   const storeEntities: ReadonlySet<unknown> = new Set(Object.values(storage.table.entities))
 
   const claim = Effect.fnUntraced(function* (candidate: Ticket, key: ExecutionKey, run: ClaimRun) {
-    const { registered, sendBudget, snapshotBudget, activate } = run
+    const { registered, sendBudget, deferBudget, snapshotBudget, activate } = run
     const scope = yield* Effect.scope
     const driverContext = yield* Effect.context()
     const id = target(key)
@@ -705,7 +707,7 @@ export function execution(storage: Storage, hook?: HookInternals) {
         "ActivationDefer",
         digest,
         commit("ActivationDefer", id, [storage.hcheck(h), storage.tmove(current, next, now)], {
-          requireBudget: sendBudget,
+          requireBudget: deferBudget,
           reconciled: readRun("ActivationDefer", key).pipe(
             Effect.map(([, due]) => due?.generation === next.generation),
           ),

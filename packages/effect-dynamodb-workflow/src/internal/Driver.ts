@@ -80,8 +80,8 @@ const bounded = (value: number | undefined, defaultValue: number, max: number, s
 
 /** What is left of the caller's budget and the driver's own cap, the cap movable later. */
 export type TimeBudget = (() => number) & {
-  /** Starts the driver's own cap `ms` later; the caller's budget still binds. */
-  readonly extend: (ms: number) => void
+  /** Restarts the driver's own cap at monotonic time `at`; the caller's budget still binds. */
+  readonly restartAt: (at: bigint) => void
 }
 
 function timeBudget(options: DriveOptions, fallback: number) {
@@ -95,8 +95,8 @@ function timeBudget(options: DriveOptions, fallback: number) {
           : Math.min(fallback - elapsedMs(start, clock.monotonicTimeNanosUnsafe()), caller)
       }
       return Object.assign(remaining, {
-        extend: (ms: number) => {
-          if (ms > 0) start += BigInt(Math.round(ms * 1_000_000))
+        restartAt: (at: bigint) => {
+          if (at > start) start = at
         },
       })
     }),
@@ -348,13 +348,16 @@ export const driver = Effect.fnUntraced(function* (
       yield* observeMillis("DueAge", now - ticket.due, ticket.kind)
       if (ticket.kind === "run")
         // With a hook, the body's slice starts at the claim's commit, and so does the drive's
-        // own cap: activate moves it by the time the claim took (design #302 §9, D22).
+        // own cap: activate restarts it there (design #302 §9, D22).
         return yield* settings.activation
           ? withinMoving(
               "Activate",
               target(key),
               remainingMillis,
-              supervisor.activate(key, ticket, { remainingMillis, extend: remainingMillis.extend }),
+              supervisor.activate(key, ticket, {
+                remainingMillis,
+                restartAt: remainingMillis.restartAt,
+              }),
             )
           : within(
               "Activate",

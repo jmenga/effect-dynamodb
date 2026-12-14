@@ -663,13 +663,35 @@ describe("a hook that fails or is refused defers the ticket and claims nothing",
         // 800 ms slice, 100 ms reserve: the retries' backoff would spend the claim's budget.
         const result = yield* deferredBy(createTaken, {}, takenRow)
         expectDeferred(result)
-        expect(result.calls).toBeGreaterThanOrEqual(1)
+        expect(result.calls).toBe(1)
       }),
+  )
+
+  it.effect("sends the deferral of a caller loss with less than minBodyMs of budget left", () =>
+    Effect.gen(function* () {
+      // The claim's round trip takes 600 of the slice's 700 ms, leaving 100 ms: under the
+      // 175 ms minBodyMs the claim needed, yet enough for the deferral, which runs no body.
+      const result = yield* deferredBy(createTaken, {}, takenRow, (env) => {
+        let slowed = false
+        env.faults.beforeTransaction = (input) => {
+          const claim = (input.TransactItems ?? []).some(
+            ({ Put }) => entity(Put?.Item) === "Wf1Execution" && Put?.Item?.state?.S === "running",
+          )
+          if (!claim || slowed) return Effect.void
+          slowed = true
+          return Effect.sleep(600)
+        }
+      })
+      expectDeferred(result)
+      expect(result.calls).toBe(1)
+    }),
   )
 
   it.live("defers a synchronous hook that overruns timeoutMs", () => {
     let bodies = 0
-    const env = hooked({ ...config, ...routes, activation: { timeoutMs: 15, retryMs: 5000 } }, () =>
+    // A roomy slice, so only the 15 ms bound is tight however slowly the test runs.
+    const options = { ...config, ...routes, activationSliceMs: 30000, leaseMs: 40000 }
+    const env = hooked({ ...options, activation: { timeoutMs: 15, retryMs: 5000 } }, () =>
       Effect.sync(() => {
         // Holds the event loop past the bound, so the timer can't fire first.
         const end = Date.now() + 70
