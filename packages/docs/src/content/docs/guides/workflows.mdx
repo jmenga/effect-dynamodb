@@ -371,7 +371,7 @@ Use a dedicated workflow table and bucket. Apply each IAM policy statement set t
 
 An activation hook decides, for each activation, whether the body runs, and can commit the application's own writes atomically with that decision. Configure it to stop an execution that keeps dying or keeps yielding without progress, or to keep an audit of the activations it displaced.
 
-The driver calls the hook on every claim: the first run, a wake, a handoff at the slice deadline, a takeover after the owner died, and a cooperative cancellation's cleanup claim. It never runs for hard-stop settlement. It runs after the claim has been validated and before the claim transaction is sent. It returns `ActivationHook.Continue()` to claim and run the body, or `ActivationHook.Park()` to park the execution instead. Either may carry `writes`, transaction items that commit in the same transaction as the claim or the park, or not at all.
+The driver calls the hook on every claim: the first run, a wake, a handoff at the slice deadline, a takeover after the owner died, and a cooperative cancellation's cleanup claim. It never runs for hard-stop settlement or for queue consumers' claims, which have their own attempts and dead letters. It runs after the claim has been validated and before the claim transaction is sent. It returns `ActivationHook.Continue()` to claim and run the body, or `ActivationHook.Park()` to park the execution instead. Either may carry `writes`, transaction items that commit in the same transaction as the claim or the park, or not at all.
 
 The hook receives an `ActivationHook.Activation`: the workflow name, execution ID and pinned revision, the owner and epoch this claim will commit, the `reason` (`run`, `wake`, `handoff`, `takeover` or `cleanup`), `cancelling`, `resumeRequested`, the journal marker, the no-progress counts in `stalls`, and the `predecessor`, if any. The predecessor names the previous activation's owner and epoch and how it ended:
 
@@ -384,7 +384,7 @@ The hook receives an `ActivationHook.Activation`: the workflow name, execution I
 | `parked` | Was parked by the hook and resumed explicitly |
 | `blocked` | Was parked by the engine for an oversize payload and resumed explicitly |
 
-The engine keeps two no-progress counts on the workflow header, at no extra request. `stalls.deaths` counts consecutive owner deaths. `stalls.idleYields` counts consecutive timed yields with no new journal entry. Any other ending, or a timed yield that made progress, resets both. An `interrupt` leaves them unchanged. Park on deaths at a higher threshold than on idle yields: sustained throttling stops activations with nothing written, so it shows up as owner deaths though the body is healthy.
+The engine keeps two no-progress counts on the workflow header, at no extra request. Both count claims since the last progress, by how the predecessor ended. `stalls.deaths` counts owner deaths, and `stalls.idleYields` counts timed yields with no new journal entry; each leaves the other count unchanged. A timed yield that made progress, `suspended`, `parked` or `blocked` resets both, and an `interrupt` leaves both unchanged. Park on deaths at a higher threshold than on idle yields: sustained throttling stops activations with nothing written, so it shows up as owner deaths though the body is healthy.
 
 ```typescript region="activation-policy" example="guide-workflow.ts"
 // The engine keeps the no-progress counts, so this policy sends no request of its own.

@@ -1,9 +1,9 @@
 import { it } from "@effect/vitest"
-import { Context, Effect, Layer, Schema } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer, Option, Schema } from "effect"
 import { Activity, DurableDeferred, Workflow } from "effect/workflow"
 import { DynamoClient, DynamoSchema, Entity, Table } from "effect-dynamodb"
 import { expect } from "vitest"
-import { ActivationHook, DynamoWorkflow, WorkflowDriver } from "../src/index.js"
+import { ActivationHook, DynamoWorkflow, type Options, WorkflowDriver } from "../src/index.js"
 import { describeConnected, fixture } from "./helpers/Connected.js"
 import { clientLayer, type Item, route, timings } from "./helpers/ConnectedClient.js"
 
@@ -46,12 +46,14 @@ const hooked = (
   onActivation: (
     activation: ActivationHook.Activation,
   ) => Effect.Effect<ActivationHook.Decision, unknown, DynamoClient | Table.TableConfig>,
+  overrides: Partial<Options> = {},
 ) =>
   Effect.gen(function* () {
     const env = yield* fixture(DynamoWorkflow.makeStore(), {
       ...timings,
       routes: { HookedJob: route },
       activation: { retryMs: 60_000 },
+      ...overrides,
     })
     const appName = `wf302-app-${crypto.randomUUID()}`
     yield* Effect.acquireRelease(
@@ -180,6 +182,60 @@ describeConnected("The activation hook on DynamoDB Local", () => {
         expect(
           (yield* env.rows("DueWork")).filter((row) => row.workId?.S === hint.workId),
         ).toHaveLength(0)
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    }).pipe(Effect.scoped),
+  )
+  it.live("reports idle timed yields to the hook, and the progress that resets the count", () =>
+    Effect.gen(function* () {
+      const seen: Array<{
+        readonly disposition: string | undefined
+        readonly journal: number
+        readonly predecessorJournal: number | undefined
+        readonly stalls: readonly [number, number]
+      }> = []
+      const env = yield* hooked(
+        (a) =>
+          Effect.sync(() => {
+            seen.push({
+              disposition: Option.getOrUndefined(a.predecessor)?.disposition,
+              journal: a.journal,
+              predecessorJournal: Option.getOrUndefined(a.predecessor)?.journal,
+              stalls: [a.stalls.deaths, a.stalls.idleYields],
+            })
+            return ActivationHook.Continue()
+          }),
+        { activationSliceMs: 1400, handoffReserveMs: 250, activation: {} },
+      )
+      const started = Array.from({ length: 5 }, () => Deferred.makeUnsafe<void>())
+      let activation = 0
+      const live = Hooked.toLayer(() =>
+        Effect.gen(function* () {
+          const current = activation++
+          yield* Activity.make({ name: "a", execute: Effect.void })
+          if (current === 3) yield* Activity.make({ name: "b", execute: Effect.void })
+          yield* Deferred.succeed(started[current]!, undefined)
+          // Runs until the slice deadline hands it off.
+          return yield* Effect.never
+        }),
+      ).pipe(Layer.provideMerge(env.backend()))
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Hooked.execute({ id: "yields" }, { discard: true })
+        for (const index of [0, 1, 2, 3, 4]) {
+          const fiber = yield* driver.drive(yield* env.run(Hooked._tag, id)).pipe(Effect.forkScoped)
+          yield* Deferred.await(started[index]!)
+          expect(yield* Fiber.join(fiber)).toBe("yielded")
+        }
+        expect(seen).toEqual([
+          { disposition: undefined, journal: 0, predecessorJournal: undefined, stalls: [0, 0] },
+          // The first activation recorded "a": progress.
+          { disposition: "timedYield", journal: 1, predecessorJournal: 0, stalls: [0, 0] },
+          // Replay only: an idle timed yield, then a second.
+          { disposition: "timedYield", journal: 1, predecessorJournal: 1, stalls: [0, 1] },
+          { disposition: "timedYield", journal: 1, predecessorJournal: 1, stalls: [0, 2] },
+          // The fourth activation recorded "b": progress resets the count.
+          { disposition: "timedYield", journal: 2, predecessorJournal: 1, stalls: [0, 0] },
+        ])
       }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
     }).pipe(Effect.scoped),
   )

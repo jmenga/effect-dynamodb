@@ -94,7 +94,9 @@ describeConnected("The activation hook across OS processes", () => {
         expect((yield* b.wait("barrier")).value).toBe(3)
         expect(yield* b.kill).toBe("SIGKILL")
         const deadA = { owner: ownerA, epoch: 1, disposition: "ownerDeath" }
-        expect(hooks(b)).toMatchObject([{ reason: "takeover", epoch: 2, predecessor: deadA }])
+        expect(hooks(b)).toMatchObject([
+          { reason: "takeover", epoch: 2, stalls: [1, 0], predecessor: deadA },
+        ])
         expect(yield* env.appRows).toHaveLength(0)
         expect((yield* env.header(id)).revision?.N).toBe(afterA.revision?.N)
 
@@ -108,7 +110,10 @@ describeConnected("The activation hook across OS processes", () => {
         expect((yield* c.wait("barrier")).value).toBe(3)
         const afterC = yield* env.header(id)
         expect(yield* c.kill).toBe("SIGKILL")
-        expect(hooks(c)).toMatchObject([{ reason: "takeover", epoch: 2, predecessor: deadA }])
+        // B committed nothing, so C sees the same count.
+        expect(hooks(c)).toMatchObject([
+          { reason: "takeover", epoch: 2, stalls: [1, 0], predecessor: deadA },
+        ])
         expect(hooks(c)[0]!.owner).not.toBe(hooks(b)[0]!.owner)
         expect(afterC.owner?.S).toBe(hooks(c)[0]!.owner)
         expect(afterC.epoch?.N).toBe("2")
@@ -129,6 +134,7 @@ describeConnected("The activation hook across OS processes", () => {
           {
             reason: "takeover",
             epoch: 3,
+            stalls: [2, 0],
             predecessor: { owner: afterC.owner?.S, epoch: 2, disposition: "ownerDeath" },
           },
         ])
