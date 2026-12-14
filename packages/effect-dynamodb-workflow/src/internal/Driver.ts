@@ -224,7 +224,7 @@ export const driver = Effect.fnUntraced(function* (
           )
           if (finiteWorkers.has(worker)) {
             if (budget.active) budget.active.claim.gate.open = false
-            supervisor.markUnhealthy()
+            supervisor.holdUntilExit(worker)
             yield* signalMetrics("QueueConsume", "abandoned")
           }
           return joined

@@ -45,10 +45,21 @@ export function supervisor(
 ) {
   const { settings, entities: e } = storage
   const local = new Map<string, ReturnType<typeof makeLive>>()
-  let unhealthy = false
+  // Fibers left running past a bounded retirement: an activation's closing
+  // fiber (its body, in-flight activities and abandonment) or a finite queue
+  // consumer. Their handler authority is closed before they are held here. The
+  // worker refuses new work until every one has exited, then admits again.
+  const outstanding = new Set<Fiber.Fiber<unknown, unknown>>()
+  const holdUntilExit = (fiber: Fiber.Fiber<unknown, unknown>) => {
+    if (fiber.pollUnsafe() !== undefined) return
+    outstanding.add(fiber)
+    fiber.addObserver(() => {
+      outstanding.delete(fiber)
+    })
+  }
   const checkHealth = () =>
     Effect.suspend(() =>
-      unhealthy
+      outstanding.size > 0
         ? Effect.fail(new WorkflowDeadline({ operation: "WorkerHealth", handoffKnown: false }))
         : Effect.void,
     )
@@ -291,6 +302,12 @@ export function supervisor(
         const deadline = yield* Effect.forkDetach(Effect.interruptible(watchdog))
         const workers = [renewing, watching, deadline]
         let retiring = false
+        const abandoned = (closing: Fiber.Fiber<unknown, unknown>) =>
+          Effect.suspend(() => {
+            if (closing.pollUnsafe() !== undefined) return Effect.void
+            holdUntilExit(closing)
+            return signalMetrics("Activate", "abandoned")
+          })
         const stopBody = Effect.gen(function* () {
           if (retiring) return
           retiring = true
@@ -307,13 +324,13 @@ export function supervisor(
             ),
           )
           const left = yield* available
+          // An interrupt during this join leaves the closing fiber running, so it
+          // holds the worker unhealthy as a timeout does.
           const joined = yield* Effect.interruptible(Fiber.await(closing)).pipe(
             Effect.timeoutOption(Math.max(1, Math.min(left / 2, settings.handoffReserveMs / 2))),
+            Effect.onInterrupt(() => abandoned(closing)),
           )
-          if (Option.isNone(joined)) {
-            unhealthy = true
-            yield* signalMetrics("Activate", "abandoned")
-          }
+          if (Option.isNone(joined)) yield* abandoned(closing)
         })
         const cleanup = Effect.gen(function* () {
           run.accepting = false
@@ -461,9 +478,7 @@ export function supervisor(
   return {
     activate,
     checkHealth,
-    markUnhealthy: () => {
-      unhealthy = true
-    },
+    holdUntilExit,
     revoked,
     deferredChanged,
     attach: (service: WorkflowEngine.WorkflowEngine["Service"]) => {

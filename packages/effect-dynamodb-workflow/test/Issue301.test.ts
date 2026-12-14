@@ -1,0 +1,255 @@
+import { it } from "@effect/vitest"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
+import { TestClock } from "effect/testing"
+import { Activity, DurableQueue, Workflow } from "effect/workflow"
+import { expect } from "vitest"
+import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
+import { config, memory, route } from "./helpers/Memory.js"
+
+// Issue #301: once every fiber an abandoned activation left behind has exited,
+// and its handler authority is closed, the same supervisor admits new work
+// again. While any of that work is still running it keeps refusing.
+
+const W = Workflow.make("Retiring", { payload: { id: Schema.String }, idempotencyKey: (p) => p.id })
+const options = { ...config, routes: { Retiring: route } }
+
+const healthFailure = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isFailure(exit) ? Option.getOrUndefined(Cause.findErrorOption(exit.cause)) : undefined
+
+// Let a late fiber's exit and anything it triggers settle before admitting.
+const settle = Effect.gen(function* () {
+  for (let i = 0; i < 20; i++) {
+    yield* Effect.yieldNow
+    yield* TestClock.adjust(1)
+  }
+})
+
+// The "stuck" execution's body is uninterruptible and waits for a release, then
+// calls an activity. Every other execution completes at once.
+const stuckWorkflow = () => {
+  const env = memory(options)
+  const entered = Deferred.makeUnsafe<void>()
+  const release = Deferred.makeUnsafe<void>()
+  const state = { late: undefined as Exit.Exit<void> | undefined }
+  const live = W.toLayer(({ id }) =>
+    id !== "stuck"
+      ? Effect.void
+      : Effect.uninterruptible(
+          Effect.gen(function* () {
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            state.late = yield* Effect.exit(Activity.make({ name: "late", execute: Effect.void }))
+          }),
+        ),
+  ).pipe(Layer.provideMerge(env.backend))
+  return { env, entered, release, state, live }
+}
+
+// Drive "stuck" until its activation runs out of time through the driver's
+// timeout and leaves the uninterruptible body behind.
+const abandonStuck = (
+  env: ReturnType<typeof memory>,
+  entered: Deferred.Deferred<void>,
+  stuck: string,
+) =>
+  Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const first = yield* driver
+      .drive(env.ticket("run", stuck), { remainingMillis: () => config.handoffReserveMs + 5 })
+      .pipe(Effect.exit, Effect.forkScoped)
+    yield* Deferred.await(entered)
+    for (let i = 0; i < 80 && !first.pollUnsafe(); i++) {
+      yield* TestClock.adjust(25)
+      yield* Effect.yieldNow
+    }
+    expect(healthFailure(yield* Fiber.join(first))).toMatchObject({
+      _tag: "WorkflowDeadline",
+      operation: "Activate",
+    })
+  })
+
+it.effect(
+  "an abandoned workflow body that later exits lets the same supervisor admit another execution",
+  () => {
+    const { env, entered, release, state, live } = stuckWorkflow()
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const stuck = yield* W.execute({ id: "stuck" }, { discard: true })
+      const other = yield* W.execute({ id: "other" }, { discard: true })
+      // The first activation ran out of time and left its uninterruptible body behind.
+      yield* abandonStuck(env, entered, stuck)
+      const leftBehind = env.run(stuck).state?.S
+      expect(leftBehind).not.toBe("terminal")
+
+      // While the abandoned body still runs, a different execution is refused.
+      const refused = yield* driver.drive(env.ticket("run", other)).pipe(Effect.exit)
+      expect(healthFailure(refused)).toMatchObject({
+        _tag: "WorkflowDeadline",
+        operation: "WorkerHealth",
+      })
+      expect(env.run(other).state?.S).toBe("ready")
+
+      // The abandoned body finishes; its handler authority is already closed.
+      yield* Deferred.succeed(release, undefined)
+      yield* settle
+      const late = state.late
+      expect(late && Exit.isFailure(late) && Cause.hasInterruptsOnly(late.cause)).toBe(true)
+      expect(env.rows("ActivityExit")).toHaveLength(0)
+      expect(env.run(stuck).state?.S).toBe(leftBehind)
+
+      // Retirement is complete, so the same supervisor admits the other execution.
+      const admitted = yield* driver.drive(env.ticket("run", other)).pipe(Effect.exit)
+      expect(healthFailure(admitted)).toBeUndefined()
+      expect(admitted).toMatchObject({ _tag: "Success", value: "advanced" })
+      expect(env.run(other).state?.S).toBe("terminal")
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+    )
+  },
+)
+
+it.effect(
+  "once an abandoned body exits and its lease runs out, the same supervisor takes the execution back",
+  () => {
+    const { env, entered, release, live } = stuckWorkflow()
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const stuck = yield* W.execute({ id: "stuck" }, { discard: true })
+      yield* abandonStuck(env, entered, stuck)
+      const epoch = env.run(stuck).epoch?.N
+      yield* Deferred.succeed(release, undefined)
+      yield* settle
+      // The old activation's lease runs out; the same supervisor claims the
+      // execution under a new epoch, replays it and finishes it.
+      yield* TestClock.adjust(config.leaseMs + config.skewMs)
+      const resumed = yield* driver.drive(env.ticket("run", stuck)).pipe(Effect.exit)
+      expect(healthFailure(resumed)).toBeUndefined()
+      expect(resumed).toMatchObject({ _tag: "Success", value: "advanced" })
+      expect(env.run(stuck).state?.S).toBe("terminal")
+      expect(env.run(stuck).epoch?.N).not.toBe(epoch)
+      expect(env.rows("ActivityExit")).toHaveLength(1)
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+    )
+  },
+)
+
+it.effect(
+  "an activation interrupted while it waits for its retiring body still holds the worker unhealthy",
+  () => {
+    const { env, entered, release, live } = stuckWorkflow()
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const stuck = yield* W.execute({ id: "stuck" }, { discard: true })
+      const other = yield* W.execute({ id: "other" }, { discard: true })
+      // The watchdog hands off at 200 ms and starts a bounded join on the body
+      // (at most 50 ms). The driver's own timeout is not due until 300 ms.
+      let elapsed = 0
+      const first = yield* driver
+        .drive(env.ticket("run", stuck), {
+          remainingMillis: () => config.handoffReserveMs + 200 - elapsed,
+        })
+        .pipe(Effect.exit, Effect.forkScoped)
+      yield* Deferred.await(entered)
+      for (let i = 0; i < 8; i++) {
+        elapsed += 25
+        yield* TestClock.adjust(25)
+        yield* Effect.yieldNow
+      }
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      expect(first.pollUnsafe()).toBeUndefined()
+      // Interrupted mid-join: the body it abandoned is still running.
+      yield* Fiber.interrupt(first)
+      const refused = yield* driver.drive(env.ticket("run", other)).pipe(Effect.exit)
+      expect(healthFailure(refused)).toMatchObject({
+        _tag: "WorkflowDeadline",
+        operation: "WorkerHealth",
+      })
+      yield* Deferred.succeed(release, undefined)
+      yield* settle
+      const admitted = yield* driver.drive(env.ticket("run", other)).pipe(Effect.exit)
+      expect(admitted).toMatchObject({ _tag: "Success", value: "advanced" })
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+    )
+  },
+)
+
+it.effect(
+  "a finite consumer that later exits lets the same supervisor admit another handler",
+  () => {
+    const env = memory(options)
+    const Q = DurableQueue.make({
+      name: "Slow",
+      payload: { id: Schema.String },
+      idempotencyKey: (p) => p.id,
+    })
+    const release = Deferred.makeUnsafe<void>()
+    const entered = Deferred.makeUnsafe<void>()
+    let active = 0,
+      peak = 0,
+      handled = 0
+    const live = Layer.merge(
+      W.toLayer((p) => DurableQueue.process(Q, p)),
+      DynamoWorkflow.queueConsumer(Q, () =>
+        Effect.uninterruptible(
+          Effect.gen(function* () {
+            active++
+            peak = Math.max(peak, active)
+            yield* Deferred.succeed(entered, undefined)
+            yield* Deferred.await(release)
+            active--
+            handled++
+          }),
+        ),
+      ),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      for (const id of ["first", "second"]) {
+        const x = yield* W.execute({ id }, { discard: true })
+        yield* driver.drive(env.ticket("run", x))
+      }
+      const hints = env
+        .rows("DueWork")
+        .filter((r) => r.kind?.S === "queue")
+        .map((r) => ({ v: 1 as const, workId: r.workId!.S!, generation: r.generation!.S! }))
+      expect(hints).toHaveLength(2)
+      const [abandoned, next] = hints as [(typeof hints)[0], (typeof hints)[0]]
+      const f = yield* driver
+        .drive(abandoned, { remainingMillis: () => config.handoffReserveMs + 5 })
+        .pipe(Effect.result, Effect.forkScoped)
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust(110)
+      expect(yield* Fiber.join(f)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "WorkflowDeadline", operation: "QueueConsume" },
+      })
+      // Still running: refused.
+      expect(yield* driver.drive(next).pipe(Effect.flip)).toMatchObject({
+        _tag: "WorkflowDeadline",
+        operation: "WorkerHealth",
+      })
+
+      yield* Deferred.succeed(release, undefined)
+      yield* settle
+      expect(handled).toBe(1)
+
+      // Retired: the same supervisor admits the next handler, one at a time.
+      const admitted = yield* driver.drive(next).pipe(Effect.result)
+      expect(admitted).toMatchObject({ _tag: "Success" })
+      expect(handled).toBe(2)
+      expect(peak).toBe(1)
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+    )
+  },
+)
