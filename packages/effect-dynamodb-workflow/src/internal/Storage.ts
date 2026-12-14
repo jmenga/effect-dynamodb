@@ -783,12 +783,16 @@ export const lost = Effect.fnUntraced(function* (owner: Owner, operation: string
   })
 })
 
-export const hasOwner = (row: Header | undefined, owner: Owner, margin: number) =>
+// A header read sent before a renewal can be answered after it commits, so
+// the row may carry an older lease for this same owner and epoch. Hold such a
+// row to the lease this owner confirmed (`safeUntil + skewMs`), never later:
+// another owner or epoch, or a lease past the confirmed one, is still lost.
+export const hasOwner = (row: Header | undefined, owner: Owner, margin: number, skewMs: number) =>
   row?.state === "running" &&
   row.owner === owner.owner &&
   row.epoch === owner.epoch &&
   row.leaseUntil !== undefined &&
-  row.leaseUntil > margin
+  Math.max(row.leaseUntil, owner.safeUntil + skewMs) > margin
 
 export const sampleOwner = Effect.fnUntraced(function* (
   owner: Owner,

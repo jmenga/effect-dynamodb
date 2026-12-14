@@ -78,7 +78,7 @@ export function execution(storage: Storage) {
     name: string,
   ) {
     const margin = yield* sampleOwner(owner, settings, name)
-    if (!hasOwner(row, owner, margin)) return yield* lost(owner, name)
+    if (!hasOwner(row, owner, margin, settings.skewMs)) return yield* lost(owner, name)
     return yield* activeHeader(row!, name)
   })
 
@@ -223,7 +223,8 @@ export function execution(storage: Storage) {
             if (!child) return yield* badWire(name, "Execution")
             const h = yield* activeHeader(child, name)
             const margin = yield* sampleOwner(source!, settings, name)
-            if (!hasOwner(parent, source!, margin)) return yield* lost(source!, name)
+            if (!hasOwner(parent, source!, margin, settings.skewMs))
+              return yield* lost(source!, name)
             if (inbound?.linkId !== outbound?.linkId) return yield* badWire(name, "ParentOf")
             if (inbound) return true
             if (parent?.cancel === "delivering" && bodyAdmission(source))
@@ -571,7 +572,7 @@ export function execution(storage: Storage) {
                   wallMillis.pipe(
                     Effect.map(
                       (time) =>
-                        hasOwner(actual, owner, time + settings.skewMs) &&
+                        hasOwner(actual, owner, time + settings.skewMs, settings.skewMs) &&
                         due?.generation === recovery.generation,
                     ),
                   ),
@@ -610,7 +611,10 @@ export function execution(storage: Storage) {
     const [row, current] = yield* readRun(name, owner.key)
     const sampled = yield* sampleTime
     const margin = yield* sampleOwner(owner, settings, name, sampled)
-    if (!hasOwner(row, owner, margin) || current?.generation !== recovery.generation) {
+    if (
+      !hasOwner(row, owner, margin, settings.skewMs) ||
+      current?.generation !== recovery.generation
+    ) {
       return yield* lost(owner, name)
     }
     const h = yield* activeHeader(row!, name)
@@ -645,7 +649,7 @@ export function execution(storage: Storage) {
                 reconciled: readRun("Renew", owner.key).pipe(
                   Effect.map(
                     ([actual, due]) =>
-                      hasOwner(actual, owner, margin) &&
+                      hasOwner(actual, owner, margin, settings.skewMs) &&
                       actual?.leaseUntil === leaseUntil &&
                       due?.generation === next.generation,
                   ),
@@ -772,7 +776,7 @@ export function execution(storage: Storage) {
                       (row) =>
                         Option.isSome(row) &&
                         row.value.cancel === "delivering" &&
-                        hasOwner(row.value, owner, margin),
+                        hasOwner(row.value, owner, margin, settings.skewMs),
                     ),
                   ),
               },
@@ -806,7 +810,8 @@ export function execution(storage: Storage) {
         const margin = Option.getOrUndefined(yield* sourceMargin(ownership?.owner, name))
         const now = margin === undefined ? yield* wallMillis : margin - settings.skewMs
         if (ownership) {
-          if (!hasOwner(row, ownership.owner, margin!)) return yield* lost(ownership.owner, name)
+          if (!hasOwner(row, ownership.owner, margin!, settings.skewMs))
+            return yield* lost(ownership.owner, name)
           if (row?.cancel === "delivering" && !ownership.interrupted)
             return yield* badWire(name, "Execution")
         } else {
@@ -939,7 +944,8 @@ export function execution(storage: Storage) {
             ? [claimCheck(storage, claim, yield* claimUseMargin(claim, storage, "RecordActivity"))]
             : []
           const margin = yield* sampleOwner(owner, settings, "RecordActivity")
-          if (!hasOwner(row, owner, margin)) return yield* lost(owner, "RecordActivity")
+          if (!hasOwner(row, owner, margin, settings.skewMs))
+            return yield* lost(owner, "RecordActivity")
           if (recorded) {
             yield* requireWire(recorded.wire, "ActivityExit")
             return recorded.exit
@@ -959,7 +965,11 @@ export function execution(storage: Storage) {
                 target(owner.key),
                 e.Execution.get(owner.key),
                 e.ActivityExit.get(key),
-              ).pipe(Effect.map(([h, a]) => hasOwner(h, owner, margin) && a !== undefined)),
+              ).pipe(
+                Effect.map(
+                  ([h, a]) => hasOwner(h, owner, margin, settings.skewMs) && a !== undefined,
+                ),
+              ),
             },
           )
           if (!created) {
@@ -973,7 +983,12 @@ export function execution(storage: Storage) {
             e.ActivityExit.get(key),
           )
           if (
-            !hasOwner(committedHeader, owner, yield* sampleOwner(owner, settings, "RecordActivity"))
+            !hasOwner(
+              committedHeader,
+              owner,
+              yield* sampleOwner(owner, settings, "RecordActivity"),
+              settings.skewMs,
+            )
           ) {
             return yield* lost(owner, "RecordActivity")
           }
@@ -999,7 +1014,7 @@ export function execution(storage: Storage) {
       e.Execution.get(owner.key),
       e.ActivityExit.get({ ...owner.key, activityName, attempt }),
     )
-    if (!hasOwner(row, owner, yield* sampleOwner(owner, settings, "Activity")))
+    if (!hasOwner(row, owner, yield* sampleOwner(owner, settings, "Activity"), settings.skewMs))
       return yield* lost(owner, "Activity")
     const claim = yield* currentClaim
     if (claim) yield* claimUseMargin(claim, storage, "Activity")
