@@ -865,8 +865,24 @@ export const sampleOwner = Effect.fnUntraced(function* (
 
 class ConditionalConflict extends Data.TaggedError("WorkflowConditionalConflict") {}
 
+/** The wait `conflicts` takes before its first retry; each later wait doubles. */
+const conflictBackoffBaseMs = 50
 /** The longest wait `conflicts` takes before another attempt. */
-export const conflictBackoffCapMs = 1000
+const conflictBackoffCapMs = 1000
+/** How far `Schedule.jittered` can stretch a wait (Effect draws it from 0.8 to 1.2 times). */
+const conflictJitterMax = 1.2
+
+/** The waits `conflicts` takes between attempts. */
+export const conflictBackoff = Schedule.exponential(Duration.millis(conflictBackoffBaseMs)).pipe(
+  Schedule.jittered,
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(Duration.min(duration, Duration.millis(conflictBackoffCapMs))),
+  ),
+)
+
+/** The longest wait `conflicts` can take before retry number `retry` (1 for the first). */
+export const conflictBackoffUpperMs = (retry: number) =>
+  Math.min(conflictBackoffCapMs, conflictBackoffBaseMs * 2 ** (retry - 1) * conflictJitterMax)
 
 export function conflicts<A, R>(
   name: string,
@@ -881,12 +897,7 @@ export function conflicts<A, R>(
     return value
   }).pipe(
     Effect.retry({
-      schedule: Schedule.exponential("50 millis").pipe(
-        Schedule.jittered,
-        Schedule.modifyDelay(({ duration }) =>
-          Effect.succeed(Duration.min(duration, Duration.millis(conflictBackoffCapMs))),
-        ),
-      ),
+      schedule: conflictBackoff,
       times: conflictAttempts - 1,
       while: (error) => error._tag === "WorkflowConditionalConflict",
     }),

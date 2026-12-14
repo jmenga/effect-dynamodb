@@ -34,7 +34,7 @@ import {
   activeHeader,
   type CallerLoss,
   conflictAttempts,
-  conflictBackoffCapMs,
+  conflictBackoffUpperMs,
   conflicts,
   digestTarget,
   hasOwner,
@@ -730,14 +730,13 @@ export function execution(storage: Storage, hook?: HookInternals) {
       )
       return "deferred" as const
     })
-    // Another attempt may wait out one backoff and then spend the hook's whole bound. A loss
-    // retried without that room would run out of budget before it could defer, leaving the
-    // ticket due for every redelivery to start over (design #302 §7.3).
-    const affordsRetry = snapshotBudget.pipe(
-      Effect.map(
-        (left) => left - settings.minBodyMs > conflictBackoffCapMs + settings.activation!.timeoutMs,
-      ),
-    )
+    // Another attempt may wait out the backoff that retry takes and then spend the hook's whole
+    // bound. A loss retried without that room would run out of budget before it could defer,
+    // leaving the ticket due for every redelivery to start over (design #302 §7.3).
+    const affordsRetry = Effect.suspend(() => {
+      const needed = conflictBackoffUpperMs(attempts) + settings.activation!.timeoutMs
+      return snapshotBudget.pipe(Effect.map((left) => left - settings.minBodyMs > needed))
+    })
     const consult = (activation: Activation, span: Tracer.Span) =>
       Effect.gen(function* () {
         if (Option.isSome(activation.predecessor))

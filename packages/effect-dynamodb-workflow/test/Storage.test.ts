@@ -1,5 +1,17 @@
 import { it } from "@effect/vitest"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, Option, Schema } from "effect"
+import {
+  Cause,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Logger,
+  Option,
+  Schedule,
+  Schema,
+} from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { TestClock } from "effect/testing"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
@@ -13,7 +25,12 @@ import {
 } from "effect-dynamodb"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
-import { isSizeRefusal } from "../src/internal/Storage.js"
+import {
+  conflictAttempts,
+  conflictBackoff,
+  conflictBackoffUpperMs,
+  isSizeRefusal,
+} from "../src/internal/Storage.js"
 import { cancelledRead } from "./helpers/ConnectedClient.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 
@@ -678,3 +695,26 @@ for (const operation of ["Claim", "Handoff"] as const) {
     }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
   })
 }
+
+it("names the longest wait each conflict retry can take, as the claim's retry budget assumes", () => {
+  expect(
+    Array.from({ length: conflictAttempts - 1 }, (_, i) => conflictBackoffUpperMs(i + 1)),
+  ).toEqual([60, 120, 240, 480, 960, 1000])
+})
+
+it.effect("never waits longer before a conflict retry than its named bound", () =>
+  Effect.gen(function* () {
+    for (let run = 0; run < 100; run++) {
+      const step = yield* Schedule.toStep(conflictBackoff)
+      for (let retry = 1; retry < conflictAttempts; retry++) {
+        const [, delay] = yield* step(0, undefined)
+        const ms = Duration.toMillis(delay)
+        expect(ms).toBeLessThanOrEqual(conflictBackoffUpperMs(retry))
+        // Jitter draws from 0.8 to 1.2 times the wait, so the bound is no looser than that.
+        expect(ms).toBeGreaterThanOrEqual(
+          Math.min(1000, (conflictBackoffUpperMs(retry) * 0.8) / 1.2) - 1e-9,
+        )
+      }
+    }
+  }),
+)

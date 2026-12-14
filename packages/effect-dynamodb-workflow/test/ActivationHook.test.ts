@@ -685,10 +685,18 @@ describe("a hook that fails or is refused defers the ticket and claims nothing",
     "defers a caller condition that keeps losing while a short slice can still send the deferral",
     () =>
       Effect.gen(function* () {
-        // 800 ms slice, 100 ms reserve: the retries' backoff would spend the claim's budget.
-        const result = yield* deferredBy(createTaken, {}, takenRow, undefined, sleepsWithin(250))
+        // 800 ms slice, 100 ms reserve, 175 ms minBodyMs: 525 ms above it pays for the first
+        // retry (60 ms backoff at most + the hook's 300 ms) and the second (120 + 300), but after
+        // two backoffs of 40 to 60 and 80 to 120 ms, not the third (240 + 300).
+        const result = yield* deferredBy(
+          createTaken,
+          { activation: { timeoutMs: 300, retryMs: 5000 } },
+          takenRow,
+          undefined,
+          sleepsWithin(250),
+        )
         expectDeferred(result)
-        expect(result.calls).toBe(1)
+        expect(result.calls).toBe(3)
       }),
   )
 
@@ -2048,6 +2056,62 @@ describe("a claim's deadlines around its commit and its retries", () => {
       expect(result).toMatchObject({ _tag: "Success", value: "advanced" })
       expect(bodies).toBe(1)
       expect(env.run(id).state?.S).not.toBe("running")
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+
+  it.effect("retries one transient caller conflict when the first backoff fits the budget", () => {
+    let calls = 0
+    let bodies = 0
+    // 800 ms slice: 600 ms are left above minBodyMs, room for the first retry's backoff of at
+    // most 60 ms and the hook's 200 ms, though not for the 1 s longest backoff.
+    const env = hooked(
+      { ...config, ...routes, activation: { timeoutMs: 200, minBodyMs: 100, retryMs: 5000 } },
+      (a) =>
+        Effect.gen(function* () {
+          calls++
+          const db = yield* appDb
+          return ActivationHook.Continue({
+            writes: [
+              db.entities.Displaced.create({
+                id: a.executionId,
+                epoch: a.epoch,
+                owner: a.owner,
+                disposition: "x",
+              }),
+            ],
+          })
+        }),
+    )
+    const live = Flow.toLayer(() =>
+      Effect.sync(() => {
+        bodies++
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "one-conflict" }, { discard: true })
+      let conflicted = false
+      env.faults.beforeTransaction = (input) => {
+        const items = input.TransactItems ?? []
+        if (conflicted || !items.some(({ Put }) => entity(Put?.Item) === "Displaced"))
+          return Effect.void
+        conflicted = true
+        return Effect.fail(
+          classifyError("TransactWriteItems")(
+            transactionCanceled(
+              items.map((_, i) => ({ Code: i === 2 ? "TransactionConflict" : "None" })),
+            ),
+          ),
+        )
+      }
+      const fiber = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      // Only the retry's backoff moves the clock; the hook's 200 ms bound is past the horizon.
+      yield* sleepsWithin(60)(fiber)
+      expect(yield* Fiber.join(fiber)).toBe("advanced")
+      expect(conflicted).toBe(true)
+      expect(calls).toBe(2)
+      expect(bodies).toBe(1)
     }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
   })
 })
