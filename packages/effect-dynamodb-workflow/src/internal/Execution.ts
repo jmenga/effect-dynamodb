@@ -730,11 +730,14 @@ export function execution(storage: Storage, hook?: HookInternals) {
       )
       return "deferred" as const
     })
-    // Another attempt may wait out the backoff that retry takes and then spend the hook's whole
-    // bound. A loss retried without that room would run out of budget before it could defer,
-    // leaving the ticket due for every redelivery to start over (design #302 §7.3).
+    // Another attempt may wait out the backoff that retry takes, spend the hook's whole bound and
+    // take as long again as the slowest attempt seen so far, its reads and claim transaction
+    // without the hook. A loss retried without that room would run out of budget before it could
+    // defer, leaving the ticket due for every redelivery to start over (design #302 §7.3).
+    let slowestRoundTripMs = 0
     const affordsRetry = Effect.suspend(() => {
-      const needed = conflictBackoffUpperMs(attempts) + settings.activation!.timeoutMs
+      const needed =
+        conflictBackoffUpperMs(attempts) + settings.activation!.timeoutMs + slowestRoundTripMs
       return snapshotBudget.pipe(Effect.map((left) => left - settings.minBodyMs > needed))
     })
     const consult = (activation: Activation, span: Tracer.Span) =>
@@ -826,6 +829,7 @@ export function execution(storage: Storage, hook?: HookInternals) {
     const attempt = Effect.gen(function* () {
       attempts++
       const final = attempts >= conflictAttempts
+      const attemptStarted = yield* Clock.monotonicTimeNanos
       const [row, current] = yield* readRun("Claim", key)
       const sampled = yield* sampleTime
       const now = sampled.wall
@@ -873,6 +877,7 @@ export function execution(storage: Storage, hook?: HookInternals) {
           const trace = traceContextOf(span)
           let decided: Decided = { _tag: "Continue", writes: [] }
           let leaseSample = sampled
+          let hookMs = 0
           if (hook) {
             const activation: Activation = {
               workflowName: key.workflowName,
@@ -887,7 +892,9 @@ export function execution(storage: Storage, hook?: HookInternals) {
               stalls: lineage.stalls,
               predecessor: lineage.predecessor,
             }
+            const consultStarted = yield* Clock.monotonicTimeNanos
             const consulted = yield* Effect.result(consult(activation, span))
+            hookMs = elapsedMillis(consultStarted, yield* Clock.monotonicTimeNanos)
             if (consulted._tag === "Failure") {
               const error = consulted.failure
               if (
@@ -997,6 +1004,11 @@ export function execution(storage: Storage, hook?: HookInternals) {
                 ),
           })
           if (!committed) {
+            const lostAt = yield* Clock.monotonicTimeNanos
+            slowestRoundTripMs = Math.max(
+              slowestRoundTripMs,
+              elapsedMillis(attemptStarted, lostAt) - hookMs,
+            )
             const loss = attribution.loss
             if (loss === undefined) return undefined
             // Only the last attempt's loss decides; earlier ones rerun the hook on a fresh snapshot.

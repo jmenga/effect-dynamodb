@@ -2114,4 +2114,66 @@ describe("a claim's deadlines around its commit and its retries", () => {
       expect(bodies).toBe(1)
     }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
   })
+
+  it.effect(
+    "defers at the first delivery when a retry couldn't pay for the claim's round trip",
+    () => {
+      let calls = 0
+      let bodies = 0
+      const env = hooked(
+        {
+          ...config,
+          ...routes,
+          activationSliceMs: 4000,
+          leaseMs: 10_000,
+          activation: { minBodyMs: 100, timeoutMs: 75, retryMs: 5000 },
+        },
+        (a) =>
+          Effect.gen(function* () {
+            calls++
+            const db = yield* appDb
+            return ActivationHook.Continue({
+              writes: [
+                db.entities.Displaced.create({
+                  id: a.executionId,
+                  epoch: 0,
+                  owner: "x",
+                  disposition: "x",
+                }),
+              ],
+            })
+          }),
+      )
+      const live = Flow.toLayer(() =>
+        Effect.sync(() => {
+          bodies++
+          return "done"
+        }),
+      ).pipe(Layer.provideMerge(env.backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "slow-claim" }, { discard: true })
+        // The caller's row already exists, so its create loses on every attempt.
+        const db = yield* appDb.pipe(Effect.provide(env.services))
+        yield* db.entities.Displaced.put({ id, epoch: 0, owner: "x", disposition: "x" })
+          .asEffect()
+          .pipe(Effect.provide(env.services))
+        // Each claim transaction takes 2,050 ms: after the first loss 1,850 ms remain, enough for a
+        // backoff and the hook's 75 ms but not for another 2,050 ms round trip and the deferral.
+        env.faults.beforeTransaction = (input) =>
+          input.TransactItems?.some(({ Put }) => entity(Put?.Item) === "Displaced")
+            ? Effect.sleep(2050)
+            : Effect.void
+        const hint = env.ticket("run", id)
+        const start = yield* Clock.currentTimeMillis
+        const fiber = yield* driver.drive(hint).pipe(Effect.exit, Effect.forkScoped)
+        yield* tick(fiber, 8000)
+        expect(yield* Fiber.join(fiber)).toMatchObject({ _tag: "Success", value: "yielded" })
+        expect(calls).toBe(1)
+        expect(bodies).toBe(0)
+        expect(env.ticket("run", id).generation).not.toBe(hint.generation)
+        expect(n(runTicket(env, id), "due")! - start).toBeGreaterThanOrEqual(5000)
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    },
+  )
 })
