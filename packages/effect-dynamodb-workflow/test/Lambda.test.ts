@@ -4,7 +4,14 @@ import { PersistedQueue } from "effect/persistence"
 import { TestClock } from "effect/testing"
 import { DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { expect } from "vitest"
-import { DispatchError, DynamoWorkflow, type Hint, Lambda, WorkflowDriver } from "../src/index.js"
+import {
+  ActivationHook,
+  DispatchError,
+  DynamoWorkflow,
+  type Hint,
+  Lambda,
+  WorkflowDriver,
+} from "../src/index.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 
 const ctx = { getRemainingTimeInMillis: () => 30000 }
@@ -529,6 +536,60 @@ it.effect(
       expect(
         yield* Lambda.streams({ Records: Array(10_001).fill(stream) }, ctx).pipe(Effect.flip),
       ).toMatchObject({ _tag: "WorkflowInputError", field: "Records" })
+    }).pipe(Effect.provide(live, { local: true }))
+  },
+)
+
+it.effect(
+  "acknowledges a parking claim and a deferred one, and filters the deferral as future",
+  () => {
+    const options = { ...config, routes: { Job: route }, activation: { retryMs: 60_000 } }
+    const env = memory(options)
+    const kinds = new Map<string, "park" | "defer">()
+    const hook = ActivationHook.layer((a) =>
+      kinds.get(a.executionId) === "park"
+        ? Effect.succeed(ActivationHook.Park())
+        : Effect.fail("unavailable"),
+    )
+    const live = run.pipe(
+      Layer.provideMerge(
+        env.store.layer(options).pipe(Layer.provide(hook), Layer.provide(env.layer)),
+      ),
+    )
+    return Effect.gen(function* () {
+      const parked = yield* Job.execute({ id: "parked" }, { discard: true })
+      const deferred = yield* Job.execute({ id: "deferred" }, { discard: true })
+      kinds.set(parked, "park")
+      kinds.set(deferred, "defer")
+      const record = (messageId: string, id: string) => ({
+        messageId,
+        body: JSON.stringify(env.ticket("run", id)),
+      })
+      const before = env.ticket("run", deferred)
+      const oldImage = env.rows("DueWork").find((row) => row.workId?.S === before.workId)!
+      expect(
+        yield* Lambda.sqs({ Records: [record("park", parked), record("defer", deferred)] }, ctx),
+      ).toEqual(reply())
+      expect(env.run(parked).state?.S).toBe("parked")
+      expect(env.run(deferred).state?.S).toBe("ready")
+      const newImage = env.rows("DueWork").find((row) => row.workId?.S === before.workId)!
+      expect(Number(newImage.due?.N)).toBeGreaterThan(Number(oldImage.due?.N))
+      // The deferral's MODIFY carries a future due, which the streams adapter filters.
+      const seen: Hint[] = []
+      const dispatcher = { notify: (hint: Hint) => Effect.sync(() => void seen.push(hint)) }
+      const modify = {
+        eventName: "MODIFY",
+        eventID: "deferral",
+        dynamodb: {
+          StreamViewType: "NEW_AND_OLD_IMAGES",
+          NewImage: newImage,
+          OldImage: oldImage,
+          SequenceNumber: "301",
+        },
+      }
+      expect(yield* Lambda.streams({ Records: [modify] }, ctx, dispatcher)).toEqual(reply())
+      expect(seen).toEqual([])
+      expect(env.run(deferred).state?.S).toBe("ready")
     }).pipe(Effect.provide(live, { local: true }))
   },
 )

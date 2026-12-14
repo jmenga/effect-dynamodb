@@ -27,7 +27,7 @@ import {
 } from "./ActivationErrors.js"
 import type { ActiveHeader, Header, Ticket, TraceContext } from "./Definitions.js"
 import type { HandlerFailed, HookInternals } from "./HookInternals.js"
-import { claimedFields, type Ending, type Lineage, lineageOf } from "./Predecessor.js"
+import { claimedFields, type Ending, lineageOf } from "./Predecessor.js"
 import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
 import { claimCheck, claimUseMargin, currentClaim, currentClaimGuard } from "./QueueClaim.js"
 import {
@@ -69,8 +69,6 @@ export type Claim = {
   readonly recovery: Ticket
   readonly revision: string
   readonly trace: TraceContext | undefined
-  /** The predecessor, marker and counts derived from the image this claim replaced (#302). */
-  readonly lineage: Lineage
   /** Monotonic time sampled right after the claim committed: where body time starts (#302 §9). */
   readonly committed: bigint
 }
@@ -1006,7 +1004,6 @@ export function execution(storage: Storage, hook?: HookInternals) {
               recovery,
               revision: h.handlerRevision,
               trace,
-              lineage,
               committed: committedAt,
             },
           })

@@ -1,6 +1,17 @@
 import type { AttributeValue, TransactWriteItem } from "@aws-sdk/client-dynamodb"
 import { it } from "@effect/vitest"
-import { Cause, Clock, Deferred, Effect, Fiber, Layer, Option, Schema, Tracer } from "effect"
+import {
+  Cause,
+  Clock,
+  Deferred,
+  Effect,
+  Fiber,
+  Layer,
+  Metric,
+  Option,
+  Schema,
+  Tracer,
+} from "effect"
 import { TestClock } from "effect/testing"
 import { Activity, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import {
@@ -916,7 +927,20 @@ describe("a park on an image with a pending explicit resume", () => {
       expect(seen[2]).toMatchObject({ reason: "takeover", resumeRequested: false })
       expect(env.run(id).state?.S).toBe("parked")
       expect(bodies).toBe(2)
-    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+      expect(yield* Metric.snapshot).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "effect_dynamodb.workflow.events",
+            attributes: { operation: "Activate", outcome: "park-overridden" },
+            state: expect.objectContaining({ count: 1 }),
+          }),
+        ]),
+      )
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+      Effect.provideService(Metric.MetricRegistry, new Map()),
+    )
   })
 })
 
@@ -936,7 +960,19 @@ describe("a hook that continues with no items", () => {
         yield* driver.drive(env.ticket("run", id))
         yield* done(id)
         yield* driver.drive(env.ticket("run", id))
-        return env.table.requests.map(({ command }) => command)
+        // Each request's command, and for a transaction its items' kinds and entity types, in order.
+        return env.table.requests.map(({ command, input }) =>
+          command === "TransactWriteItems"
+            ? [
+                command,
+                ...((input.TransactItems ?? []) as TransactWriteItem[]).map((item) => {
+                  const [kind, op] = Object.entries(item)[0]!
+                  const row = (op as { Item?: Item }).Item
+                  return `${kind}:${row ? entity(row) : JSON.stringify((op as { Key?: Item }).Key?.pk)}`
+                }),
+              ].join(" ")
+            : command,
+        )
       }).pipe(Effect.provide(live, { local: true }))
     }
     return Effect.gen(function* () {
@@ -1064,4 +1100,144 @@ describe("tracing and capacity", () => {
       Effect.withTracer(tracing.tracer),
     )
   })
+})
+
+describe("activation hook metrics", () => {
+  const event = (outcome: string, count: number) =>
+    expect.objectContaining({
+      id: "effect_dynamodb.workflow.events",
+      attributes: { operation: "Activate", outcome },
+      state: expect.objectContaining({ count }),
+    })
+
+  it.effect("counts each decision, deferral and predecessor, and times each call", () => {
+    const env = hooked({ ...config, ...routes, activation: { retryMs: 5000 } }, (a) =>
+      Effect.suspend(() => {
+        switch (a.executionId.length > 0 && ids.get(a.executionId)) {
+          case "park":
+            return Effect.succeed(ActivationHook.Park())
+          case "fail":
+            return Effect.fail("boom")
+          case "refuse":
+            return Effect.succeed(42 as never)
+          default:
+            return Effect.succeed(ActivationHook.Continue())
+        }
+      }),
+    )
+    const ids = new Map<string, string>()
+    const live = Flow.toLayer(() => DurableDeferred.await(gate).pipe(Effect.as("done"))).pipe(
+      Layer.provideMerge(env.backend),
+    )
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      for (const kind of ["continue", "park", "fail", "refuse"]) {
+        const id = yield* Flow.execute({ id: kind }, { discard: true })
+        ids.set(id, kind)
+        yield* driver.drive(env.ticket("run", id))
+      }
+      const continued = [...ids].find(([, kind]) => kind === "continue")![0]
+      yield* done(continued)
+      expect(yield* driver.drive(env.ticket("run", continued))).toBe("advanced")
+      const metrics = yield* Metric.snapshot
+      expect(metrics).toEqual(
+        expect.arrayContaining([
+          event("hook-continue", 2),
+          event("hook-park", 1),
+          event("hook-failed", 1),
+          event("hook-refused", 1),
+          event("hook-deferred", 2),
+          event("predecessor-suspended", 1),
+          expect.objectContaining({
+            id: "effect_dynamodb.workflow.milliseconds",
+            attributes: { operation: "ActivationHook" },
+            state: expect.objectContaining({ count: 5 }),
+          }),
+        ]),
+      )
+      expect(metrics).not.toEqual(expect.arrayContaining([event("park-overridden", 1)]))
+    }).pipe(
+      Effect.provide(live, { local: true }),
+      Effect.provideService(Metric.MetricRegistry, new Map()),
+    )
+  })
+})
+
+describe("a predecessor that died", () => {
+  it.effect(
+    "is accounted exactly once, through a lost claim reply and a successor that dies too",
+    () => {
+      const options = { ...config, skewMs: 10, ...routes, activation: {} }
+      const seen: ActivationHook.Activation[] = []
+      const started = Array.from({ length: 3 }, () => Deferred.makeUnsafe<void>())
+      let bodies = 0
+      const env = hooked(options, (activation) =>
+        Effect.gen(function* () {
+          seen.push(activation)
+          const db = yield* appDb
+          return ActivationHook.Continue({
+            writes: Option.match(activation.predecessor, {
+              onNone: () => [],
+              onSome: (p) => [
+                db.entities.Displaced.create({
+                  id: activation.executionId,
+                  epoch: p.epoch,
+                  owner: p.owner,
+                  disposition: p.disposition,
+                }),
+              ],
+            }),
+          })
+        }),
+      )
+      const live = Flow.toLayer(() =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(started[bodies++]!, undefined)
+          return yield* Effect.never
+        }),
+      ).pipe(Layer.provideMerge(env.backend))
+      const refuseWrites = () => {
+        env.faults.beforeTransaction = () =>
+          Effect.fail(
+            new DynamoError({ operation: "TransactWriteItems", cause: new Error("down") }),
+          )
+      }
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "deaths" }, { discard: true })
+        /** Runs one owner to its body, then kills it: nothing it writes after that lands. */
+        const dies = (index: number) =>
+          Effect.gen(function* () {
+            const fiber = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+            yield* Deferred.await(started[index]!)
+            const owner = env.run(id).owner?.S
+            refuseWrites()
+            yield* Fiber.interrupt(fiber)
+            env.faults.beforeTransaction = undefined
+            expect(env.run(id).state?.S).toBe("running")
+            yield* TestClock.adjust(options.leaseMs + options.skewMs + 1)
+            return owner
+          })
+        const a = yield* dies(0)
+        // B's claim, carrying A's row, is applied and its reply lost: reconciled, it runs.
+        env.faults.afterWrite = (items) => items.some((item) => entity(item) === "Displaced")
+        const b = yield* dies(1)
+        expect(env.faults.afterWrite).toBeUndefined()
+        const c = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+        yield* Deferred.await(started[2]!)
+        expect(
+          seen
+            .map((s) => Option.getOrUndefined(s.predecessor))
+            .map((p) => p && [p.owner, p.epoch, p.disposition]),
+        ).toEqual([undefined, [a, 1, "ownerDeath"], [b, 2, "ownerDeath"]])
+        const rows = [...env.table.items.values()].filter((item) => entity(item) === "Displaced")
+        expect(rows.map((row) => [n(row, "epoch"), row.owner?.S]).sort()).toEqual([
+          [1, a],
+          [2, b],
+        ])
+        expect(env.run(id).stallDeaths?.N).toBe("2")
+        yield* Fiber.interrupt(c)
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    },
+  )
 })
