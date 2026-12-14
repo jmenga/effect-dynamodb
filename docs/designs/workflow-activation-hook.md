@@ -21,7 +21,7 @@ A new module `src/ActivationHook.ts`, exported from the barrel as the namespace 
 
 ```ts
 import type { Context, Effect, Layer, Option } from "effect"
-import type { Transaction } from "effect-dynamodb"
+import type { Table, Transaction } from "effect-dynamodb"
 
 /** Why this activation was claimed. The same values as the #298 span attribute "workflow.reason". */
 export type Reason = "run" | "wake" | "handoff" | "takeover" | "cleanup"
@@ -76,16 +76,19 @@ export class Hook extends Context.Service<Hook, HookService>()(
 ) {}
 
 /**
- * Builds the hook. The layer captures its whole context when it is built and provides it to
- * the handler and to the transaction items it returns, so items built from the application's
- * own bound entities resolve their tables. The service method has R = never.
+ * Builds the hook. The handler runs with the context the layer was built in. The items it
+ * returns are sent by the workflow's client, and the ORM resolves each item's table from the
+ * fiber's context (entity._tableTag), so every table an item may write is declared in
+ * tables: their services become requirements of the layer, are captured when it is built and
+ * are provided when the claim transaction is sent. The service method has R = never.
  */
-export const layer: <E, R>(
+export const layer: <E, R, const Tables extends ReadonlyArray<Table.Any> = readonly []>(
   onActivation: (activation: Activation) => Effect.Effect<Decision, E, R>,
-) => Layer.Layer<Hook, never, R>
+  options?: { readonly tables?: Tables },
+) => Layer.Layer<Hook, never, R | TableServices<Tables>>
 ```
 
-`HookFailure` is internal. The layer maps any typed failure or defect of the handler into it and keeps the original only as a private cause (as `WorkflowStorageError` keeps an ORM error), so nothing the application put in its error reaches a log.
+`Table.Any` and `TableServices` are placeholders for whatever names the core package exposes for "any table definition" and "the services its tag requires". `HookFailure` is internal. The layer maps any typed failure or defect of the handler into it and keeps the original only as a private cause (as `WorkflowStorageError` keeps an ORM error), so nothing the application put in its error reaches a log.
 
 **Options.** `Options` gains one field. The service itself is not a plain value in `Options`, because its items need the context their tables are bound in:
 
@@ -109,6 +112,8 @@ readonly layer: <const O extends Options>(options: O) => Layer.Layer<
 ```
 
 Validation (`WorkflowConfigError`, `EDD-9187`, settings `activation.timeoutMs` and `activation.retryMs`): positive safe integers, and `timeoutMs < activationSliceMs - handoffReserveMs`.
+
+The type-level requirement doesn't fire for options typed as plain `Options`. So the layer also reads the service with `Effect.serviceOption(ActivationHook.Hook)` whenever `activation` is set, and fails acquisition with `WorkflowConfigError` (`EDD-9187`, setting `activation`) when it's missing: the hook is never silently off. Without `activation`, a provided `Hook` is not read.
 
 **Errors.** Two new `Data.TaggedError` classes in `Errors.ts`, exported but **not** added to `DriverError` (§9): `WorkflowActivationRefused` (`EDD-9193`; fields `operation`, `target`, and `problem` from a closed set) and `WorkflowActivationFailed` (`EDD-9194`; fields `operation`, `target`, and `cause` redacted to a tag). `Disposition` and `SweepStats` don't change.
 
@@ -137,7 +142,8 @@ const hook = ActivationHook.layer((a) =>
       : ActivationHook.Continue({ writes })
   }),
 )
-const engine = store.layer({ routes, activation: {} }).pipe(Layer.provide(hook) /* , client + table */)
+// The second argument: ActivationHook.layer(handler, { tables: [AppTable] }), the table holding Stalls.
+const engine = store.layer({ routes, activation: {} }).pipe(Layer.provide(hook) /* , client + tables */)
 ```
 
 ## 3. Where the hook runs
@@ -219,7 +225,7 @@ The fields are written whether or not a hook is configured, so a store that turn
 
 | Option | Extra requests | Items and bytes | Accuracy | Direction of error |
 | --- | --- | --- | --- | --- |
-| **A. Watermark on H** (recommended). The live run counts its committed journal writes. Every header replacement it already makes under its fence (Renew every `renewMs`, Yield, Park, Block, Finish, EnterCooperativeCleanup, a body signal to its own execution) writes `journal = claimJournal + count`. | none | ~10 bytes on H | Exact for every ending except owner death. On owner death it's the value at the last renewal, so up to `renewMs` (10 s) of progress is missing. | **False "no progress" after owner death.** An execution whose every activation dies before its first renewal shows no progress, though each one committed entries. |
+| **A. Watermark on H** (recommended). The live run counts its committed journal writes. Every header replacement it already makes under its fence (Renew every `renewMs`, Yield, Park, Block, Finish, EnterCooperativeCleanup, a body signal to its own execution) writes `journal = claimJournal + count`. | none | ~10 bytes on H | Exact for a quiet ending. Two cases undercount. On owner death it's the value at the last renewal, so up to `renewMs` (10 s) of progress is missing. A journal write still in flight when the releasing owner reads its count, or one whose reply was lost and later reconciled, can also be missed. | **False "no progress" after owner death.** An execution whose every activation dies before its first renewal shows no progress, though each one committed entries. |
 | B. Epoch stamp row. Each journal transaction also puts a tiny `Wf1Progress` row `{ epoch }` unconditionally, and the claim snapshot reads it in its existing `TransactGetItems`. | none | +1 write item per journal transaction (about +1 WCU, doubled for a transaction), +1 read item per claim, and a new entity the collector must delete | Adds an exact "did the dead predecessor commit anything" bit. Not a count, because concurrent activity commits land out of order. | none for that bit |
 | C. Counter row with a conditional `ADD` or a compare-and-set | +1 consistent read per journal transaction (the ORM plans an update with a read), or compare-and-set conflicts between parallel activities | +1 item | exact count | none, but contention |
 | D. Counter on H incremented by each journal write | +1 planner read per write | none | exact | none, but it breaks §4.5's no-contention rule and the pinned renew-versus-record test |
@@ -245,7 +251,7 @@ Instead of the claim, the same guarded H put goes **directly** to the park state
 * `RunResult.create` writes a v1 suspended result, encoded with the pinned registration's result codec: `Workflow.Suspended({ failed: true, cause: Cause.die({ _tag: "ActivationParked", reason }) })`. That is Block's shape with a different defect value. As an internal write, it bypasses the payload limit, as Block's does. The result guard expects no prior result (the §4.3 invariant).
 * `T` is deleted under its generation, its kind and `due <= now` (`tdelete`).
 
-That makes three engine items. The epoch moves so the parking activation has an identity of its own and any delayed write of a dead predecessor is fenced; such a write also fails on `state`. No owner is held: the body never starts and the payload is never loaded. `reason` is optional text of at most 1,024 UTF-8 bytes. Pollers and joiners read it, so the guide says not to put personal data in it.
+That makes three engine items. A lost reply is reconciled, as the claim's is, by its own predicate on a fresh H read: `state: "parked"`, the new epoch, and `lastOwner` equal to the minted owner. The epoch moves so the parking activation has an identity of its own and any delayed write of a dead predecessor is fenced; such a write also fails on `state`. No owner is held: the body never starts and the payload is never loaded. `reason` is optional text of at most 1,024 UTF-8 bytes. Pollers and joiners read it, so the guide says not to put personal data in it.
 
 ### 6.3 How later claims honour a park
 
@@ -257,7 +263,7 @@ A parked execution has no run ticket, so nothing can claim it: not a sweep, a st
 | Clock deadline | `FireClock` marks `C` fired and creates `D`; it stays parked. |
 | Child result delivered (`in` job) | Automatic wake; it stays parked. |
 | Explicit `resume` | It becomes ready, the result is deleted, and a run ticket is due now. The next claim runs the hook again with `predecessor.disposition = "parked"`, and the hook may park again. |
-| Cooperative `interrupt` (from a caller, or from a terminal parent's `cancelChildren`) | It becomes ready with `cancel = cooperative`. The cleanup claim doesn't honour `Park` (§6.4), so compensation runs. |
+| Cooperative `interrupt` (from a caller, or from a terminal parent's `cancelChildren`) | It becomes ready with `cancel = cooperative`. The cleanup claim doesn't honour `Park` (§6.4), so **the body runs again**: it replays, and fresh activities run until it reaches a suspension point, where the interrupt is delivered and compensation runs. Against the issue's "park before running more work", only `interruptUnsafe` ends a parked execution without running any body. |
 | `interruptUnsafe` | hardStop, settled without the hook. |
 | Poll, execute, join | `Some(Suspended{ failed: true, cause })`. A parent joining it gets the suspension without `failed` (§4.2) and waits as any parent of a parked child does. |
 | Sweeps and retention | Nothing to visit. A parked execution is never terminal, so finite retention never forgets it, and it keeps its pins on its own children. |
@@ -290,18 +296,19 @@ A gives the atomicity of the issue's first alternative for free. It also makes i
 ### 7.2 Request and item budget
 
 * The engine's items come first: 2 for `Continue` and 3 for `Park`. The caller's items follow in order, after the ORM's expansion (unique sentinels, retained snapshots, `ConditionCheck`s added for planned updates). DynamoDB enforces the 100-action, 4 MB and 400 KB limits. As everywhere in this library, nothing is pre-checked. A rejection comes back as the ORM's diagnosis (`TooManyItems`, item or transaction size, `RepeatedItem`) and is handled as a hook failure (§9). The guide gives 97 caller items, after expansion, as the practical ceiling.
-* All items go through one `Transaction.transactWrite` sent by the workflow's `DynamoClient`. Caller items may target the application's own tables, provided they are **in the same account and region**; a DynamoDB transaction can't span either. Their table services come from the context the hook layer captured, merged under the workflow's own context so the workflow's client and table tag win.
+* All items go through one `Transaction.transactWrite` sent by the workflow's `DynamoClient`. Caller items may target the application's own tables, provided they are **in the same account and region**; a DynamoDB transaction can't span either. Their table services are the ones declared in `ActivationHook.layer(…, { tables })`, captured when the layer is built and merged under the workflow's own context, so the workflow's client and table tag win. An item on an undeclared table is refused (§7.4).
 * The engine's own guards are unchanged. Caller items add only their own conditions, plus whatever the ORM plans for them: a planner read for a versioned put or a planned update, or a read-first guarded put. Those reads run inside the claim attempt and pass through `commit`'s `requireBudget` gate, like the engine's own planner read.
 
 ### 7.3 Attributing a cancelled claim
 
-Today `isConflict` classifies any cancellation whose reasons are all `ConditionalCheckFailed` as a conflict, and `conflicts` retries six times before raising a retryable `WorkflowStorageError`. With caller items in the transaction, `commit` reads the cancellation reasons **by position**:
+Today `isConflict` classifies a `ConditionalCheckFailed`, `ItemAlreadyExists`, `OptimisticLockError`, `ConcurrentModification` or a cancellation whose reasons are all `None` / `ConditionalCheckFailed` / `TransactionConflict` as a conflict, and `conflicts` retries six times before raising a retryable `WorkflowStorageError`. With caller items in the transaction, that would blame the claim for the caller's losses and spin on a condition that never holds. What the public `Transaction.transactWrite` reports decides the attribution:
 
-* **An engine item failed.** This is a claim conflict, handled exactly as today: a fresh snapshot, and the hook runs again.
-* **Only caller items failed their conditions.** The caller's optimistic check lost. This also re-runs the attempt, within the same `conflicts` budget, so the hook rereads its own state. Once the budget is spent it's a hook failure (§9), **not** a storage error, so a condition that can never hold defers the ticket instead of spinning.
-* **A caller item was refused for any other reason** (validation, size, a repeated item, or an ORM `ValidationError` naming a caller entity type). This is a hook failure (§9).
+* **`TransactionCancelled`.** Its `reasons` are DynamoDB's raw cancellation reasons, one per **expanded** item, in send order (`transactWriteCore` builds them from `CancellationReasons` after `judgeCancellation` found plain conditions). Each engine op expands to exactly one item, because no workflow entity has a unique constraint or retained versions, so positions `0..k-1` are the engine's (k is 2 or 3). A `ConditionalCheckFailed` or `TransactionConflict` there is a **claim conflict**, handled exactly as today. A failure only at positions `>= k` is a **caller loss**.
+* **`OptimisticLockError` or `ConcurrentModification`.** `transactWrite` raises these after its own re-plans (`GUARDED_TRANSACTION_ATTEMPTS`) for a guarded item that kept losing, and they carry no position. The engine's H put is versioned, so either side may have lost. Both re-run the attempt, and the next attempt's snapshot settles it: if H's revision is the one the failed attempt read, the caller lost; otherwise the claim did.
+* **Only the caller's items can raise** `UniqueConstraintViolation`, `ItemNotFound` or `ConditionalCheckFailed` (a planned update or patch), `RefNotFound`, `TransactionOverflow`, a `ValidationError` whose `entityType` isn't a `Wf1` entity, or a `TooManyItems` / size / `RepeatedItem` diagnosis on a transaction carrying caller items. Each is a **hook failure** (§9). The engine's own payload-size refusal keeps its `isSizeRefusal` path.
+* **Transport and service errors** (`DynamoError`, throttling, `InternalServerError`) stay storage errors, with today's retry and reconciliation.
 
-A unit test pins the positions after ORM expansion (§14).
+A caller loss re-runs the attempt within the same `conflicts` budget, so the hook rereads its own state. Once the budget is spent, it's a hook failure (§9), **not** a storage error, so a condition that can never hold defers the ticket instead of spinning. A unit test pins every branch, including positions after ORM expansion of a caller entity with a unique constraint (§14).
 
 ### 7.4 What a decision may not contain (`EDD-9193`)
 
@@ -309,6 +316,7 @@ The following are refused before anything is sent, as `WorkflowActivationRefused
 
 * a value that isn't a `Decision`;
 * a `writes` entry that isn't a transaction descriptor;
+* an item on an entity whose table isn't among the hook's declared `tables` (its table service wouldn't be in the transaction's context);
 * an item on **any entity of the workflow store**, matched by identity against `store.table.entities`. The hook must not write H, T, the result or a queue row, and a write to this execution's own keys would be a repeated item anyway;
 * a park `reason` that isn't a string of at most 1,024 UTF-8 bytes.
 
@@ -345,6 +353,8 @@ Why not the alternatives:
 * **Let the lease lapse, or yield.** The next hook call would then see the failure as `ownerDeath` or `timedYield`, exactly the false signal the hook exists to act on.
 * **Fail open (run the body) or fail closed (park).** Both decide the application's policy for it.
 
+A deferral delays more than the hook. `Wake` on a ready row keeps its ticket, so a resume, an interrupt or a completion that arrives during the delay waits up to `retryMs`. A hook that keeps failing also blocks cleanup claims, so cooperative cancellation can't be delivered until it's fixed; `interruptUnsafe` still works, because settlement doesn't run the hook.
+
 If the deferral transaction itself loses (H or T changed), there is nothing to defer, and the new state is driven normally. If it fails with a storage error, `drive` fails as today and the ticket stays as it was.
 
 * **Timeout.** The bound is `min(timeoutMs, sliceBudget)`, where `sliceBudget` is today's `available - handoffReserveMs`. The hook therefore always leaves the reserve for the claim or deferral commit.
@@ -374,7 +384,7 @@ There is no API change. The hook runs inside `drive`, within the invocation's `r
 
 | Path | Requests compared with today |
 | --- | --- |
-| No `activation` configured | Identical. The header grows by about 80 bytes, since a release now writes `lastOwner`, `lastEnd` and `journal`. |
+| No `activation` configured | Same request count. The header grows by about 80 bytes, since claims and releases now write `claimJournal`, `lastOwner`, `lastEnd` and `journal` (D17). |
 | Hook returns `Continue` with no items | Identical, apart from the hook's own reads. |
 | Hook returns `Continue` with items | Same request count. The claim transaction carries more items, and the ORM may plan reads for the caller's items. |
 | Hook returns `Park` | One request fewer than a claim (no confirmation after the commit), and no replay or payload load. |
@@ -382,7 +392,7 @@ There is no API change. The hook runs inside `drive`, within the invocation's `r
 | Renew, Yield, Park, Block, Finish | Identical requests; the marker rides on the existing header replacement. |
 | Journal writes | Identical; the count is kept locally. |
 
-The recording-table baselines (`SweepBudget.test.ts` and the #298 request-count tests) must stay byte-identical without a hook, and count-identical with a hook that returns `Continue` with no items.
+The recording-table baselines (`SweepBudget.test.ts` and the #298 request-count tests) must keep their request counts, with or without a hook that returns `Continue` with no items. Request bodies change: because of D17, the planner snapshot fixtures for claim, Renew, Yield, Park, Block and Finish gain the new attributes even without a hook.
 
 ## 14. Test plan
 
@@ -400,7 +410,9 @@ Every test below is first shown failing on the base branch, before the implement
 Supporting unit tests:
 
 * **Request planner snapshots** (`Transitions.test.ts`). Exact items and guards for continue, park and deferral. Engine items first, with cancellation reasons mapped by position after ORM expansion (a caller entity with a unique constraint). No update of a physical key. The new attributes on Yield, Park, Block, Renew and Finish.
-* **Refusals** (`EDD-9193`): a decision of the wrong shape, an item on a store entity, a reason that is too long.
+* **Refusals** (`EDD-9193`): a decision of the wrong shape, an item on a store entity, an item on an undeclared table, a reason that is too long.
+* **Attribution** (§7.3): an engine-position cancellation counts as a claim conflict, a caller-position one as a caller loss; `OptimisticLockError` on a caller's versioned item with H unchanged counts as a caller loss, and the same error after a concurrent H change as a claim conflict; `UniqueConstraintViolation` and `ItemNotFound` from caller items go to a deferral; a throttling error stays a storage error.
+* **Hook presence**: `activation` set with no `Hook` provided, under options typed as plain `Options`, fails acquisition with `EDD-9187`.
 * **Failures** (`EDD-9194`): a typed failure, a defect, a timeout with an uninterruptible hook (the invocation isn't held), an item that is too large, too many items. Each defers by `retryMs`, `drive` returns `yielded`, and the supervisor stays healthy.
 * **Budgets.** A hook that consumes the slice leads to `WorkflowDeadline` with nothing sent. The lease is computed after the hook.
 * **Request counts** (`SweepBudget.test.ts` and the #298 counts): identical without a hook and with a hook that returns `Continue` with no items.
@@ -425,7 +437,7 @@ The connected suite also covers the deferral against the real index (with a smal
 
 These are allocated in `DESIGN.md` § Diagnostic Code Registry on this branch:
 
-* **`EDD-9193`**: workflow activation hook decision. The hook returned something the engine refuses to send: not a decision, an item that isn't a transaction descriptor, an item on a workflow store entity, or a park reason that isn't a string of at most 1,024 UTF-8 bytes. Nothing is claimed, and the ticket is deferred by `activation.retryMs`.
+* **`EDD-9193`**: workflow activation hook decision. The hook returned something the engine refuses to send: not a decision, an item that isn't a transaction descriptor, an item on a table the hook didn't declare, an item on a workflow store entity, or a park reason that isn't a string of at most 1,024 UTF-8 bytes. Nothing is claimed, and the ticket is deferred by `activation.retryMs`.
 * **`EDD-9194`**: workflow activation hook failure. The hook failed, died or timed out, DynamoDB refused its items, or their conditions kept failing. Nothing is claimed, and the ticket is deferred by `activation.retryMs`.
 
 The configuration settings reuse `EDD-9187`. A reason that is too long is `EDD-9193`, not `EDD-9191`, because it's a misuse of the hook, not a protocol domain.
@@ -438,6 +450,9 @@ The configuration settings reuse `EDD-9187`. A reason that is too long is `EDD-9
 * A worker without the hook, or a 1.49.0 worker, consumes predecessors silently and drops the new attributes.
 * An explicit `resume` of a **ready** execution is a no-op today, so a resume racing a claim that parks is lost. Resume after the park commits.
 * A hook-parked execution is retained until it is resumed or hard-interrupted.
+* A cooperative interrupt of a hook-parked execution runs the body until its next suspension point (§6.3). Only `interruptUnsafe` stops it without running anything.
+* A deferral delays signals that arrive meanwhile by up to `retryMs`, and a persistently failing hook blocks cooperative cancellation (§9).
+* Caller items may only write tables declared in `ActivationHook.layer(…, { tables })`.
 
 ## 17. Scoping decisions for the owner
 
@@ -457,7 +472,7 @@ Each item is marked in, out or changed against the issue's proposal, with a reco
 | D10 | Park while cancelling | override it to continue; don't call the hook on cleanup claims; let it park | **Call the hook, override `Park`** | Accounting still happens, and cancellation stays deliverable. |
 | D11 | Hook failure or timeout | defer the ticket by `retryMs`; fail open; fail closed; leave the ticket due | **Defer** | No hot loop, no false `ownerDeath` or `timedYield`, and no policy decided by the engine. |
 | D12 | Surfacing failures | metric, span and log, with `drive` returning `yielded`; or add the two errors to `DriverError` and count them in `SweepStats.errors` | **Metric, span and log** | No public type change, and a deferred ticket is a handled outcome. |
-| D13 | Where the hook is configured | a plain value in `Options`; a `Context.Service` plus timing in `Options.activation`, with `Backend.layer` requiring the service when configured | **Service plus timing.** **Changed.** | The items need their tables' context, so the hook must be built in a layer. The typed requirement prevents a silently missing hook. |
+| D13 | Where the hook is configured | a plain value in `Options`; a `Context.Service` plus timing in `Options.activation`, with `Backend.layer` requiring the service when configured | **Service plus timing.** **Changed.** | The items need their tables' services (declared through `tables`), so the hook must be built in a layer. The typed requirement, plus an `EDD-9187` refusal at acquisition, prevents a silently missing hook. |
 | D14 | Hard-stop settlement | no hook; a hook without a veto | **No hook** | No body runs, and nothing should veto a hard stop. |
 | D15 | Enforcing the hook across the fleet | document it; stamp `hooked` on H and refuse unhooked claims | **Document it** | Enforcement would strand executions when a hook is removed on purpose. |
 | D16 | Legacy rows without the new fields | no predecessor; `disposition: "unknown"` | **No predecessor** (owner death is still reported) | The engine shouldn't fabricate a predecessor, or add a union member that exists only for a migration window. |
@@ -465,3 +480,4 @@ Each item is marked in, out or changed against the issue's proposal, with a reco
 | D18 | A stall counter kept by the engine | add `stalls` on H; leave accounting to the application | **Out** | Policies differ: does `suspended` count, do deaths? The hook's items already make the application's accounting atomic. |
 | D19 | Park from a takeover image | allow; refuse | **Allow** | That is the "owner dies repeatedly" case. |
 | D20 | Queue consumer claims | run the hook there too; workflow claims only | **Workflow claims only** | Queue items aren't executions, and they have their own attempts and dead letters. |
+| D21 | Cooperative interrupt of a hook-parked execution | run the body until the next suspension point, as for any parked execution; settle it without running the body | **As for any parked execution** | Cancellation semantics stay uniform. An application that must run nothing uses `interruptUnsafe`. Making cooperative cancel skip the body would need a new cancellation path. |
