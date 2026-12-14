@@ -221,4 +221,29 @@ describeConnected("a transaction's conditions, on DynamoDB Local", () => {
           }),
       ),
   )
+
+  it.effect("DynamoDB's 100-item rejection is recognisable without its message (#302)", () =>
+    onTable(
+      Lib.Entity.make({
+        model: Schema.Struct({ id: Schema.String }),
+        entityType: "M",
+        primaryKey: {
+          pk: { field: "pk", composite: ["id"] },
+          sk: { field: "sk", composite: [] },
+        },
+      } as never) as any,
+      (db, scan) =>
+        Effect.gen(function* () {
+          const ops = Array.from({ length: 101 }, (_, i) => db.entities.E.delete({ id: `m${i}` }))
+          const exit = yield* Effect.exit(Lib.Transaction.transactWrite(ops))
+          expect(Exit.isFailure(exit)).toBe(true)
+          if (Exit.isFailure(exit)) {
+            expect(Lib.Transaction.isTooManyItems(Cause.squash(exit.cause))).toBe(true)
+          }
+          // One item fewer is sent and isn't the rejection.
+          yield* Lib.Transaction.transactWrite(ops.slice(1))
+          expect(yield* scan).toEqual([])
+        }),
+    ),
+  )
 })
