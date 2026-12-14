@@ -522,7 +522,7 @@ A park leaves the execution parked and failure-suspended with no run ticket, so 
 
 ### Rolling it out
 
-Finish deploying this release to every process that uses the table, workers and clients alike, before you set `activation`. A worker without `activation` claims and runs bodies without the hook and consumes the predecessor silently, so every worker serving the routes must configure it. A process from 1.49.0 or earlier also drops the header's progress fields whenever it replaces the header. Nothing in the table enforces the rule, so keep older processes away from the table once you rely on the hook.
+Finish deploying this release to every process that uses the table, workers and clients alike, before you set `activation`. A worker without `activation` claims and runs bodies without the hook and consumes the predecessor silently, so every worker serving the routes must configure it. A process from an earlier release (1.49.0 to 1.50.1) also drops the header's progress fields whenever it replaces the header, and its worker doesn't keep a resume that arrived while it ran for the next claim's hook. Nothing in the table enforces the rule, so keep older processes away from the table once you rely on the hook.
 
 The journal marker counts the journal entries each activation saw commit. After an owner death it can lag by up to `renewMs`, and an entry interrupted at a handoff after DynamoDB applied it isn't counted, so it errs towards "no progress".
 

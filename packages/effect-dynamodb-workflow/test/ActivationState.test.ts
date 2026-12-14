@@ -80,7 +80,7 @@ const header = (fields: Partial<ActiveHeader>): ActiveHeader => ({
 describe("deriving the predecessor and the no-progress counts from the claim image", () => {
   const derive = (fields: Partial<ActiveHeader>) => Effect.runSync(lineageOf(header(fields)))
 
-  it("reports no predecessor for a first run or a 1.49.0 ready row, and restarts the counts", () => {
+  it("reports no predecessor for a first run or an earlier release's ready row, and restarts the counts", () => {
     for (const fields of [{ epoch: 0 }, {}, { stallDeaths: 4, stallYields: 2 }]) {
       expect(derive(fields)).toEqual({
         journal: 0,
@@ -90,7 +90,7 @@ describe("deriving the predecessor and the no-progress counts from the claim ima
     }
   })
 
-  it("reports owner death from an expired running image, a 1.49.0 one included", () => {
+  it("reports owner death from an expired running image, an earlier release's included", () => {
     expect(derive({ state: "running", owner: "dead", leaseUntil: 10 })).toEqual({
       journal: 0,
       predecessor: Option.some({ owner: "dead", epoch: 4, disposition: "ownerDeath", journal: 0 }),
@@ -558,7 +558,7 @@ it.effect(
 )
 
 it.effect(
-  "a 1.49.0 replacement during an activation is repaired by the next renewal, or reads as no progress",
+  "an earlier release's replacement during an activation is repaired by the next renewal, or reads as no progress",
   () => {
     const options = { ...config, skewMs: 10, ...routes }
     const env = memory(options)
@@ -574,7 +574,7 @@ it.effect(
         return yield* Effect.never
       }),
     ).pipe(Layer.provideMerge(env.backend))
-    // What a 1.49.0 process's header replacement leaves: none of the six.
+    // What a header replacement by an earlier release (1.49.0 to 1.50.1) leaves: none of the six.
     const replacedBy149 = () => {
       const row = env.run(id)
       for (const field of [

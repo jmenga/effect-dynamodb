@@ -45,7 +45,7 @@ export type Lineage = {
   readonly stalls: Stalls
 }
 
-/** The predecessor the image describes, or none for a first run, a 1.49.0 release or an unknown ending. */
+/** The predecessor the image describes, or none for a first run, a release by an earlier version or an unknown ending. */
 export function predecessorOf(h: ActiveHeader): Option.Option<Predecessor> {
   const journal = h.claimJournal ?? 0
   if (h.state === "running" && h.owner !== undefined)
