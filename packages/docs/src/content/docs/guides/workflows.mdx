@@ -481,7 +481,7 @@ export const tracedResume = (orderId: string, executionId: string) =>
   )
 ```
 
-Record the elapsed time from `submittedAt` in a completion activity. It annotates its span with the duration and outcome and updates a histogram labeled by outcome. Keep order IDs out of metric labels.
+Record the elapsed time from `submittedAt` in a completion activity. The histogram measures terminal handler attempts and uses the handler outcome as a label. The activity annotates a dedicated `Import completion` span with `app.completion_ms` and `app.outcome`. Search for that span by name to find both attributes. Keep order IDs out of metric labels.
 
 ```typescript region="trace-completion" example="guide-workflow.ts"
 const completionTime = Metric.histogram("import.completion_ms", {
@@ -502,13 +502,13 @@ const recordCompletion = (submittedAt: number, exit: Exit.Exit<unknown, unknown>
         "app.outcome": outcome,
       })
       yield* Metric.update(Metric.withAttributes(completionTime, { outcome }), elapsed)
-    }).pipe(Effect.uninterruptible),
+    }).pipe(Effect.withSpan("Import completion"), Effect.uninterruptible),
   })
 ```
 
-The handler shown earlier registers the completion activity with `Workflow.addFinalizer` before its first branch or wait. The workflow finalizer calls it on every terminal handler path, including approval, rejection, failure, and cooperative interruption. An ordinary wait leaves the finalizer for a later activation. Hard-stop settlement bypasses the handler. Count hard stops from terminal state if they belong in the same report.
+The handler shown earlier registers the completion activity with `Workflow.addFinalizer` before its first branch or wait. The workflow finalizer calls it on every terminal handler path, including approval, rejection, failure, and cooperative interruption. An ordinary wait leaves the finalizer for a later activation. Hard-stop settlement bypasses the handler.
 
-Replay uses the recorded activity exit and skips the histogram update. A worker can die after updating the histogram and before recording that exit. The next worker then runs the activity again, and the histogram counts that completion twice. For a latency histogram that is usually acceptable. For exact counts, write one completion record per order with a conditional put keyed by `Activity.idempotencyKey`, and derive the counts from those records.
+Replay uses the recorded activity exit and skips the histogram update. A worker can die after updating the histogram and before recording that exit, so the next worker can run the activity again and add another observation. The finalizer also runs before the terminal transaction commits, so a hard stop can still win after the activity records an outcome. For exact outcome counts, deduplicate committed terminal state by execution ID. Poll the workflow for its committed result or use an application order record that you update from the committed result.
 
 Set the `OtlpTracer` sampler ratio on the runtime that admits workflows. Give driver runtimes a tracer with no sampler, or set `ratio: 1` with `parentBased: false`. A parent-based sampler can veto a sampled activation under an unsampled driver span. An activation uses the stored admission decision, and a child workflow inherits the decision of the parent activation that started it. When no origin was stored, the driver's span supplies the decision.
 
@@ -531,17 +531,17 @@ export const driverTracing = (url: string) =>
 
 To switch tracing on for an order with an unsampled origin, resume the parked workflow from a request whose resume span is sampled. Run `tracedResume` with a tracer that keeps that span. The sampled signal makes the activation it wakes sampled. A later activation uses the original admission decision and its own wake signal. Resume schedules replay. Supply the deferred completion separately if the workflow is still waiting for it.
 
-Detect problems with durable state and metrics. Use traces to diagnose them.
+Detect problems with durable state and metrics. Instrument business decisions explicitly with `Effect.withSpan` around the operation that can fail. Read the persisted terminal result or suspension cause for the authoritative failure.
 
 | Situation | What to alert on | What the trace shows |
 | --- | --- | --- |
 | Slow or failing activity with retries | Activity latency, retry rate, or exhausted attempts | The activity duration, failed attempts, and scheduled retry wakeups |
-| Business failure with compensation | Failed terminal outcomes or failing compensating activities | The original business failure and the compensating activity spans |
+| Business failure with compensation | Failed terminal outcomes or failing compensating activities | Compensating activity spans and, if the failing operation has its own activity or application span, the original business failure |
 | Waiting for a person or timer | A missed approval deadline or timer overdue beyond the sweep budget | A park at the deferred or timer, followed by a wake after the signal arrives. Waiting within the deadline is expected. |
 | Engine lag | Rising `SweepStats.oldestDueMs` or the `effect_dynamodb.workflow.milliseconds` histogram with `operation=DueAge` | High `workflow.delay_ms` on the affected activations |
 | Takeover after a crash | A rise in `TakeOver/claimed` workflow events | A `takeover` activation linking to the earlier activation if its span was exported |
 | Handoff chain | Repeated yields or `Activate/replay-only-handoff` events | Consecutive `handoff` activations with cached replay and little or no new activity |
-| Failure suspension, poison work, or revision error | Failure-suspended executions, sweep errors, `SweepTarget/poison`, or `SweepTarget/WorkflowRevisionError` | The failure that parked the order or the driver's attempt to read or claim the work. A ticket or revision rejected before claim has no activation. |
+| Failure suspension, poison work, or revision error | Failure-suspended executions, sweep errors, `SweepTarget/poison`, or `SweepTarget/WorkflowRevisionError` | For a suspension, the park and, if the failing operation has its own activity or application span, the failure. For poison work or a revision error, the driver's attempt to read or claim the work. A ticket or revision rejected before claim has no activation. |
 | Signal never arrived | An unacknowledged callback or a wait past the application's deadline | A parked execution without a corresponding signal or wake. Check the sender and durable state since sampling can also leave gaps. |
 
 1. Start with the alert and note its time window, outcome, and any workflow or ticket digest.

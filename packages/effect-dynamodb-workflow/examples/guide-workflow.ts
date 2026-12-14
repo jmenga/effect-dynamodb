@@ -91,7 +91,7 @@ const recordCompletion = (submittedAt: number, exit: Exit.Exit<unknown, unknown>
         "app.outcome": outcome,
       })
       yield* Metric.update(Metric.withAttributes(completionTime, { outcome }), elapsed)
-    }).pipe(Effect.uninterruptible),
+    }).pipe(Effect.withSpan("Import completion"), Effect.uninterruptible),
   })
 // #endregion
 
