@@ -1348,13 +1348,14 @@ describe("the drive's own cap with a hook", () => {
         .pipe(Effect.forkScoped)
       yield* Deferred.await(entered)
       yield* TestClock.adjust(hookMs)
-      for (let i = 0; i < 2000 && bodyStarted === 0; i++) yield* Effect.yieldNow
+      // The claim's send and the body's start await real work, such as a digest: wait for them
+      // without moving the clock.
+      for (let i = 0; i < 2000 && bodyStarted === 0; i++)
+        yield* Effect.sleep(1).pipe(TestClock.withLive)
       expect(bodyStarted).toBe(start + hookMs)
-      let bodyMs = 0
-      while (fiber.pollUnsafe() === undefined && bodyMs < 40_000) {
-        yield* TestClock.adjust(250)
-        bodyMs += 250
-      }
+      // Only the activation's own sleeps move the clock, so the body time is exact.
+      yield* sleepsWithin(250)(fiber)
+      const bodyMs = clock.currentTimeMillisUnsafe() - bodyStarted
       expect(yield* Fiber.join(fiber)).toBe("yielded")
       expect(env.run(id).lastEnd?.S).toBe("timedYield")
       check(bodyMs)
