@@ -9743,7 +9743,7 @@ reports `workflow.delay_ms` from the claimed ticket's due time, or from the prio
 lease expiry plus skew for a takeover. A 1.49.0 worker ignores the
 attributes on read and may discard them on replacement, which can leave gaps during
 a rolling deploy. Backend activation attributes use the hashed `workflow.target`.
-Hosts restart an unhealthy worker runtime, including a cached Lambda runtime.
+A worker runtime is unhealthy while uninterruptible work it abandoned is still running and admits work again once that work has exited. Hosts restart one whose work never exits, including a cached Lambda runtime.
 Every activation must fit the full replay prefix and its next step. Queue cleanup
 walks bounded pages and retains workflow-owned queue evidence until the source
 is forgotten. A finite queue consumer resumes its sequence walk from a checkpoint.

@@ -224,14 +224,24 @@ export const driver = Effect.fnUntraced(function* (
           )
           if (finiteWorkers.has(worker)) {
             if (budget.active) budget.active.claim.gate.open = false
-            supervisor.markUnhealthy()
+            supervisor.holdUntilExit(worker)
             yield* signalMetrics("QueueConsume", "abandoned")
           }
           return joined
         })
+        // A cancelled drive stops waiting at once, but its consumer may run on
+        // through the reserve: it counts against health from now until it
+        // exits, so no other drive admits a handler beside it meanwhile. Its
+        // claim gate stays open for that reserve to let it finish normally.
         const outcome = yield* restore(Fiber.await(worker).pipe(Effect.timeoutOption(active))).pipe(
           Effect.onInterrupt(() =>
-            interruptWorker.pipe(Effect.andThen(Effect.forkDetach(awaitRetirement)), Effect.asVoid),
+            // Held before the interrupt: interrupting can run the handler's
+            // finalizer at once, and that may wake a sibling drive's admission.
+            Effect.sync(() => supervisor.holdUntilExit(worker)).pipe(
+              Effect.andThen(interruptWorker),
+              Effect.andThen(Effect.forkDetach(awaitRetirement)),
+              Effect.asVoid,
+            ),
           ),
         )
         const joined = Option.isSome(outcome)

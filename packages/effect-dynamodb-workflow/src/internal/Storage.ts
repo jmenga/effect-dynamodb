@@ -783,12 +783,18 @@ export const lost = Effect.fnUntraced(function* (owner: Owner, operation: string
   })
 })
 
-export const hasOwner = (row: Header | undefined, owner: Owner, margin: number) =>
+// A header read sent before a renewal can be answered after it commits, so
+// the row may carry an older lease for this same owner and epoch. Such a row
+// still counts while the lease this owner confirmed (`safeUntil + skewMs`) is
+// ahead of the margin; another owner or epoch, or a row no longer running, is
+// lost. This sets no ceiling of its own: the ceiling is sampleOwner's, which
+// supplies the margin and refuses once the confirmed lease has run out.
+export const hasOwner = (row: Header | undefined, owner: Owner, margin: number, skewMs: number) =>
   row?.state === "running" &&
   row.owner === owner.owner &&
   row.epoch === owner.epoch &&
   row.leaseUntil !== undefined &&
-  row.leaseUntil > margin
+  Math.max(row.leaseUntil, owner.safeUntil + skewMs) > margin
 
 export const sampleOwner = Effect.fnUntraced(function* (
   owner: Owner,
