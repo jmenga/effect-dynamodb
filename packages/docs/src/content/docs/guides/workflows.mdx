@@ -367,6 +367,167 @@ Use a dedicated workflow table and bucket. Apply each IAM policy statement set t
 ```
 
 
+## Activation hook
+
+An activation hook decides, for each activation, whether the body runs, and can commit the application's own writes atomically with that decision. Configure it to stop an execution that keeps dying or keeps yielding without progress, or to keep an audit of the activations it displaced.
+
+The driver calls the hook on every claim: the first run, a wake, a handoff at the slice deadline, a takeover after the owner died, and a cooperative cancellation's cleanup claim. It never runs for hard-stop settlement. It runs after the claim has been validated and before the claim transaction is sent. It returns `ActivationHook.Continue()` to claim and run the body, or `ActivationHook.Park()` to park the execution instead. Either may carry `writes`, transaction items that commit in the same transaction as the claim or the park, or not at all.
+
+The hook receives an `ActivationHook.Activation`: the workflow name, execution ID and pinned revision, the owner and epoch this claim will commit, the `reason` (`run`, `wake`, `handoff`, `takeover` or `cleanup`), `cancelling`, `resumeRequested`, the journal marker, the no-progress counts in `stalls`, and the `predecessor`, if any. The predecessor names the previous activation's owner and epoch and how it ended:
+
+| Disposition | The previous activation |
+| --- | --- |
+| `ownerDeath` | Its lease expired without a handoff: a crash, a kill, lost authority, or an engine call that failed in the body, such as a write still throttled after retries |
+| `timedYield` | Handed off at its slice deadline after at least `minBodyMs` of body time |
+| `interrupt` | Handed off because it was interrupted locally: a withdrawal, a shutdown, or a deadline handoff after less than `minBodyMs` of body time |
+| `suspended` | Suspended, then woke or was requeued on a pending signal |
+| `parked` | Was parked by the hook and resumed explicitly |
+| `blocked` | Was parked by the engine for an oversize payload and resumed explicitly |
+
+The engine keeps two no-progress counts on the workflow header, at no extra request. `stalls.deaths` counts consecutive owner deaths. `stalls.idleYields` counts consecutive timed yields with no new journal entry. Any other ending, or a timed yield that made progress, resets both. An `interrupt` leaves them unchanged. Park on deaths at a higher threshold than on idle yields: sustained throttling stops activations with nothing written, so it shows up as owner deaths though the body is healthy.
+
+```typescript region="activation-policy" example="guide-workflow.ts"
+// The engine keeps the no-progress counts, so this policy sends no request of its own.
+// Deaths get the higher threshold: a storage failure in the body also ends an activation as one.
+const stalled = (activation: ActivationHook.Activation) =>
+  activation.stalls.deaths >= 10 || activation.stalls.idleYields >= 5
+
+export const stallGuard = ActivationHook.layer((activation) =>
+  Effect.succeed(
+    stalled(activation) ? ActivationHook.Park({ reason: "stalled" }) : ActivationHook.Continue(),
+  ),
+)
+```
+
+Items may write the application's own tables. Declare every table they write in `ActivationHook.layer(…, { tables })` and provide those tables' layers to the hook's layer. A missing table layer fails the hook's layer with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when it is built; the compiler can't catch it. This hook keeps an audit row for each activation that died or yielded idle, and parks every `Import` execution while an operator hold row exists.
+
+```typescript region="activation-tables" example="guide-workflow.ts"
+class Hold extends Schema.Class<Hold>("Hold")({
+  workflowName: Schema.String,
+  note: Schema.String,
+}) {}
+class Displaced extends Schema.Class<Displaced>("Displaced")({
+  executionId: Schema.String,
+  epoch: Schema.Number,
+  owner: Schema.String,
+  disposition: Schema.String,
+}) {}
+const Holds = Entity.make({
+  model: Hold,
+  entityType: "Hold",
+  primaryKey: {
+    pk: { field: "pk", composite: ["workflowName"] },
+    sk: { field: "sk", composite: [] },
+  },
+})
+const Displacements = Entity.make({
+  model: Displaced,
+  entityType: "Displaced",
+  primaryKey: {
+    pk: { field: "pk", composite: ["executionId"] },
+    sk: { field: "sk", composite: ["epoch"] },
+  },
+})
+const AppTable = Table.make({
+  schema: DynamoSchema.make({ name: "imports", version: 1 }),
+  entities: { Holds, Displacements },
+})
+```
+
+```typescript region="activation-hook" example="guide-workflow.ts"
+const guardedActivation = ActivationHook.layer(
+  (activation) =>
+    Effect.gen(function* () {
+      const db = yield* DynamoClient.make({ entities: { Displacements }, tables: { AppTable } })
+      // A consistent read. Only a missing row means no hold, so a throttled read fails the hook.
+      const held = yield* Holds.get({ workflowName: activation.workflowName })
+        .pipe(Entity.consistentRead())
+        .asEffect()
+        .pipe(
+          Effect.as(true),
+          Effect.catchTag("ItemNotFound", () => Effect.succeed(false)),
+        )
+      // Keyed by the predecessor's epoch and created only if absent, so it needs no read.
+      const writes = Option.match(activation.predecessor, {
+        onNone: () => [],
+        onSome: ({ epoch, owner, disposition }) =>
+          disposition === "ownerDeath" || disposition === "timedYield"
+            ? [
+                db.entities.Displacements.create({
+                  executionId: activation.executionId,
+                  epoch,
+                  owner,
+                  disposition,
+                }),
+              ]
+            : [],
+      })
+      if (held) return ActivationHook.Park({ reason: "held", writes })
+      if (stalled(activation)) return ActivationHook.Park({ reason: "stalled", writes })
+      return ActivationHook.Continue({ writes })
+    }),
+  { tables: [AppTable] },
+)
+```
+
+Set `activation` on the store and provide the hook. With `activation` in the options, `store.layer` requires `ActivationHook.Hook`, and acquisition also fails with `EDD-9187` if it is missing or wasn't built by `ActivationHook.layer`.
+
+```typescript region="activation-backend" example="guide-workflow.ts"
+const guardedBackend = (tableName: string, appTableName: string, database = client) =>
+  store.layer({
+    routes: { Import: { current: "2", supported: ["1", "2"] } },
+    leaseMs: 45_000,
+    renewMs: 10_000,
+    skewMs: 2_000,
+    activation: { timeoutMs: 2_000, minBodyMs: 1_000, retryMs: 30_000 },
+  }).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        database,
+        store.table.layer({ name: tableName }),
+        guardedActivation.pipe(
+          Layer.provide(Layer.merge(database, AppTable.layer({ name: appTableName }))),
+        ),
+      ),
+    ),
+  )
+```
+
+- `timeoutMs` bounds one hook call. The default is the smaller of 5 seconds and half the slice left after `handoffReserveMs` and `minBodyMs`.
+- `minBodyMs` is the least body time a claim must leave. A claim with less left after the hook isn't sent, and the body's slice starts when the claim commits. Set it to at least the time the body needs to record its first journal entry. A deadline handoff after less body time counts as `interrupt`, not `timedYield`. The default is the smaller of 1 second and a quarter of the slice left after `handoffReserveMs`.
+- `retryMs` is how far a failed or refused hook call pushes the ticket out. The default is 30 seconds.
+- Size `timeoutMs` and `minBodyMs` to the invocation. When the invocation's remaining time cuts a hook short, nothing is sent and the ticket stays due, so on Lambda invocations shorter than `timeoutMs + minBodyMs + handoffReserveMs` a hanging hook runs again at every invocation instead of being deferred.
+
+### What commits exactly once
+
+Each displaced activation is reported in exactly one committed claim or park, and the items returned with it commit exactly once. The hook itself is called **at least once** per committed claim. A driver that crashes after the hook and before the send, or loses a race to another driver, has called it for a claim that never commits, and duplicate hints make such races routine. Keep the hook free of side effects other than its returned items, which have no atomicity with anything else it writes.
+
+- Key each item so a second commit can't double count, such as by the predecessor's epoch, and create it only if absent.
+- A hook that reads its own state must read consistently, condition its items on what it read, and let a failed read fail the hook. A versioned or unique item's own check guards only the library's planner read, not the hook's. Catching every error would also turn a throttled read into "no row".
+- A hook that reads pays for those reads on every losing driver of a duplicate hint too. The engine's `stalls` counts let the common policy read nothing.
+- Items must be in the workflow table's account and region, since a DynamoDB transaction can't span either. They share the transaction's limits with the engine's two or three items, so 97 items, after unique constraints and retained versions expand them, is the practical ceiling.
+- An item on a workflow store entity or on a table the hook didn't declare, a decision of the wrong shape, or a park reason longer than 1,024 UTF-8 bytes is refused (`EDD-9193`) before anything is sent.
+
+A hook that fails, dies, outlives `timeoutMs` or is refused doesn't claim. Neither does one whose items DynamoDB refuses or whose conditions keep failing. The engine moves the ticket `retryMs` into the future instead (`EDD-9194` for failures), and `drive` returns `yielded`. During that delay, signals, resumes and cooperative cancellation wait as well. `interruptUnsafe` still settles the execution, since settlement doesn't run the hook.
+
+### Parking and resuming
+
+A park leaves the execution parked and failure-suspended with no run ticket, so nothing claims it. Deferred completions, clock deadlines and child results are kept, and it stays parked. Polls and joins return the suspension. Apart from cancellation, only an explicit resume reopens it, with Effect's `resume`, such as `Import.resume(executionId)`. The next claim calls the hook again with the predecessor `parked`, and the hook may park again.
+
+- Resume only after the park has committed. A resume of an execution that is still ready does nothing, so a resume racing a claim that parks is lost.
+- When a resume arrives while an activation runs, `resumeRequested` is true on the next claim and a `Park` is overridden once, so the operator's resume isn't consumed silently.
+- A cooperative interrupt of a parked execution leads to a cleanup claim with `cancelling: true`. If the hook continues, the body replays and runs until its next suspension point, where compensation runs. If it parks again, the cancellation stays pending until a resume; a second interrupt does nothing. Only `interruptUnsafe` ends a parked execution without running any body.
+- Pollers and joiners read the park `reason`. Keep personal data out of it.
+- A parked execution is retained until it is resumed or hard-interrupted.
+
+### Rolling it out
+
+Finish deploying this release to every process that uses the table, workers and clients alike, before you set `activation`. A worker without `activation` claims and runs bodies without the hook and consumes the predecessor silently, so every worker serving the routes must configure it. A process from 1.49.0 or earlier also drops the header's progress fields whenever it replaces the header. Nothing in the table enforces the rule, so keep older processes away from the table once you rely on the hook.
+
+The journal marker counts the journal entries each activation saw commit. After an owner death it can lag by up to `renewMs`, and an entry interrupted at a handoff after DynamoDB applied it isn't counted, so it errs towards "no progress".
+
+The hook's call runs in a `Workflow.ActivationHook` span under `Workflow.Activate`, with its decision and item count as attributes. The `effect_dynamodb.workflow.events` counter reports `Activate/hook-continue`, `hook-park`, `hook-failed`, `hook-refused`, `hook-deferred` and `park-overridden`, and `Activate/predecessor-<disposition>` for each predecessor. Alert on `hook-failed` and `hook-refused`. With consumed-capacity reporting, the hook's own reads are charged to a `Workflow.ActivationHook` operation nested in `Workflow.Claim`, its items to the claim, and a deferral to `Workflow.ActivationDefer`.
+
 ## Durable queues
 
 A workflow calls `DurableQueue.process` and suspends until the queue handler completes its deferred. Use `DynamoWorkflow.queueConsumer` to register a finite consumer for Lambda or `DurableQueue.makeWorker` for long-running consumers. Both use the factory supplied by the workflow backend. Generic `PersistedQueue.take` requires an independent consumer. The backend rejects it inside a workflow or a queue handler created with the backend’s decorated factory before making a claim. An outer handler created through a raw `PersistedQueue.makeFactory` bypasses nested-handler detection. A crash between callback completion and queue acknowledgement can repeat the handler. Apply idempotency to its external operations as well.

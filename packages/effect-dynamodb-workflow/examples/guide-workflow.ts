@@ -8,8 +8,9 @@ import { Cause, Clock, Config, ConfigProvider, Console, Data, Effect, Exit, Laye
 import { FetchHttpClient } from "effect/http"
 import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
-import { DynamoClient, Table } from "effect-dynamodb"
+import { DynamoClient, DynamoSchema, Entity, Table } from "effect-dynamodb"
 import {
+  ActivationHook,
   type Deadline,
   DynamoWorkflow,
   Lambda,
@@ -280,15 +281,124 @@ export const redactedWorkflowTracing = (url: string, serviceName: string) =>
   OtlpTracer.layer({ url, resource: { serviceName } }).pipe(Layer.provide(redactedTraceJson))
 // #endregion
 
-class ExampleTimeout extends Data.TaggedError("ExampleTimeout") {}
+// #region activation-policy
+// The engine keeps the no-progress counts, so this policy sends no request of its own.
+// Deaths get the higher threshold: a storage failure in the body also ends an activation as one.
+const stalled = (activation: ActivationHook.Activation) =>
+  activation.stalls.deaths >= 10 || activation.stalls.idleYields >= 5
 
-const provision = Effect.fnUntraced(function* (tableName: string) {
+export const stallGuard = ActivationHook.layer((activation) =>
+  Effect.succeed(
+    stalled(activation) ? ActivationHook.Park({ reason: "stalled" }) : ActivationHook.Continue(),
+  ),
+)
+// #endregion
+
+// #region activation-tables
+class Hold extends Schema.Class<Hold>("Hold")({
+  workflowName: Schema.String,
+  note: Schema.String,
+}) {}
+class Displaced extends Schema.Class<Displaced>("Displaced")({
+  executionId: Schema.String,
+  epoch: Schema.Number,
+  owner: Schema.String,
+  disposition: Schema.String,
+}) {}
+const Holds = Entity.make({
+  model: Hold,
+  entityType: "Hold",
+  primaryKey: {
+    pk: { field: "pk", composite: ["workflowName"] },
+    sk: { field: "sk", composite: [] },
+  },
+})
+const Displacements = Entity.make({
+  model: Displaced,
+  entityType: "Displaced",
+  primaryKey: {
+    pk: { field: "pk", composite: ["executionId"] },
+    sk: { field: "sk", composite: ["epoch"] },
+  },
+})
+const AppTable = Table.make({
+  schema: DynamoSchema.make({ name: "imports", version: 1 }),
+  entities: { Holds, Displacements },
+})
+// #endregion
+
+// #region activation-hook
+const guardedActivation = ActivationHook.layer(
+  (activation) =>
+    Effect.gen(function* () {
+      const db = yield* DynamoClient.make({ entities: { Displacements }, tables: { AppTable } })
+      // A consistent read. Only a missing row means no hold, so a throttled read fails the hook.
+      const held = yield* Holds.get({ workflowName: activation.workflowName })
+        .pipe(Entity.consistentRead())
+        .asEffect()
+        .pipe(
+          Effect.as(true),
+          Effect.catchTag("ItemNotFound", () => Effect.succeed(false)),
+        )
+      // Keyed by the predecessor's epoch and created only if absent, so it needs no read.
+      const writes = Option.match(activation.predecessor, {
+        onNone: () => [],
+        onSome: ({ epoch, owner, disposition }) =>
+          disposition === "ownerDeath" || disposition === "timedYield"
+            ? [
+                db.entities.Displacements.create({
+                  executionId: activation.executionId,
+                  epoch,
+                  owner,
+                  disposition,
+                }),
+              ]
+            : [],
+      })
+      if (held) return ActivationHook.Park({ reason: "held", writes })
+      if (stalled(activation)) return ActivationHook.Park({ reason: "stalled", writes })
+      return ActivationHook.Continue({ writes })
+    }),
+  { tables: [AppTable] },
+)
+// #endregion
+
+// #region activation-backend
+const guardedBackend = (tableName: string, appTableName: string, database = client) =>
+  store.layer({
+    routes: { Import: { current: "2", supported: ["1", "2"] } },
+    leaseMs: 45_000,
+    renewMs: 10_000,
+    skewMs: 2_000,
+    activation: { timeoutMs: 2_000, minBodyMs: 1_000, retryMs: 30_000 },
+  }).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        database,
+        store.table.layer({ name: tableName }),
+        guardedActivation.pipe(
+          Layer.provide(Layer.merge(database, AppTable.layer({ name: appTableName }))),
+        ),
+      ),
+    ),
+  )
+// #endregion
+
+class ExampleTimeout extends Data.TaggedError("ExampleTimeout") {}
+class ExampleHoldIgnored extends Data.TaggedError("ExampleHoldIgnored") {}
+
+const provision = Effect.fnUntraced(function* (tableName: string, appTableName: string) {
   const db = yield* DynamoClient
   yield* db.createTable({
     TableName: tableName,
     BillingMode: "PAY_PER_REQUEST",
     ...Table.definition(store.table),
     StreamSpecification: { StreamEnabled: true, StreamViewType: "NEW_AND_OLD_IMAGES" },
+  })
+  yield* db.createTable({
+    TableName: appTableName,
+    BillingMode: "PAY_PER_REQUEST",
+    ...Table.definition(AppTable),
   })
   return db
 })
@@ -298,8 +408,14 @@ async function walkthrough() {
   const endpoint = await Effect.runPromise(
     Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8000")),
   )
+  const appTableName = `${tableName}-app`
   const database = localClient(endpoint)
-  const local = live(tableName, database)
+  const local = Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
+    Layer.provideMerge(guardedBackend(tableName, appTableName, database)),
+  )
+  const application = ManagedRuntime.make(
+    Layer.merge(database, AppTable.layer({ name: appTableName })),
+  )
   type Services = Layer.Success<typeof local>
   const withRuntime = <A, E>(effect: Effect.Effect<A, E, Services>) => {
     const worker = ManagedRuntime.make(local)
@@ -308,10 +424,22 @@ async function walkthrough() {
 
   const provisioning = ManagedRuntime.make(database)
   try {
-    const db = await provisioning.runPromise(provision(tableName))
+    const db = await provisioning.runPromise(provision(tableName, appTableName))
     try {
       const orderId = "order-123"
+      // The hook parks the first activation while the hold is set, until an explicit resume.
+      await application.runPromise(Holds.put({ workflowName: "Import", note: "maintenance" }).asEffect())
       const { executionId, token } = await withRuntime(tracedSubmit(orderId, "report.csv"))
+      const held = await withRuntime(
+        tracedSweep({ getRemainingTimeInMillis: () => 15_000 }).pipe(
+          Effect.andThen(Import.poll(executionId)),
+        ),
+      )
+      if (held._tag !== "Some" || held.value._tag !== "Suspended" || held.value.failed !== true) {
+        throw new ExampleHoldIgnored()
+      }
+      await application.runPromise(Holds.delete({ workflowName: "Import" }).asEffect())
+      await withRuntime(Import.resume(executionId))
       let approved = false
       for (let pass = 0; pass < 20; pass++) {
         // #region cold-sweep
@@ -342,8 +470,10 @@ async function walkthrough() {
       }
     } finally {
       await Effect.runPromise(db.deleteTable({ TableName: tableName }))
+      await Effect.runPromise(db.deleteTable({ TableName: appTableName }))
     }
   } finally {
+    await application.dispose()
     await provisioning.dispose()
   }
 }
