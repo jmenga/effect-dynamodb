@@ -51,7 +51,7 @@ export function supervisor(
   // worker refuses new work until every one has exited, then admits again.
   const outstanding = new Set<Fiber.Fiber<unknown, unknown>>()
   const holdUntilExit = (fiber: Fiber.Fiber<unknown, unknown>) => {
-    if (fiber.pollUnsafe() !== undefined) return
+    if (fiber.pollUnsafe() !== undefined || outstanding.has(fiber)) return
     outstanding.add(fiber)
     fiber.addObserver(() => {
       outstanding.delete(fiber)
@@ -308,30 +308,39 @@ export function supervisor(
             holdUntilExit(closing)
             return signalMetrics("Activate", "abandoned")
           })
-        const stopBody = Effect.gen(function* () {
-          if (retiring) return
-          retiring = true
-          markAbandoned(run)
-          const producers = retireFlights(run)
-          body.interruptUnsafe()
-          const fibers: readonly Fiber.Fiber<unknown, unknown>[] = [body, ...producers]
-          const closing = yield* Effect.forkDetach(
-            Effect.interruptible(
-              Effect.forEach(fibers, (fiber) => Fiber.await(fiber), {
-                concurrency: "unbounded",
-                discard: true,
-              }).pipe(Effect.andThen(abandon(instance))),
-            ),
-          )
-          const left = yield* available
-          // An interrupt during this join leaves the closing fiber running, so it
-          // holds the worker unhealthy as a timeout does.
-          const joined = yield* Effect.interruptible(Fiber.await(closing)).pipe(
-            Effect.timeoutOption(Math.max(1, Math.min(left / 2, settings.handoffReserveMs / 2))),
-            Effect.onInterrupt(() => abandoned(closing)),
-          )
-          if (Option.isNone(joined)) yield* abandoned(closing)
-        })
+        // Everything from `retiring = true` to the bounded join runs
+        // uninterruptibly, so an interrupt lands only in that join, whose
+        // interrupt holds the closing fiber. Landing earlier, it would leave
+        // cleanup's call to return at once with nothing held while the body
+        // still runs. The join is as interruptible as the caller: cleanup's is
+        // not, and its timeout holds the closing fiber instead.
+        const stopBody = Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            if (retiring) return
+            retiring = true
+            markAbandoned(run)
+            const producers = retireFlights(run)
+            body.interruptUnsafe()
+            const fibers: readonly Fiber.Fiber<unknown, unknown>[] = [body, ...producers]
+            const closing = yield* Effect.forkDetach(
+              Effect.interruptible(
+                Effect.forEach(fibers, (fiber) => Fiber.await(fiber), {
+                  concurrency: "unbounded",
+                  discard: true,
+                }).pipe(Effect.andThen(abandon(instance))),
+              ),
+            )
+            const left = yield* available
+            const joined = yield* restore(
+              Effect.interruptible(Fiber.await(closing)).pipe(
+                Effect.timeoutOption(
+                  Math.max(1, Math.min(left / 2, settings.handoffReserveMs / 2)),
+                ),
+              ),
+            ).pipe(Effect.onInterrupt(() => abandoned(closing)))
+            if (Option.isNone(joined)) yield* abandoned(closing)
+          }),
+        )
         const cleanup = Effect.gen(function* () {
           run.accepting = false
           for (const worker of workers) worker.interruptUnsafe()
