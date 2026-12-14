@@ -4,7 +4,7 @@ import { TestClock } from "effect/testing"
 import { Activity, DurableQueue, Workflow, WorkflowEngine } from "effect/workflow"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
-import { config, memory, route } from "./helpers/Memory.js"
+import { config, hint, memory, route } from "./helpers/Memory.js"
 
 // Issue #301: once every fiber an abandoned activation left behind has exited,
 // and its handler authority is closed, the same supervisor admits new work
@@ -465,6 +465,160 @@ it.effect(
       expect(counts.peak).toBe(1)
     }).pipe(
       Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+    )
+  },
+)
+
+it.effect(
+  "an activation whose time budget throws as it starts retiring its body still holds the worker unhealthy",
+  () => {
+    const env = memory(options)
+    const entered = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    let instance: WorkflowEngine.WorkflowInstance["Service"] | undefined
+    const live = W.toLayer(({ id }) =>
+      id !== "stuck"
+        ? Effect.void
+        : Effect.uninterruptible(
+            Effect.gen(function* () {
+              instance = yield* WorkflowEngine.WorkflowInstance
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+            }),
+          ),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const stuck = yield* W.execute({ id: "stuck" }, { discard: true })
+      const other = yield* W.execute({ id: "other" }, { discard: true })
+      // The watchdog hands off at 200 ms and marks the instance abandoned. The
+      // next time sample is the one the retirement takes before its bounded
+      // join: the budget callback throws right there.
+      let elapsed = 0
+      let interrupted = false
+      const first = yield* driver
+        .drive(env.ticket("run", stuck), {
+          remainingMillis: () => {
+            if (instance?.abandoned && !interrupted) {
+              interrupted = true
+              throw new Error("budget unavailable")
+            }
+            return config.handoffReserveMs + 200 - elapsed
+          },
+        })
+        .pipe(Effect.exit, Effect.forkScoped)
+      yield* Deferred.await(entered)
+      for (let i = 0; i < 8; i++) {
+        elapsed += 25
+        yield* TestClock.adjust(25)
+        yield* Effect.yieldNow
+      }
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      expect(interrupted).toBe(true)
+      yield* Fiber.await(first)
+      // The body it left behind is still running, so other work is refused.
+      const refused = yield* driver.drive(env.ticket("run", other)).pipe(Effect.exit)
+      expect(healthFailure(refused)).toMatchObject({
+        _tag: "WorkflowDeadline",
+        operation: "WorkerHealth",
+      })
+      expect(env.run(other).state?.S).toBe("ready")
+      yield* Deferred.succeed(release, undefined)
+      yield* settle
+      const admitted = yield* driver.drive(env.ticket("run", other)).pipe(Effect.exit)
+      expect(admitted).toMatchObject({ _tag: "Success", value: "advanced" })
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(release, undefined)),
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+    )
+  },
+)
+
+it.effect(
+  "a cancelled queue drive holds the worker before its handler's interrupt finalizer can wake a sibling",
+  () => {
+    const W = Workflow.make("Producer", {
+      payload: { id: Schema.String },
+      idempotencyKey: (p) => p.id,
+    })
+    const Q = DurableQueue.make({
+      name: "Jobs",
+      payload: { id: Schema.String },
+      idempotencyKey: (p) => p.id,
+    })
+    const env = memory({ ...config, routes: { Producer: route } })
+    const firstEntered = Deferred.makeUnsafe<void>()
+    const siblingRead = Deferred.makeUnsafe<void>()
+    const resumeRead = Deferred.makeUnsafe<void>()
+    const finishCleanup = Deferred.makeUnsafe<void>()
+    let handlers = 0
+    let cleanupStarted = false
+    const live = Layer.merge(
+      W.toLayer((p) => DurableQueue.process(Q, p)),
+      DynamoWorkflow.queueConsumer(Q, () =>
+        Effect.suspend(() => {
+          handlers++
+          if (handlers === 2) return Effect.void
+          return Deferred.succeed(firstEntered, undefined).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() =>
+              Effect.gen(function* () {
+                cleanupStarted = true
+                yield* Deferred.succeed(resumeRead, undefined)
+                yield* Deferred.await(finishCleanup)
+              }),
+            ),
+          )
+        }),
+      ),
+    ).pipe(Layer.provideMerge(env.backend))
+
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      for (const id of ["first", "second"]) {
+        const executionId = yield* W.execute({ id }, { discard: true })
+        yield* driver.drive(env.ticket("run", executionId))
+      }
+      const [first, second] = env
+        .rows("DueWork")
+        .filter((row) => row.kind?.S === "queue")
+        .map(hint)
+      const cancelled = yield* driver.drive(first!).pipe(Effect.forkScoped)
+      yield* Deferred.await(firstEntered)
+
+      // Delay the sibling's QueueItem read, upstream of consumeOne's health check.
+      env.faults.afterSnapshot = (request) => {
+        if (
+          !request.TransactItems?.some((item) => item.Get?.Key?.pk?.S?.includes("Wf1QueueItem"))
+        ) {
+          return Effect.void
+        }
+        env.faults.afterSnapshot = undefined
+        return Deferred.succeed(siblingRead, undefined).pipe(
+          Effect.andThen(Deferred.await(resumeRead)),
+        )
+      }
+      const sibling = yield* driver.drive(second!).pipe(Effect.result, Effect.forkScoped)
+      yield* Deferred.await(siblingRead)
+      for (let i = 0; i < 10; i++) yield* Effect.yieldNow
+
+      // No time elapses. Only cancellation of the active first drive can unblock the sibling.
+      yield* Fiber.interrupt(cancelled)
+      const outcome = yield* Fiber.join(sibling)
+      expect(cleanupStarted).toBe(true)
+      expect(yield* driver.drive(first!).pipe(Effect.flip)).toMatchObject({
+        operation: "WorkerHealth",
+      })
+      expect({ handlers, outcome }).toMatchObject({
+        handlers: 1,
+        outcome: { _tag: "Failure", failure: { operation: "WorkerHealth" } },
+      })
+    }).pipe(
+      Effect.ensuring(Deferred.succeed(resumeRead, undefined)),
+      Effect.ensuring(Deferred.succeed(finishCleanup, undefined)),
       Effect.scoped,
       Effect.provide(live, { local: true }),
     )

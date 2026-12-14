@@ -310,7 +310,7 @@ export function supervisor(
           })
         // Everything from `retiring = true` to the bounded join runs
         // uninterruptibly, so an interrupt lands only in that join, whose
-        // interrupt holds the closing fiber. Landing earlier, it would leave
+        // interrupt holds the closing fiber, as does a failing time sample. Landing earlier, it would leave
         // cleanup's call to return at once with nothing held while the body
         // still runs. The join is as interruptible as the caller: cleanup's is
         // not, and its timeout holds the closing fiber instead.
@@ -330,7 +330,11 @@ export function supervisor(
                 }).pipe(Effect.andThen(abandon(instance))),
               ),
             )
-            const left = yield* available
+            // A budget callback that throws here would end the retirement with
+            // the body still running and cleanup's call returning at once.
+            const left = yield* available.pipe(
+              Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : abandoned(closing))),
+            )
             const joined = yield* restore(
               Effect.interruptible(Fiber.await(closing)).pipe(
                 Effect.timeoutOption(

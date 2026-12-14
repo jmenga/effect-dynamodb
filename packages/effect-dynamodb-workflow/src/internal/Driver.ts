@@ -235,8 +235,10 @@ export const driver = Effect.fnUntraced(function* (
         // claim gate stays open for that reserve to let it finish normally.
         const outcome = yield* restore(Fiber.await(worker).pipe(Effect.timeoutOption(active))).pipe(
           Effect.onInterrupt(() =>
-            interruptWorker.pipe(
-              Effect.andThen(Effect.sync(() => supervisor.holdUntilExit(worker))),
+            // Held before the interrupt: interrupting can run the handler's
+            // finalizer at once, and that may wake a sibling drive's admission.
+            Effect.sync(() => supervisor.holdUntilExit(worker)).pipe(
+              Effect.andThen(interruptWorker),
               Effect.andThen(Effect.forkDetach(awaitRetirement)),
               Effect.asVoid,
             ),
