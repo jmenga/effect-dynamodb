@@ -12,10 +12,11 @@ binding, `AggregateDefinition.listIndex`), `packages/effect-dynamodb` (`Aggregat
 `internal/ListPlan`), `packages/language-service` (a completion test only), `packages/docs`,
 `packages/effect-dynamodb/examples`.
 **Semver impact:** `minor`, lockstep across the five packages. Additive for callers: every
-existing `list` call sends exactly the requests it sends on 1.50.1 (§9), and every `Aggregate<…>`,
-`BoundAggregate<…>` and `ListOptions<…>` type a caller can write today still compiles (§4.6); a
-call to `make` with explicit type arguments (rare: they are inferred) gains one in the middle. One output-type change: `AggregateDefinition.listIndex.sk`
-gains an optional `type` (§6.4).
+existing `list` call sends exactly the requests it sends on 1.50.1 (§9). Every `Aggregate<…>`,
+`BoundAggregate<…>` and `ListOptions<…>` type a caller can write today still compiles, and a
+1.50.1 `ListOptions<Model>` value spreads into every new call (§4.6, compiled). One output-type
+change: `AggregateDefinition.listIndex.sk` gains an optional `type` (§6.4). Review: the design
+was revised after an adversarial review; what changed and what was declined is in §18.
 
 Paths are relative to the repository root; `Aggregate.ts`, `Query.ts` etc. without a package
 mean `packages/effect-dynamodb/src/`. Line numbers are as of `3639155a` (1.50.1); locate code by
@@ -55,7 +56,7 @@ code, not a second copy (§7).
 | Read | `list(key, options)`: pk composites from `key` (`keyCompositesOrThrow`), leading sk values pinned (`=` when complete, `begins_with(prefix#)` when not, bare `begins_with` under `prefix: true`), values after a gap matched as a root filter or a key-text match on the rows read (`listGapMatch`, `EDD-9168`). Own loop (`queryListPartition`), own sizing (`listRequestLimit`: 1.36's). | No range on any composite; a gap reads the whole prefix. |
 | Cursor | `encodeKeyCursor` / `decodeKeyCursor` (`internal/Cursor.ts`): legacy `btoa` bytes, or `v2.` holding only `k`. A v2 cursor with anything else is `EDD-9094` (`operation: "list"`). | A planned list's cursor needs a fingerprint and a position (§8). |
 | Sharded list | `list.cardinality`: the aggregate's own `hashToShard` fan-out, shards read in turn, `limit` truncates, no cursor (`EDD-9051`). | Out of scope; any plan on it is refused (§7.6). |
-| `rekey` | Each root at its current key whose list (or collection) index key **text** differs from what its values compose is rewritten (`staleIndexFields`, `Aggregate.ts` ~3831, compares `.S` only; counted `indexKeysRewritten`). A list key the row holds but its values no longer compose is left. | Adoption needs both a `B` comparison and the removal (§10). |
+| `rekey` | Each root at its current key whose list (or collection) index key **text** differs from what its values compose is rewritten (`staleIndexFields`, `Aggregate.ts` ~3831, compares `.S` only; counted `indexKeysRewritten`). A list key the row holds but its values no longer compose is left. | Adoption needs a `B` comparison and a count of keys left (§10). |
 | Table | `resolveKeyAttributeTypes` declares both list attributes `S` (`Table.ts` ~707); `AggregateDefinition.listIndex` carries field names only. | A Z-order list's sort key attribute must be `B`, checked by `EDD-9091` (§6.4). |
 | Types | `list?: ListCollectionConfig<ModelFieldName<TSchema>>`, no list type parameter on `make`, `Aggregate` or `BoundAggregate`; `list`'s key is `Record<string, unknown>`. | Typing `within` from the list needs one more type parameter (§4.6). |
 
@@ -66,33 +67,44 @@ code, not a second copy (§7).
 ### 3.1 `ListOptions`
 
 ```ts
-// Aggregate.ts
-export interface ListOptions<Model = Record<string, unknown>, TList = unknown> {
-  // …limit, pageSize, cursor, filter, filterBy, reverse, prefix: unchanged
+// Aggregate.ts. TList: the list config as declared (literal), `undefined` when not known.
+export type ListOptions<Model = Record<string, unknown>, TList = undefined> = ListOptionsBase<Model> &
+  ([TList] extends [undefined]
+    ? {}
+    : {
+        /**
+         * Bounds on the list's sort key (#305): on a composite list, each sort key composite the
+         * key doesn't give; on a Z-order list, each dimension (a range, or `in` for a literals
+         * dimension) and each prefix composite (one exact value). The bounds an entity's
+         * `.within()` takes. Omitted, `{}`, or every key `undefined`: plans nothing.
+         */
+        readonly within?: ListWithin<Model, TList> | undefined
+      } & ([TList] extends [{ readonly sk: { readonly composite: ReadonlyArray<string> } }]
+        ? {}                                         // no `zorder` key at all on a composite list
+        : { readonly zorder?: Query.ZOrderOptions | undefined })) // §4.1 for the sharded rule
 
-  /**
-   * Bounds on the list's sort key (#305): on a composite list, each sort key composite the key
-   * doesn't give; on a Z-order list, each dimension (a range, or `in` for a literals dimension)
-   * and each prefix composite (one exact value). The same bounds an entity's `.within()` takes.
-   * Omitted, or `{}`, plans nothing: the list runs as it does without the option.
-   */
-  readonly within?: ListWithin<Model, TList>
+interface ListOptionsBase<Model> {
+  // …limit, pageSize, cursor, filter, filterBy, reverse, prefix: 1.50.1's, unchanged
   /** Skip-scan probe budget per call. Default 32; `0` never skips (the filter plan). */
-  readonly maxSkips?: number
-  /** How a Z-order list's box is read (`strategy`, `maxRanges`, `pageSize`, `concurrency`). */
-  readonly zorder?: ListZOrderOptions<TList>
+  readonly maxSkips?: number | undefined
   /**
-   * Called after every request the call sends, probes included, in order, in the call's fiber,
-   * with the event `BoundQuery.onRequest` receives. Its failure is a defect; DynamoDB calls it
-   * makes are not charged to the list. Sends nothing of its own and changes no request.
+   * Called after each request the call sends to the list index (reads and probes; not the
+   * per-root partition reads assembly sends), with the event `BoundQuery.onRequest` receives, in
+   * the order `Query` delivers events (§7.1). Its failure is a defect; DynamoDB calls it makes
+   * are not charged to the list. Sends nothing of its own and changes no request.
    */
-  readonly onRequest?: (event: Query.QueryRequestEvent) => Effect.Effect<void>
+  readonly onRequest?: ((event: Query.QueryRequestEvent) => Effect.Effect<void>) | undefined
 }
 ```
 
-`ListWithin` and `ListZOrderOptions` are in §4.6. `ListResult` is unchanged (`cursor:
-Option<string>`). `list`'s signature on `Aggregate` and `BoundAggregate` is unchanged apart from
-`ListOptions`'s new type argument (`ListOptions<Schema.Schema.Type<TSchema>, TList>`).
+`ListOptions<Model>` with `TList` left out is 1.50.1's shape plus `maxSkips` and `onRequest`
+(both optional, `| undefined`), so a 1.50.1 options value spreads into any new call, the shape a
+reduced type test showed the first sketch broke. `within` and `zorder` exist only when the list
+is known. A composite list's options have **no** `zorder` key (not `zorder?: never`, which a
+spread of the default shape would fail): a literal naming it is an excess-property error.
+`ListWithin` is in §4.6. `ListResult` is unchanged (`cursor: Option<string>`). `list`'s
+signature on `Aggregate` and `BoundAggregate` is unchanged apart from `ListOptions`'s new type
+argument (`ListOptions<Schema.Schema.Type<TSchema>, TList>`).
 
 ### 3.2 `explainList`
 
@@ -180,18 +192,19 @@ list: {
 
 One rule decides the route, before anything is sent ("defined": a `within` key whose value is not
 `undefined`; "sort key value": a key-record value for a list sort key composite, a Z-order list's
-prefix composites and dimensions included):
+prefix composites and dimensions included). The checks run in this order; the first that applies
+decides, for `list` and `explainList` alike:
 
-| # | Call | Route |
+| # | Call | Outcome |
 |---|---|---|
-| R1 | `within` has no defined key, and the list is not Z-order | **Plain**: `queryListPartition`, exactly as today (§9), sharded lists included; `onRequest` observed (§7.4). |
-| R2 | `within` has no defined key, the list is Z-order, and the key gives no sort key value | **Plain**, as R1: one `#pk = :pk` read of the whole list partition (each shard in turn on a sharded list), with no sort key condition, as a string list with no sort key value is read today. The cursor is `encodeKeyCursor`'s (§8). |
-| R3 | `within` has a defined key, or the list is Z-order and the key gives a sort key value | **Planned** (§7). |
-| R4 | R3 on a list with `cardinality` | **Refused**: `ValidationError` `[EDD-9104]`, nothing sent (§7.6). |
-
-`maxSkips` and `zorder` are validated on every call (`[EDD-9095]`), and do nothing on R1 and R2: no
-plan to probe for or to read by strategy (an entity's `.zorder()` with no box reads its partition the
-same way).
+| C1 | No `list` config | Today's `ValidationError` ("requires a `list`"), whatever else is given. |
+| C2 | `maxSkips` not a non-negative integer; `zorder` options invalid; `zorder` given on a composite list (untyped callers) | `[EDD-9095]`, nothing sent. |
+| C3 | A sharded list (`cardinality`) with a defined `within` key or an explicit `zorder` | `[EDD-9104]`, nothing sent (§7.6). A sharded list is always a composite list (a Z-order `sk` with `cardinality` is refused at `make`, §6.1). |
+| C4 | `within` misuse (§4.2) | `[EDD-9093]`, nothing sent. |
+| C5 | A bound or value with no key form or no level (§4.3) | `[EDD-9050]` / `[EDD-9092]`, nothing sent. |
+| R1 | Otherwise, `within` has no defined key, on a composite list (sharded ones included) | **Plain**: `queryListPartition`, exactly as today (§9); `maxSkips` inert (validated by C2); `onRequest` observed (§7.4). Sharded lists keep their `EDD-9051` cursor rule. |
+| R2 | Otherwise, `within` has no defined key, the list is Z-order, and the key gives no sort key value | **Plain**, as R1: one `#pk = :pk` read of the whole list partition, no sort key condition, `listRequestLimit`'s sizing, `encodeKeyCursor`'s cursor (§8). `zorder` / `maxSkips` inert: nothing to plan (an entity's `.zorder()` with no box reads its partition the same way). |
+| R3 | Otherwise (a defined `within` key, or a Z-order list with a sort key value in the key) | **Planned** (§7). |
 
 ### 4.2 The key and `within` together
 
@@ -201,7 +214,14 @@ The key's sort key values keep their meaning; `within` adds bounds after them.
   `within` key names a sort key composite after the pins. With `within` present, a key value
   after a gap is folded into the plan as `{ eq: value }` (it was a root filter or a key-text match;
   as a bound it is the same test on the same key text, and the planner can use it in the key
-  condition or a skip tuple). Without `within` it is matched as today.
+  condition or a skip tuple). Without `within` it is matched as today. **With `escapeKeys` off**,
+  a folded value on a composite whose key text can hold `#` (`compositeValues` classifies it
+  `"open"`, §5.2) also keeps today's exact key-text check per row (`listGapMatch`'s rule, a row
+  check), because a key condition through it admits a longer value that imitates its segment
+  (`new` admitting `new#west#2025` when bounded on the next composite): folding must not change
+  which roots a key matches, and with the check every plan (key, skip-scan at any budget, filter)
+  returns what the gap match returns. A `within: { f: { eq } }` the caller writes is a pin, not a
+  fold, and inherits the pins' documented limitation instead (§4.5).
 - **Z-order list.** A sort key value in the key is an exact value: a prefix composite's pin, or a
   dimension's `{ eq }`. There is no text prefix to pin, so such a call is planned (R3); a Z-order list call with no sort key value and no bound is a whole-partition read (R2).
 - **Refused** with `ValidationError` `[EDD-9093]` (`operation: "list"`), nothing sent:
@@ -210,21 +230,48 @@ The key's sort key values keep their meaning; `within` adds bounds after them.
   - a `within` key the key also gives (pinned, or folded from after a gap);
   - a malformed bound (not one of `{ eq }`, `{ between: [low, high] }`, `{ gt | gte }` and / or
     `{ lt | lte }`; `in` on anything but a literals dimension; a range on a prefix composite);
-  - a bound of the wrong key-form kind (the composite's `keyFormValueKind`);
+  - a bound of the wrong kind (its key form composes no key text, §4.3);
   - `prefix: true` with a defined `within`, or on a Z-order list (a text prefix has no meaning in
     a binary key; on a composite list it is a `begins_with` the planner has no bound for, as
     `.where()` and `.within()` exclude each other on an entity);
-  - `within` on an aggregate with no `list` config (today's un-coded "requires a `list`" error).
 - `maxSkips` not a non-negative integer, `zorder` options invalid, or `zorder` on a list that is
   not Z-order: `[EDD-9095]` (`operation: "list"`), as on a query.
 
 ### 4.3 Bound values
 
-A bound's operand is a **domain** value of the root field, put into key form through the
-aggregate's own composite key-form normaliser (`keyRecord`, the function `create` composes list
-keys through, #111): `keyRecord({ [field]: operand })[field]`. A value with no key form is the
-`ValidationError` `[EDD-9050]`; on a Z-order dimension, a key form no level holds is
-`[EDD-9092]` (`ZOrderValueError`, mapped through `composeOrFail`). Nothing is sent in either case.
+**One convention, the plain list's.** A list key value (a pin, a `within` bound, a folded gap value)
+is put into key form exactly as 1.50.1's `list` puts a pin: `listKeyInput(field, value) =
+keyRecord({ [field]: value })[field]`, the aggregate's key-form normaliser (`text139: true`). One
+function serves pins (plain and planned), bounds and folded values, so a value means the same thing
+in the key and in `within`, on a plain and on a planned call. Composite row checks read the row
+through `listGapMatch`'s function, as today.
+
+**What that convention is, for a field whose encoding takes its own output.** The write composes a
+list key in two steps, the field's key attribute encoder (`buildKeyAttrEncoders`) then `keyRecord`;
+`listKeyInput` takes one. For most fields the two agree. For a field whose encoding takes its own
+output (`Schema.StringFromBase64`, a codec prefixing or scaling its value) a list key value must be
+given **in its stored form**: checked on 1.50.1 with a `StringFromBase64` list composite and the
+domain value `"abc"` (stored `YWJj`, keyed `wvdkag==`): `list({ code: "abc" })` sends
+`…#ywjj#` and returns no root, `list({ code: "YWJj" })` sends `…#wvdkag==#` and returns it, and the
+same holds for a value after a gap (`listGapMatch` compares with the same conversion) and a complete
+key. A bound follows the same convention rather than the write's two steps, since a bound that took
+the domain value while the key beside it took the stored one would make one call mean two things.
+Changing the convention changes which values a 1.50.1 call matches, so it is not done here: named in
+§17 and flagged as a follow-up for the owner (row B22).
+
+**The kind check** (`[EDD-9093]`, a bound of the wrong kind) is made on what `listKeyInput`
+returns: a value whose key form composes no key text (`keyValueText` refuses it) is refused; the
+entity check against `keyFormValueKind` is not reused, because the list's normaliser can hand a
+date field back as a `DateTime` where that function reports the field's stored kind. A value with
+no key form is `[EDD-9050]`. Nothing is sent in either case.
+
+**Z-order dimensions** take the key form too (`listKeyInput`, so a `NumberFromString` dimension
+quantizes a number), with one exception: a **date** dimension's level comes from the instant the
+root row persists (§6.2), so a bound's instant is compared with what the row holds and with what a
+read and `rekey` see. Levels clamp numbers and dates to the edge levels and refuse only an
+unlisted literal or listed-string value (`[EDD-9092]`). A dimension's exact check compares the
+bound's exact domain endpoints with the row (§6.5), with #171's epoch-seconds rounding
+(`storedEnds`), so a sub-second bound on a field stored in whole seconds is judged as an entity's is.
 
 On a composite list a bound compares in **key-text order** (`keyValueText` under the schema's
 casing and `escapeKeys`), as an entity's composite `.within()` does: case-insensitive under the
@@ -238,13 +285,19 @@ Root rows come back in sort key order (Z-order lists: address order, prefix firs
 dimension; skip-scan: tuple order), each assembled as today (`fetchPartition` + `assembleAggregate`
 per root, in that order). `filter` and `filterBy` apply as today, ANDed with the plan's own filter
 and row checks. `limit` is results; without `limit` the call drains and returns `cursor: None`.
+As on an entity's secondary index (§9.6 of #171): the list index is eventually consistent, a root
+whose values change between pages can be missed or returned twice, and the aggregate assembled
+from its partition can be newer than the root row the plan matched (the plan's bounds are not
+re-checked on the assembled value). The guide says so.
 
 ### 4.5 `escapeKeys`
 
 | | `escapeKeys: true` | off (the 1.x default) |
 |---|---|---|
-| Composite bounds | Exact: key order is value order, every bound is one key condition. | Entities' accepted limitations: key order isn't value order below `#`, numbers sort as text. |
+| Composite range bounds | Exact: key order is value order, every bound is one key condition. | Entities' accepted limitations: key order isn't value order below `#` (`gt: "new"` excludes `"new york"` from a key condition while a row check admits it, so which roots a bound returns can depend on the plan), numbers sort as text. Named in §17. |
 | Skip-scan | Sound: no value's text holds `#` or `$`. | **Filter plan** when a tuple composite's text can hold `#` (§5.2); skip-scan otherwise. |
+| Folded gap values (§4.2) | Key condition only. | Key condition plus today's exact key-text check, on a composite that can hold `#`. |
+| Pins and `{ eq }` bounds | Exact. | Today's pin limitation: `#` in a value can imitate a segment. |
 | Z-order prefix segments | Escaped and cased, as the key composes them. | Cased only. |
 
 Values with a space, `%`, `#`, mixed case, non-ASCII text and an emoji first character are in
@@ -252,18 +305,22 @@ every test matrix (§11) under both settings.
 
 ### 4.6 Types
 
-**`make`.** Both `Aggregate.make`s gain a list type parameter, placed before the parameters that
-have defaults, with no default of its own and the guard on the parameter (CLAUDE.md, "Definition
-attribute names are typed from the model"):
+**`make`.** Both `Aggregate.make`s gain a list type parameter with the guard on the parameter
+(CLAUDE.md, "Definition attribute names are typed from the model"). It goes **last**, after
+`TVersioned`, so an explicit three- to five-argument call keeps compiling (none exists in the
+repository, but they are legal). A parameter after defaulted ones needs a default; it is the
+constraint itself, never `undefined`, so a completion inside `list` (where inference is blocked)
+sees the model's field names:
 
 ```ts
 export function make<
   TSchema extends Schema.Top,
   const TEdges extends AggregateEdgesConfig<TSchema>,
   const TPK extends ReadonlyArray<ModelFieldName<TSchema>>,
-  const TList extends ListCollectionConfig<ModelFields<TSchema>> | undefined,
   const TTimestamps extends TimestampsConfig | undefined = undefined,
   const TVersioned extends AggregateVersioned | undefined = undefined,
+  const TList extends ListCollectionConfig<ModelFields<TSchema>> | undefined =
+    ListCollectionConfig<ModelFields<TSchema>> | undefined,
 >(
   schema: TSchema,
   config: AggregateConfig<TSchema, TEdges, TPK> & {
@@ -275,55 +332,65 @@ export function make<
 ): Aggregate<…, IsVersioned<TVersioned>, ListOf<TList>>
 ```
 
+The completion test (below) decides this placement: if the default turns out to win over inference
+inside `list` in the editor, `TList` moves before `TTimestamps` with no default (the
+`RefsOrNone` pattern), and the changeset names the explicit-argument break.
+
 - `ListEntriesGuard<TList, TFields>` is `ZOrderHalfGuard<TList["sk"], TFields>` (the schema
   package's, exported `@internal`) on `sk`: a misspelled dimension option or prefix part key is
   `never`, an error on that entry.
-- `ListOf<TList> = undefined extends TList ? undefined : TList` (the `RefsOrNone` pattern: left
-  out, `TList` resolves to its constraint, which includes `undefined`).
-- `AggregateConfig.list` stays in the config type (so untyped callers keep their runtime checks) as
-  `ListCollectionConfig<ModelFields<TSchema>>`.
+- `ListOf<TList> = undefined extends TList ? undefined : TList`: the literal config when one was
+  written; `undefined` when `list` was left out (`TList` is then its default, which includes
+  `undefined`), so an aggregate without a list has no `within`.
+- `AggregateConfig.list` stays in the config type (untyped callers keep their runtime checks).
 
-Explicit type arguments to `make` shift by one after `TPK`; inference, the only form the docs and
-examples use, is unaffected.
+**`Aggregate` / `BoundAggregate`** gain `TList = undefined` as their **last** type parameter, so
+a type written with the old argument count still compiles (its `list` takes 1.50.1's options plus
+`maxSkips` / `onRequest`; an inferred `Aggregate<…, TList>` is assignable to it). `TList` is
+carried through `Aggregate.bind` and `DynamoClient`'s typed client (`DynamoClient.ts` ~2208).
 
-**`Aggregate` / `BoundAggregate`** gain `TList = unknown` as their **last** type parameter, so a type
-written with six (or three) arguments still compiles; `DynamoClient`'s typed client infers and
-forwards it (`DynamoClient.ts` ~2208).
-
-**`within`.**
+**`within`.** Compiled with the repository's TypeScript against `src` (the first sketch didn't:
+`PrefixFieldNames` takes the whole sort key half and both name helpers return tuples):
 
 ```ts
-export type ListWithin<Model, TList> =
-  TList extends { readonly sk: { readonly zorder: infer Z; readonly prefix?: infer P } }
-    ? { readonly [F in PrefixFieldNames<P>]?: CaseInsensitive<Model[F]> } &
-      { readonly [F in DimensionFieldNames<Z>]?: DimensionBound<DimensionEntry<Z, F>, Model[F]> }
-    : TList extends { readonly sk: { readonly composite: infer C extends ReadonlyArray<string> } }
-      ? { readonly [F in C[number] & keyof Model]?: RangeBound<Model[F]> }
-      : { readonly [F in keyof Model]?: RangeBound<Model[F]> | { readonly in: ReadonlyArray<Model[F]> } }
-
-export type ListZOrderOptions<TList> =
-  TList extends { readonly sk: { readonly composite: ReadonlyArray<string> } } ? never : Query.ZOrderOptions
+type FieldOf<Model, F> = F extends keyof Model ? Model[F] : never
+type WideWithin<Model> = {
+  readonly [F in keyof Model]?: RangeBound<SkOperand<Model[F]>> | { readonly in: ReadonlyArray<Model[F]> } | undefined
+}
+export type ListWithin<Model, TList> = [TList] extends [{ readonly sk: infer SK }]
+  ? SK extends { readonly zorder: infer Z extends ReadonlyArray<unknown> }
+    ? { readonly [D in Z[number] as DimensionEntryField<D>]?:
+          DimensionBound<D, FieldOf<Model, DimensionEntryField<D>>> | undefined } &
+      { readonly [F in PrefixFieldNames<SK>[number] & keyof Model]?: CaseInsensitive<Model[F]> | undefined }
+    : SK extends { readonly composite: infer C extends ReadonlyArray<string> }
+      ? { readonly [F in C[number] & keyof Model]?: RangeBound<SkOperand<Model[F]>> | undefined }
+      : WideWithin<Model>
+  : WideWithin<Model>                         // a non-literal config (TList = the constraint)
 ```
 
-`RangeBound` and `DimensionBound` are `internal/BoundQuery.ts`'s exported types; `Model[F]` is the
-root model's Type, as an entity's `.within()` takes it. The last branch (a hand-written
-`Aggregate<…>` without `TList`, or a non-literal config) types keys from the root model only;
-the runtime check (§4.2) decides the rest. Which composites the key pins isn't known to the types
-(the key is untyped): a `within` key the key also gives is refused at run time.
+`RangeBound`, `DimensionBound` and `SkOperand` are `internal/BoundQuery.ts`'s (`SkOperand`
+widens a literal union to `string`, as an entity's composite `.within()` does); `DimensionEntryField`,
+`PrefixFieldNames` and `CaseInsensitive` are the schema package's. Each value carries
+`| undefined` so the explicit `{ f: undefined }` of §9 compiles under `exactOptionalPropertyTypes`.
+Which composites the key pins isn't known to the types (the key is untyped): a `within` key the key
+also gives is refused at run time.
 
 Required tests: `test/AggregateListRanges.types.test.ts` (positive and `@ts-expect-error` cases
 for every position: a `prefix` typo, a `zorder` field typo, a misspelled dimension option, an
 option of the wrong kind for the field's type, a `within` key typo, a `within` key that is not a
-list sort key composite, `in` on a non-literals dimension, a range on a prefix composite, `zorder`
-options on a composite list, old-arity `Aggregate<S, K, I, C, B, V>` and `BoundAggregate<…>`
-still compiling) and `packages/language-service/test/AggregateListCompletions.test.ts`, the
+list sort key composite, `in` on a composite list and on a non-literals dimension, a range on a
+prefix composite, `zorder` options on a composite list; a literal-union composite taking any string
+operand; `{ f: undefined }`; a 1.50.1 `ListOptions<Model>` value and a new default
+`ListOptions<Model>` value spread into a composite, a Z-order and an untyped list's call; old-arity
+`Aggregate<…>` / `BoundAggregate<…>` compiling and an inferred aggregate assignable to them; a
+bound client's `list` through `Aggregate.bind` and through `DynamoClient.make`), on both makes.
+`packages/language-service/test/AggregateListCompletions.test.ts`, the
 `ShardMatchCompletions.test.ts` probe pattern (TypeScript's own language service over a file
-beside `packages/effect-dynamodb/src`): completions inside `list.sk.prefix: ["|"]`,
-`list.sk.zorder: [{ field: "|" }]`, a dimension entry's option keys (`{ field: "placedAt", | }`
-offers `from`, `unit`, `bits` and nothing else), and `list(key, { within: { | } })` (exactly the
-list's sort key fields). The plugin itself has no aggregate coverage and gets none.
-
----
+beside `packages/effect-dynamodb/src`), on **both** makes: completions inside
+`list.sk.prefix: ["|"]`, `list.sk.zorder: [{ field: "|" }]`, a dimension entry's option keys
+(`{ field: "placedAt", | }` offers `from`, `unit`, `bits` and nothing else), and
+`list(key, { within: { | } })` (exactly the list's sort key fields). The plugin itself has no
+aggregate coverage and gets none.
 
 ## 5. Reusing the planner for unlabelled keys
 
@@ -363,9 +430,14 @@ export interface KeyShape {
   readonly top: string
   /** A row may be truncated at a value (an entity's secondary index): pins use `pinCondition`. */
   readonly truncates: boolean
+  /**
+   * A key may equal a tuple `T` exactly (an unlabelled key whose last value is `""`): reverse
+   * probes, the reverse filter fallback and a resumed finished tuple then read strictly below `T`.
+   */
+  readonly keyCanEqualTuple: boolean
 }
 export const entityKeyShape: (schema, casing, secondary: boolean) => KeyShape   // labelled, KEY_MAX
-export const listKeyShape: (schema) => KeyShape                                  // unlabelled, KEY_TOP, truncates: false
+export const listKeyShape: (schema) => KeyShape                                  // unlabelled, KEY_TOP, truncates: false, keyCanEqualTuple: true
 ```
 
 - `composeRangeUnder` and `composeIntervalUnder` (`DynamoClient.ts` ~371, ~470) move to
@@ -375,8 +447,30 @@ export const listKeyShape: (schema) => KeyShape                                 
   composite is `pinCondition` when `shape.truncates`, else `begins_with(compose(v) + "#")`.
   `.where()` and the entity `.within()` pass `entityKeyShape`, which reproduces today's operands
   exactly.
-- `CompositePlanSpec` gains `readonly top: string`; `compositePlanner` uses `UPPER = P + spec.top`.
-  Entities and `Query.planEmpty` pass `KEY_MAX`.
+- **Both equality sites.** An entity's eq run reaches the key condition in two places: the range
+  composer, and `keyCondition`'s own end-of-eq branch (`DynamoClient.ts` ~816, `pinCondition` on a
+  secondary index, `beginsWith` on the primary). Both read `shape.truncates`; a list never takes
+  `pinCondition`, whose entity sentinel would be wrong on an unlabelled key.
+- **The prefix.** `P0` is the composed head and pins (`composeCollectionKey(schema, list.name,
+  pinTexts)`, which for zero pins is the head alone) followed by **exactly one** `#` whenever a sort
+  key composite remains after the pins, zero pins included; with every composite pinned there is
+  no range to plan. Asserted literally for zero pins, a partial run of equalities followed by an
+  emoji-first value, and a complete key.
+- `CompositePlanSpec` gains `readonly top: string` and `readonly keyCanEqualTuple: boolean`;
+  `compositePlanner` uses `UPPER = P + spec.top`. Entities and `Query.planEmpty` pass `KEY_MAX`
+  and `false`, which keeps every entity step byte-identical.
+- **An empty last value (`keyCanEqualTuple`).** On a labelled key no row equals a tuple `T`
+  (`…#b#`), since a label follows; on a list key the root `(b, "")` is `…#b#` exactly. So for a
+  list: a reverse probe from `T` reads strictly below `T` (not up to and including it), as do the
+  reverse filter fallback and the reverse range resumed after a finished tuple; the
+  non-advancing-probe guard falls back to that same strict range. `KeyRange` bounds are inclusive
+  and a key condition holds one comparison, so "below `T`" is the inclusive upper `T` with its
+  trailing `#` lowered to `"` and `KEY_TOP` appended (every key under the prefix that sorts
+  below `T`; with `escapeKeys` on no value holds `"`, and with it off the only key missed is
+  one whose value holds `"` then U+10FFFF, named in §17). Without it a reverse call returns `(b, "")` twice across pages (found
+  with the real planner: `[3,2]` then `[2,1]`). A terminal `lt: ""` (or `lte` below the empty
+  string's text, impossible) admits no value: the plan is `empty`, nothing sent. Empty strings stay
+  valid list composite values (`hasKeyValue` admits them).
 - `TupleSpace`'s `labels` / `next` take `""` for a list (the parse needs no other change: each
   value still ends at the next delimiter, and `successor(T)`, `T`'s trailing `#` bumped to `$`,
   still sorts above every key under `T` and at or below the next tuple's).
@@ -422,6 +516,8 @@ export interface WithinSite {
   readonly storedOperand: (field: string, keyFormOrDomain: unknown) => unknown
   /** Why skip-scan isn't sound here, given the tuple composites (§5.2, §7.3 of #171). */
   readonly ineligible: (tupleFields: ReadonlyArray<string>) => string | undefined
+  /** The fingerprint input for the plan (§8): an entity's unchanged object, or the list's. */
+  readonly fingerprint: (planned: PlannedWithin) => unknown
 }
 export const compositeWithinPlan: (site, composites, pinned, prefix0, bounds, options) => { planner: PlannerFactory, maxSkips } | "none"
 export const zorderWithinPlan: (site, half: ZOrderSkPart, plans: ZOrderPlans, bounds, options) => { planner, maxSkips } | "none"
@@ -440,7 +536,9 @@ The planned `Query` has no `select`, `rawRow` hook, `prefetch` or hydration, so 
 borrowed or stripped from the record (`borrowedFields` is empty).
 
 The bodies are unchanged apart from reading these parameters: the plan choice (§7.1 of #171),
-`keyCondition`, `rowCheckFor`, the fingerprint (with `site.label` in place of the entity type),
+`keyCondition`, `rowCheckFor`, the fingerprint (built by a `site.fingerprint(planned)` hook: the
+entity wrapper returns today's object byte for byte, `entityType` included, so no entity cursor
+changes; the list returns its own canonical input, §8; `site.label` names the site in messages only),
 the box, literal selections, `IN` / `NOT IN` / row-check choice, the binary prefix tuple. Errors
 keep their codes; the entity wrappers keep throwing at `.within()` (refused values through
 `Query.orRefusal`), and the list catches the same throws inside its `Effect` (§7.2).
@@ -457,26 +555,46 @@ Z-order suites); the refactor commit (§16) runs them before anything list-side 
 
 ### 6.1 Declaration and binding
 
-- **Normalise** `list.sk` with the schema package's Z-order normaliser, extracted from
-  `normalizeGsiConfig` (`KeyComposer.ts` ~690) as `normalizeZOrderSk(label, sk)` so a list can
-  call it: the same `[EDD-9086]` / `[EDD-9087]` refusals (`composite` with `zorder` / `prefix`,
-  `prefix` without `zorder`, an empty `zorder`, a field listed twice, a bad `hash`, an unknown
-  option), naming `Aggregate "<name>" list "<list name>"`. A string `list.sk` is unchanged.
-- **Bind** with `bindZOrderHalf`, moved from `schema/src/Entity.ts` (~2031, private) to
-  `schema/src/internal/ZOrderBinding.ts` with an `owner` label for its `[EDD-9088]` /
-  `[EDD-9089]` messages. `fieldOf(field)` for a list gives the root model field's schema
-  (`getSchemaFields(schema)`) and the date encoding the list key's text uses for it today
-  (`buildKeyAttrEncoders`' choice: `storedDateEncodings(field, true)`), so a dimension quantizes
-  exactly the key form `keyRecord` produces.
-- **Validated by both makes**, in this order: `refuseAggregateKeyInTableKey` (`EDD-9112`: a Z-order
-  list's sort key in a table key attribute), the existing list composite checks over the half's
-  derived `composite` (`[...prefix fields, ...dimension fields]`: a root field, `EDD-9121`,
-  `EDD-9128` both numeric kinds), then normalise and bind. The pure make keeps no layout on its
-  output but runs the same checks, so a definition the operational make refuses is refused by the
-  pure one too.
-- The bound half is kept on the aggregate as a list index definition, built once:
-  `{ index: list.index, pk: { field, composite }, sk: <bound ZOrderSkPart>, casing: undefined }`, so
-  `KeyComposer.effectiveCasing` gives the schema's casing, the list key's (open question 2).
+Both makes run the same steps, in this order, each on the output of the one before:
+
+1. **Physical names.** `refuseAggregateKeyInTableKey` (`EDD-9112`: a list attribute in a table key
+   attribute) and the other checks on `list.pk.field` / `list.sk.field`, which need no
+   normalisation.
+2. **Normalise** `list.sk` with the schema package's Z-order normaliser, extracted from
+   `normalizeGsiConfig` (`KeyComposer.ts` ~690) as `normalizeZOrderSk(owner, sk)`: the same
+   `[EDD-9086]` / `[EDD-9087]` refusals (`composite` with `zorder` / `prefix`, `prefix` without
+   `zorder`, an empty `zorder`, a field listed twice, a bad `hash`, an unknown option), naming
+   `Aggregate "<name>" list "<list name>"`. It derives the half's `composite` (`[...prefix fields,
+   ...dimension fields]`). A string `list.sk` is passed through unchanged.
+3. **Names against the root (Z-order lists).** Every name in a Z-order half's derived composite
+   must be a value the **root row stores**: a root model field no edge claims (an edge's field is
+   stored on the edge's rows, never the root's), or a timestamp the aggregate stamps on the root.
+   Anything else (a typo from untyped code, an edge field) is refused at load with `[EDD-9088]`
+   (the code `Entity.make` gives an entry it can't resolve against a field), naming the entry,
+   instead of making every root silently sparse. String lists keep 1.50.1's
+   checks: tightening them could refuse at load a definition that loads today (row B23).
+4. **The existing list composite checks** over the derived composite, as for a string list:
+   `EDD-9121` (a stamped `updatedAt` / version), `EDD-9128` (both numeric kinds), and `EDD-9177`'s
+   "a list key composite" (a `versioned` field among them). This is what keeps a versioned
+   aggregate's edge-only update, which sends a root `SET #ver` only, from leaving a stale list
+   key: the version can't be a list composite.
+5. **`cardinality` with a Z-order `sk`** is refused (`[EDD-9086]`, a Z-order key where one can't
+   be, as on a primary key or a clustered index): a sharded list can't be planned (O1), and a
+   Z-order key nothing can bound has no use. Sharded lists stay string lists.
+6. **Bind** with `bindZOrderHalf`, moved from `schema/src/Entity.ts` (~2031, private) to
+   `schema/src/internal/ZOrderBinding.ts` with an `owner` label for its `[EDD-9088]` /
+   `[EDD-9089]` messages. For a list, `fieldOf(field)` gives the root model field's schema and,
+   for a date, its **stored** encoding (`storedDateEncodings(field)`), because a date dimension's
+   level comes from the instant the row persists (§6.2). `storedDateEncodings` and `dateAttrEncoder` (today private in the
+   runtime `Aggregate.ts`) move to the schema package (`internal/AggregateDates.ts`), so the pure
+   make binds exactly as the operational one; the runtime imports them back.
+
+The pure make keeps no layout on its output but runs steps 1 to 6, so a definition the
+operational make refuses is refused by the pure one too. The bound half is kept on the operational
+aggregate as a list index definition, built once: `{ index: list.index, pk: { field, composite },
+sk: <bound ZOrderSkPart>, casing: undefined }`, so `KeyComposer.effectiveCasing` gives the
+schema's casing, the list key's (open question 2). Every consumer (writes, `rekey`, the planner,
+`Table`) reads this one normalised half.
 
 ### 6.2 Write path
 
@@ -486,31 +604,49 @@ Z-order suites); the refactor commit (§16) runs them before anything list-side 
 root item && config.list && every list composite (pk, prefix, dimensions) has a value:
   pk attribute  = composeCollectionKey(schema, list.name, pkTexts [+ shard])     // unchanged
   sk attribute  = list.sk is Z-order
-                    ? KeyComposer.composeZOrderSk(schema, listIndexDef, listKeyValues, AGGREGATE_KEY.listSort)
+                    ? KeyComposer.composeZOrderSk(schema, listIndexDef, storedValues, AGGREGATE_KEY.listSort)
                     : composeCollectionKey(schema, list.name, skTexts)          // unchanged
 ```
 
-- `listKeyValues` is today's `keyRecord({ ...root attributes, ...keyed })`: key form, stamps
-  included, so a dimension or prefix over `createdAt` / `updatedAt` holds what the same `Put`
-  stores, as a string list's composites do today.
+- **What a Z-order key is composed from.** `storedValues` are today's `listKeyValues`
+  (`keyRecord` over the key attributes, stamps included: the key form a string list composes from),
+  except a **date** dimension, whose value is the instant the root row persists: the stored
+  attribute (`item.attributes`) read as an instant through the binding's stored encoding. Since
+  #241 a `Schema.optional` date can be stored in its own encoding (epoch seconds) while its key text
+  keeps ISO text with milliseconds, so a level taken from the key text could place an instant the row
+  doesn't hold (`.456` against a stored `.000`, a different level under a millisecond or second
+  unit), the exact check could never pass it, and `rekey`, composing from what it reads, would
+  rewrite it on every run. Reading a stored date as an instant takes either form a row can hold:
+  the field's own encoding or the ISO text such a field held before #241 (the one pair of forms that
+  differ, the rule `inStampForm` already applies), so `rekey` places a pre-#241 root where a new
+  write would. Every other dimension and prefix value keeps the key form (a `NumberFromString` stored
+  as text quantizes the number its key form is). String lists keep composing from key text: their
+  bytes don't move.
 - `composeZOrderSk` gains an optional `site` argument (the `key` its `siteCompositeText` call
   reports for `EDD-9162`); entities pass none and compose the same bytes. The value is a
   `Uint8Array`, marshalled as `B`.
 - **Sparse:** a root missing any list composite has neither list attribute and is not in the list;
   the next root `Put` that has them all adds it; one that loses one drops both (a whole-row
   `Put`). Unchanged rule.
-- **Every root write.** `create` writes the root, so it writes the key. `update` rewrites the
-  root when any of the root's own attributes changes, a dimension or prefix field included, and
-  then recomposes both list attributes from the new value; a change within one quantization level
-  rewrites the root (its attribute changed) with identical list bytes. An update that changes only
-  edge rows leaves the root, and its list key, as stored, which still matches its values. Nothing
-  here reads; nothing sends a request it doesn't send today.
-- **An unplaceable value** (a number outside `[min, max]`, a literal outside the list, a date the
-  dimension can't place) fails the write with `ValidationError` `[EDD-9092]` through
-  `composeOrFail`, nothing written: on `create`, and on any `update` that rewrites the root,
-  even one changing an unrelated root field (the key is recomposed from the whole root, as an
-  entity's `put` recomposes every index). The declaration must cover every value a root can hold;
-  the docs say so.
+- **Which writes carry it.** Every root `Put` recomposes both list attributes from the new value:
+  `create`, and an `update` whose diff sends the root (`rootSent`: any root attribute changed, or
+  the root group sent whole because context changed or copies are stale). A change within one
+  quantization level rewrites the root with identical list bytes. An update whose diff doesn't
+  send the root sends no list attribute: an edge-only change, unversioned, sends no root write; a
+  versioned one sends the root's `SET #ver, #inc` `Update` only (§3.4 of the #168 design), which
+  names no list attribute and can't make one stale (the version is never a list composite, §6.1
+  step 4). A no-op update sends nothing. Nothing here reads.
+- **A value no level holds.** Numbers and dates outside a dimension's window are **clamped** to the
+  edge levels, as on an entity (`ZOrderCurve.bindDimension`): written, and found by the exact check
+  on read. Only a literal outside a literals dimension's members, or a plain string outside a
+  listed-string dimension's `values`, has no level (`[EDD-9092]`). The refusal is decided where
+  the write decides what it sends: `buildDynamoItems` records the root's list key as unplaceable
+  instead of throwing (it runs on every new group before the diff), and `create`, or an `update`
+  whose `rootSent` is true, fails with `ValidationError` `[EDD-9092]` before any upload or send.
+  An update that doesn't send the root (edge-only, no-op) succeeds and leaves the stored list key
+  as it is. So a declaration narrowed under rows that hold a removed member breaks only writes that
+  rewrite those roots; the docs say to keep every stored member listed (or `rekey` reports them,
+  §10.2).
 - **Key text:** prefix segments are `keyText(schema, text, casing)` (escaped under
   `escapeKeys: true`, cased either way), so their bytes follow both settings (§10.2).
 
@@ -539,28 +675,29 @@ root item && config.list && every list composite (pk, prefix, dimensions) has a 
 ### 6.5 Exact dimension bounds on root rows
 
 A Z-order range is a superset; the exact bound is applied per row as on an entity (§11 of #171),
-with one difference: a root row's stored form of a field is not always its key form. Since #241 a
-`Schema.optional` date is stored in its own encoding while its key text kept the old form, and a
-partition written before then holds a mix. So, for a list:
+with one difference: a root row's stored form of a field is not always the form one rule can
+compare. Since #241 a `Schema.optional` date is stored in its own encoding while rows written
+before then hold ISO text, both possibly in one partition. So, for a list:
 
 - `filterable(field, storage)`: the dimension's storage is one DynamoDB compares in order
-  (`Number`, `UtcIsoString`, `RawString`, `Epoch`) **and** the field's stored encoding equals its
-  key encoding (`storedDateEncodings(field)` and `storedDateEncodings(field, true)` agree; a
-  non-date field always does). Then the bound is a `FilterExpression` on the root attribute, its
-  operand in the stored form `create` writes (`rootStoredValue`), its path named through the root's
-  naming (`compileListFilter`'s `entityNaming(undefined, rootStoredFormAt, …)`).
-- Otherwise (and for `NumericString`, `ZonedIsoString`, a literals selection too large for `IN`,
-  hashed prefix values): a row check.
-- `reader(field)` for a list reads the root attribute through the function `listGapMatch` uses
-  (`readListComposite` → `keyAttrEncoders` → `keyRecord`), so a bound, a gap value and the stored
-  key agree on every row. A row with no readable value for the field throws `[EDD-9168]`, as
-  `listGapMatch` does (the index doesn't project it, or the row holds what the field can't read):
-  the call is refused, not the row dropped.
+  (`Number`, `UtcIsoString`, `RawString`, `Epoch`) **and** every row holds the field in one
+  stored form: for a date, its stored encoding equals its key encoding (`storedDateEncodings(field)`
+  and `storedDateEncodings(field, true)` agree; they differ exactly for the `Schema.optional` dates
+  above); a non-date field always qualifies. Then the bound is a `FilterExpression` on the root
+  attribute, its operands the bound's exact endpoints in the stored form `create` writes
+  (`rootStoredValue`; epoch seconds rounded as `storedEnds` rounds them), its path named through
+  the root's naming (`compileListFilter`'s `entityNaming(undefined, rootStoredFormAt, …)`).
+- Otherwise (a date that can be stored two ways, `NumericString`, `ZonedIsoString`, a literals
+  selection too large for `IN`, hashed prefix values): a row check through `reader(field)`, which
+  reads the stored root attribute in either form (§6.2) and compares the instant or key form.
+- A row with no readable value for a checked field throws `[EDD-9168]`, as `listGapMatch` does
+  (the index doesn't project it, or the row holds what the field can't read): the call is refused,
+  not the row dropped, under one operation name (§7.3).
 
-Composite-list row checks (bounds the key condition can't express) use the same `reader` and
-compare key text (`boundHolds`).
-
----
+Composite-list row checks (bounds the key condition can't express, and the folded-value checks of
+§4.2) read the root attribute through `listGapMatch`'s function (`readListComposite` →
+`keyAttrEncoders` → `keyRecord`) and compare key text (`boundHolds`), so a bound, a gap value and
+the stored key agree on every row.
 
 ## 7. The planned read
 
@@ -609,6 +746,22 @@ const page = limit !== undefined ? yield* Query.execute(rootQuery) : { items: yi
   `Aggregate.list`. `onRequest` observers run `Capacity.detached`, as on a query.
 - **Assembly** is today's: for each root row in the page, `rootKeyAsRead`, `fetchPartition`,
   `assembleAggregate`, in order.
+- **Cursors at the boundary.** Before the query is built: an empty-string cursor is refused
+  (`[EDD-9094]`, as a plain list refuses it today; `Query.startFrom("")` would instead mean "from
+  the start" and repeat page one), and so is any cursor without a fingerprint (`f`): a planned
+  call is new, so the only cursors it resumes are its own, all of which carry one (§8). Nothing is
+  sent. This also keeps a key-only cursor out of the binary planner's `resumeAt`, which clips an
+  address outside every range to "done" and would report a false end.
+- **`onRequest`** is `Query`'s contract, stated as it is, not stronger: an event after each
+  successful index request (reads and probes) whose response the terminal examines, delivered in
+  the caller's fiber in the order `Query` examines responses (plan order on its concurrent jump and
+  precise paths, which can differ from the order requests were sent or completed); a speculative
+  read examined and then not used is reported with `discarded: true`; a failed request has no
+  event (its failure fails the call, or ends a page early on a throttled later member, §9.5 of
+  #171). Assembly's partition reads are not index requests and have no event; the capacity they
+  use is still charged to `Aggregate.list`. The same wording replaces "after every request, in
+  order" in the query guide and CLAUDE.md's `onRequest` note, which overstated the entity
+  contract (row B24).
 
 ### 7.2 Building the plan
 
@@ -616,8 +769,8 @@ const page = limit !== undefined ? yield* Query.execute(rootQuery) : { items: yi
 
 1. pk composites → `pkValue` (today's code); sort key values from the key and `within` (§4.2);
 2. a composite list: `compositeWithinPlan` with the list's `WithinSite` (`listKeyShape`, prefix
-   `P0 = composeCollectionKey(schema, list.name, pinnedTexts)` + `#` when pins remain, the pins'
-   texts); a Z-order list: `zorderWithinPlan` with the bound half and an LRU of range plans kept
+   `P0` as §5.2 defines it: the composed head and pins plus exactly one `#`, zero pins included; the
+   pins' texts); a Z-order list: `zorderWithinPlan` with the bound half and an LRU of range plans kept
    on the aggregate (as an accessor keeps `makeZOrderPlans`);
 3. every throw of the cores becomes the call's failure: `[EDD-9093]` / `[EDD-9050]` / refused values
    (`Capacity.isRefusedValue`: `KeyValueError`, `ZOrderValueError`) as `ValidationError`
@@ -625,11 +778,15 @@ const page = limit !== undefined ? yield* Query.execute(rootQuery) : { items: yi
 
 ### 7.3 Errors from the driver
 
-`Query`'s own `ValidationError`s are re-tagged at the boundary, cause kept: a cursor refusal
-(`operation: "query.startFrom"`) becomes `operation: "list"`; the empty-`IN` diagnosis (#144)
-becomes `operation: "list.filter"` naming `Aggregate "<name>" list`, as `queryListPartition`
-names it. `EDD-9168` thrown by a row check during the read is mapped by `Capacity.operation` as it
-is today for `listGapMatch`.
+Every `ValidationError` the planned path produces reaches the caller as `entityType`: the
+aggregate's name and `operation: "list"` (`"list.filter"` for the empty-`IN` diagnosis of #144,
+naming `Aggregate "<name>" list`, as `queryListPartition` names it), cause kept. That includes the
+ones `Capacity.delegate` makes: inside `Query.execute` / `collect` it turns a thrown refused value
+(`KeyValueError`, among them `[EDD-9168]` from a row check) into a `ValidationError` naming
+`Query.execute` or `Query.collect` before `list`'s own operation sees it, so the list re-tags
+every `ValidationError` leaving the query, and a test asserts the same aggregate name, operation
+and original cause for `[EDD-9168]` on a plain call, a planned call with `limit` and a planned
+drain.
 
 ### 7.4 `onRequest` on a plain call
 
@@ -649,34 +806,43 @@ projected `ALL` by `Table.definition`, so a large root makes probes expensive; t
 
 ### 7.6 Sharded lists
 
-A call that would be planned on a list with `cardinality` fails with `ValidationError`
-`[EDD-9104]` (`operation: "list"`), nothing sent: the aggregate's `hashToShard` fan-out reads N
-partitions in turn with no merge order, so a plan per shard and a resumable position are the same
-follow-up `EDD-9104` names for entity sharded indexes. `cardinality` with a Z-order `sk` is
-allowed at `make` (writes work; a call with no sort key value and no `within` reads each shard's
-whole partition, as a plain sharded list does). `EDD-9051` for a cursor is unchanged.
-
----
+A sharded list (`cardinality`, always a composite list: §6.1 step 5) with a defined `within` key
+or an explicit `zorder` fails with `ValidationError` `[EDD-9104]` (`operation: "list"`), nothing
+sent (§4.1 C3): the aggregate's `hashToShard` fan-out reads N partitions in turn with no merge
+order, so a plan per shard and a resumable position are the follow-up `EDD-9104` names for entity
+sharded indexes. `maxSkips` alone, `within: {}` and `within` with every key `undefined` are inert
+and run the plain fan-out (R1). `EDD-9051` for a cursor is unchanged.
 
 ## 8. Cursors
 
 | Call | Emits | Accepts |
 |---|---|---|
-| Plain (R1, R2) | Unchanged: `encodeKeyCursor` (legacy bytes, or `v2.` with only `k`; a Z-order list's `B` sort key always takes `v2.`, as the codec already does for `B`). | Unchanged: `decodeKeyCursor`; anything else `[EDD-9094]`, `operation: "list"`. A planned call's cursor carries `f` / `s` and is refused here. |
-| Planned (R3) | `Query`'s: v2 with `f` (fingerprint), `s` (plan), `t` / `k` / `a` / `d` (position). | `Query`'s rules (§10.2 of #171): a v2 cursor whose `f` matches; a legacy or key-only cursor only for a single-range `key` or `naive` plan, read inside its range; anything else `[EDD-9094]` (re-tagged `operation: "list"`). |
+| Plain (R1, R2) | Unchanged: `encodeKeyCursor` (legacy bytes, or `v2.` with only `k`; a Z-order list's `B` sort key always takes `v2.`, as the codec already does for `B`). | Unchanged: `decodeKeyCursor`; anything else (an empty string, a planned call's cursor) `[EDD-9094]`, `operation: "list"`. |
+| Planned (R3) | `Query`'s: v2 with `f` (fingerprint), `s` (plan), `t` / `k` / `a` / `d` (position). | Only a v2 cursor carrying `f`, checked by `Query`'s rules: the fingerprint must match, the plan mode must fit, and the position is placed in the recomputed plan. An empty string, a legacy cursor or a key-only `v2.` is `[EDD-9094]` at the boundary (§7.1). Every refusal `operation: "list"`, nothing sent. |
 
-The fingerprint is `Query`'s (FNV-1a-32 of canonical JSON, `reverse` included) over:
+The fingerprint is `Query`'s hash (FNV-1a-32 of canonical JSON, `reverse` included) over a **list
+input of its own** (the entity inputs are unchanged byte for byte, §5.3). It names the search
+exactly, not the quantized box:
 
-- composite list: `{ index, aggregate, list: list.name, pk: pkValue, prefix: P0, bounds }`, the
-  bounds as the entity fingerprint lists them (each composite's operator and key text);
-- Z-order list: `{ index, aggregate, list, pk, prefix: [field, hash, cased text | null], box, layout }`.
+- both kinds: `{ kind: "list", aggregate, list: list.name, index, pkField, skField, pk: pkValue,
+  casing, escapeKeys, prefix: P0, pins }`, with `pins` the ordered `[field, key text]` of the key's
+  pinned and folded values;
+- composite list: `sk`, the ordered sort key composite names (so a declaration that swaps an
+  unbounded composite for another, leaving `P0` and the bounds alike, is refused), and `bounds`,
+  each `[field, op, key text]` per end (operators keep strictness);
+- Z-order list: `prefix` and `dimensions` as declared (field, options, storage, bits), and
+  `bounds`, each dimension's **exact** normalised endpoints (`[field, op, stored operand]`,
+  strictness kept; `in` as its sorted member list) beside the box it quantizes to. `gte: 12` and
+  `gte: 10` under `step: 10` share a box but not a fingerprint: resuming one from the other would
+  skip rows the wider bound admits before the cursor.
 
 It excludes `maxSkips`, `zorder` options, `pageSize`, `limit`, `filter`, `filterBy`: as on a
-query, changing those between pages resumes; changing the bounds, the key, the direction or the
-declaration is refused. A cursor still resumes only the list that returned it; a tampered one can
-only move inside the recomputed plan.
+query, changing those between pages resumes; changing the bounds, the key, the direction, the key
+text settings or the declaration is refused. A cursor still resumes only the list that returned it;
+a tampered one can only move inside the recomputed plan.
 
----
+Entities' fingerprints keep the quantized box, so an entity cursor still resumes across a bound
+change inside one level; that is unchanged here (row B25).
 
 ## 9. The byte-identical pin
 
@@ -690,9 +856,14 @@ that keeps, for every request the call sends, the operation name and the **whole
 `ScanIndexForward`, `ExclusiveStartKey`, `ExpressionAttributeNames` / `Values`, and any key added
 later). The fixture holds, per scenario, the ordered list of `{ operation, input }` (the list
 index reads **and** each root's partition read by `fetchPartition`), the returned `cursor`, and the
-returned `data`. The test asserts deep equality (`toStrictEqual`, key order ignored, a missing key
-and an `undefined` one told apart) of the whole list, so an added, removed or reordered request, or
-any new input key, fails it.
+returned `data`. JSON drops a property whose value is `undefined`, and the plain path sends
+`ExclusiveStartKey: undefined` explicitly on a first page, so the fixture uses a lossless tagged
+encoding: the recorder writes `undefined` as `{ "$undefined": true }` (and a `Uint8Array` as
+`{ "$bytes": "<base64>" }`), and the test encodes what the call sends the same way before comparing
+(`toStrictEqual` on the encoded forms, key order ignored). An added, removed or reordered request,
+any new input key, and a key that goes from explicit `undefined` to absent (or back) fail it. The
+test file also proves its comparer: the untouched baseline passes, and the same recording with one
+explicit `ExclusiveStartKey: undefined` deleted fails.
 
 **How the fixture is made.** Commit 2 adds three files and changes no source:
 `test/AggregateListRequests.test.ts`, `test/helpers/AggregateListRequestScenarios.ts` (the
@@ -701,13 +872,16 @@ The fixture is written once at commit 2 by `test/fixtures/record-aggregate-list-
 with `npx tsx`, writing the JSON beside it), whose source at that commit is the branch base
 `3639155a`, the published 1.50.1 source; the recorder ships in the commit so the provenance is
 readable, and is never run again. Like the repository's other release fixtures, the JSON is never
-regenerated or "fixed"; a later change that makes the test fail is a regression.
+regenerated or "fixed"; a later change that makes the test fail is a regression. Commit 2 runs the
+pin under `pnpm test` and the connected suite (gate 4), like every commit after it.
 
 **Scenarios**, each under `escapeKeys` off and on: no key; pk only; leading sort key values, partial
 and complete; `prefix: true`; a value after a gap (a number, matched in the filter; a text value,
 matched on the rows: no request change); `limit`; `limit` + `filter` (callback and shorthand);
 `limit` + `filterBy`; `pageSize`; `reverse`; a cursor resumed from the previous page; a sharded
-list with `limit`; values with a space, `%`, `#`, mixed case and non-ASCII text.
+list with `limit`; values with a space, `%`, `#`, mixed case and non-ASCII text. One scenario pins
+the stored-form convention of §4.3: a `StringFromBase64` composite listed by its domain value (no
+root) and by its stored text (the root), as a leading pin, after a gap and in a complete key.
 
 **After the feature lands** the same test runs each scenario again with `within: {}`, with
 `within: { <sort key composite>: undefined }`, with `maxSkips: 8`, and with an `onRequest` observer,
@@ -728,42 +902,67 @@ optional). The old index keeps whatever roots still hold its attributes.
 ### 10.2 `rekey` is the path
 
 `db.tables.<Table>.rekey()` already rewrites, on each root at its current key, the list key
-attributes whose text differs from what its values compose (`indexKeysRewritten`). Two changes
-make it complete for list shapes (so no root is silently left under a key its values don't
-compose):
+attributes whose text differs from what its values compose (`indexKeysRewritten`). For list
+shapes it changes in three ways, and removes nothing:
 
 1. **`B` values.** `staleIndexFields` compares a composed `B` with the stored attribute by bytes
    (`compareBytes`), a composed `S` by text as today; a composed value of one type against a stored
-   value of the other is stale.
-2. **Keys a root no longer composes.** A list key attribute the root holds whose values compose no
-   list key now (sparse: a composite the new shape needs is absent) is removed: the same guarded
-   `UpdateItem` gains `REMOVE` for it, counted in `indexKeysRewritten`. Only the list's own two
-   attributes, under the current definition, are ever removed. On a table nothing moves on, no root
-   holds such an attribute (a whole-row `Put` never leaves one), so the requests of a quiet run are
-   unchanged (`RekeyQuietRequests.test.ts` and `fixtures/rekey-requests-1.40.0.json` stay green).
+   value of the other is stale. This is what backfills a new Z-order list's attributes on roots
+   written before it, and rewrites a Z-order key after a `B` → `B` layout change (new bits, a new
+   dimension, an `escapeKeys` flip changing a prefix segment's bytes).
+2. **No removal.** A list attribute a root holds that its values no longer compose (a shape change
+   on the **same** attributes that leaves the root sparse) is left as it is and counted, not
+   written: a new optional report count, `listKeysLeft`, beside `indexKeysRewritten`, on every run
+   and in a dry run. The first draft removed it; nothing proves the library wrote that attribute
+   (a model can declare an optional field of the same name, and a collection mirror can share it),
+   and a guard proves only that a value is unchanged, not whose it is. Shape changes therefore go to
+   **fresh, dedicated attributes** on a new index (§10.3), where nothing needs removing. A quiet
+   table sends 1.40.0's requests (`RekeyQuietRequests.test.ts`, `fixtures/rekey-requests-1.40.0.json`
+   unchanged): counting reads nothing new.
+3. **Guard gaps on rewrites.** A rewrite unit uses `guardOf`, which can fall back to a stamp or the
+   strongest guard that fits; on 1.50.1 only move units report that gap (`report.guardGaps`), and a
+   rewrite unit only increments `indexKeysRewritten`. Rewrite units now carry the gap and report it
+   through `Rekey.guardGap` like a move (CLAUDE.md: any path sending less than the whole-row or
+   version guard counts its gap). This fixes the existing string-list rewrite too (row B26).
 
-A root whose stored values no dimension can place is reported as a conflict `uncomposable` naming
-the root's key and the list, and the aggregate is left as it is (its other rows included), as an
-entity's index key that can't compose is held back (`heldBackIndexKeys`); the run goes on. A dry
-run predicts all three outcomes. The `EDD-9146` backstop (pointer rows never move) doesn't apply:
-these are in-place attribute writes on a root at its current key, as `indexKeysRewritten` is today.
-
-Flipping `escapeKeys` changes a Z-order list's prefix bytes for values holding an escaped
-character; the same comparison rewrites them.
+A root whose stored values no dimension can place (a literal no longer listed) is reported as a
+conflict `uncomposable` naming the root's key and the list, and the aggregate is left as it is (its
+other rows included), as an entity's index key that can't compose is held back
+(`heldBackIndexKeys`); the run goes on. The rekey path catches `ZOrderValueError` for this case
+explicitly, so it isn't classified as `failed` with the other validation failures. A dry run
+predicts all three outcomes. The `EDD-9146` backstop (pointer rows never move) doesn't apply:
+these are in-place attribute writes on a root at its current key, as `indexKeysRewritten` is
+today.
 
 ### 10.3 Steps (documented in `guides/upgrading.mdx` and the aggregates guide)
 
-1. Add the new index (a new `B` sort key attribute; DynamoDB backfills nothing) and change
-   `list` to the new shape in the same deploy. From then on every root `Put` writes the new
-   attributes and drops the old ones (a whole-row `Put`), and `list` reads the new index.
-2. Run `rekey()` (a dry run first, if wanted). Until it finishes, `list` misses roots no write has
-   touched since the deploy: nothing is promised until `rekey` finishes, as for every key change.
-3. Once the report shows no conflicts, delete the old index. Roots `rekey` updated in place keep the
-   old attributes (unindexed, harmless) until their next `Put`; nothing else cleans them.
+Adopting a Z-order list (or any list shape change) is a **maintenance-window migration**: old and
+new code can't run side by side, because every root `Put` writes one shape's attributes and drops
+the other's. A dual-write design is not offered (row B11).
 
-A no-op `update` is not a backfill: it writes nothing.
+1. **Provision.** Add a new GSI on **new** attributes for both halves (the sort key `B`; never an
+   existing attribute with new meaning, which would change the still-live old index during the
+   backfill). Wait until DynamoDB reports the index `ACTIVE`.
+2. **Quiesce.** Stop every writer of the aggregate running the old definition, and gate readers of
+   the list (old readers would miss roots the new code rewrites; new readers would miss roots not
+   yet backfilled).
+3. **Deploy** the new definition (the list on the new index and attributes) to writers.
+4. **Backfill.** Run `rekey()` (a dry run first, if wanted) to completion: follow every resume token
+   until none is returned; a run cut short is resumed from its last token or rerun (a rerun is safe:
+   rows already rewritten compare equal and are passed). Inspect `conflicts` (`uncomposable` roots
+   need their values or the declaration fixed, then another run), `skipped`, `guardGaps` and
+   `listKeysLeft`.
+5. **Verify.** A second `rekey()` dry run, followed to its last token, reports nothing to rewrite and
+   no conflicts. (The index's item count in `describe()` is refreshed only periodically by DynamoDB,
+   so it isn't a check.)
+6. **Enable** list readers on the new definition.
+7. **Retire** the old GSI once no member (another aggregate's list, an entity's index) uses it. Roots
+   keep the old attributes (unindexed, harmless) until their next root `Put`; nothing else cleans
+   them.
 
----
+Recovering from an incomplete run is step 4 again; until it completes, a list call misses roots
+not yet backfilled (nothing is promised until `rekey` finishes). A no-op `update` is not a
+backfill: it writes nothing.
 
 ## 11. Test plan
 
@@ -788,7 +987,10 @@ and on.
 - **Planner shape** (`WithinPlan.test.ts`): `listKeyShape` operands for every bound kind on first,
   middle and last composites; `KEY_TOP` above an emoji-first value, a `KEY_MAX` bound below it (the
   regression a labelled sentinel would cause); `entityKeyShape` operands equal to today's
-  `composeRangeUnder` outputs (a table of cases copied from the current tests).
+  `composeRangeUnder` outputs and `keyCondition`'s end-of-eq operands (a table of cases copied from
+  the current tests); with `listKeyShape`, a reverse probe, reverse filter fallback and resumed
+  reverse range after a finished tuple end strictly below it, and with `entityKeyShape` they are
+  byte-identical to today's steps.
 - **Composite list within** (`AggregateListWithin.test.ts`, scenarios in
   `test/helpers/AggregateListRanges.ts`): the issue's three queries on
   `sk: [region, channel, status, placedAt]`, `region` a plain string, `channel` and `status`
@@ -806,14 +1008,34 @@ and on.
   same items as one drain; key values after a gap folded into `eq` bounds; every `EDD-9093` /
   `EDD-9095` / `EDD-9050` refusal with no request recorded; `filter` and `filterBy` beside a plan;
   `escapeKeys` off: a tuple composite holding `#` takes the filter plan and returns every row; on:
-  skip-scan returns every row.
+  skip-scan returns every row. **Folded values** (§4.2), `escapeKeys` off: `[channel, city,
+  placedAt]`, key `{ city: "new" }`, `within: { placedAt: { gte: "2026" } }`, a root with city
+  `new#west` and a 2025 date: the same data at `maxSkips` 0, 1 and 32 returns exactly what the
+  gap match returns without `within` (the root excluded). **Empty values**: roots `(a, p)`,
+  `(b, "")`, `(b, p)`, `name <= "z"`, forward and reverse, `limit` 1 and 2, budgets 0, 1 and
+  32, a page ending exactly on `(b, "")`: every root once; `lt: ""` on the last composite is the
+  `empty` plan, nothing sent. **Operand conversion** (§4.3): a same-type codec,
+  `Schema.StringFromBase64` and `Schema.NumberFromString` list composites, under both settings:
+  a pin, a bound and a folded value of one value compose the same text, on a plain and a planned
+  call, and match the write's bytes for every field but one whose encoding takes its own output,
+  which matches given its stored form (the §4.3 convention, as on 1.50.1). **Prefix
+  operands** asserted literally: zero pins, a run of equalities followed by an emoji-first value, a
+  complete key.
 - **Z-order list** (`AggregateListZOrder.test.ts`): an R2 call (no sort key value, no bound) sends one
   `#pk = :pk` read per page with no sort key condition and no `Limit` beyond `list`'s own rule, its
-  cursor `v2.` with `k`, and resumes; write bytes of `create` and `update` (a
-  dimension change rewrites the root with new bytes; a change within one level rewrites it with the
-  same bytes; an edge-only change sends no root write; sparse add and drop); `EDD-9092` on
-  `create` and on an `update` of an unrelated root field when a dimension is out of range, nothing
-  written; the three queries as Z-order (`naive`, `jump`, `precise`, `auto`), a missing prefix
+  cursor `v2.` with `k`, and resumes; write bytes of `create` and `update`, asserting each
+  action, its bytes and stamps (a dimension change rewrites the root with new bytes; a change within
+  one level rewrites it with the same bytes; a prefix-only change; an edge-only change sends no root
+  write unversioned and only the root's `SET #ver, #inc` versioned; a forced root rewrite for stale
+  context copies recomposes the key; a no-op sends nothing; sparse loss and restoration); numbers and
+  dates outside the window clamped, written and found by the exact check; `[EDD-9092]` for an
+  unlisted literal and an unlisted listed-string value on `create` and on an `update` that sends
+  the root (an unrelated root field changed), nothing written, while an edge-only and a no-op update
+  of that root succeed; a `Schema.optional(DynamoModel.DateEpochSeconds)` dimension with a
+  sub-second value: the key's level comes from the stored seconds, an `eq` / `gte` bound at the
+  readable instant finds the root, rows written before and after #241 (ISO and numeric) in one
+  partition each judged right, and a second `rekey` is quiet; a `NumberFromString` dimension
+  quantizes its number; the three queries as Z-order (`naive`, `jump`, `precise`, `auto`), a missing prefix
   skip-scanned, `in` on literals; exact bounds as `FilterExpression` where filterable and row checks
   where not (a `Schema.optional` date whose stored and key encodings differ: rows of both forms
   in one partition, each judged right); `EDD-9168` on a row missing a checked attribute; prefix
@@ -822,25 +1044,41 @@ and on.
   { composite: [] }`), 8a (a prefix composite that is also the aggregate's partition key composite),
   8c (hierarchical `prefix: [region, channel]` with only `region` bounded).
 - **Cursors** (`AggregateListCursor.test.ts`, extended): planned cursors resume across pages for
-  each plan; a plain cursor on a key plan resumes, on a skip-scan / precise plan `EDD-9094`; a
-  planned cursor on a plain call `EDD-9094`; bounds, key, direction or declaration changed →
-  `EDD-9094`; `maxSkips` / `zorder` / `pageSize` changed → resumes; every refusal `operation:
-  "list"`, nothing sent.
-- **`onRequest` / `explainList`** (`AggregateListExplain.test.ts`): events in send order with
-  probes `kind: "probe"`, `discarded` reads reported; on plain and sharded calls with requests equal
-  to the pin; `explainList` sends nothing, matches the plan the call then runs, fails with each
+  each plan, `limit` and drain, both directions; an empty string, a legacy and a key-only `v2.`
+  cursor on a planned call `EDD-9094` (including a key-only cursor whose address lies outside every
+  range, which must not end the call as done); a planned cursor on a plain call `EDD-9094`; bounds
+  changed (a same-day date change, `gte` ↔ `gt`, `gte: 12` ↔ `gte: 10` within one quantization
+  step), key, direction, `escapeKeys`, or declaration changed (an unbounded composite swapped for
+  another) → `EDD-9094`; `maxSkips` / `zorder` / `pageSize` changed → resumes; every refusal
+  `operation: "list"`, zero requests sent. Entities: a cursor recorded from an entity planned query
+  before the refactor (commit 3) still resumes after it.
+- **`onRequest` / `explainList`** (`AggregateListExplain.test.ts`): events in `Query`'s delivery
+  order (§7.1) with probes `kind: "probe"`; a delayed first response on a concurrent precise drain
+  (events still in plan order), a range read over several pages, a throttled speculative member
+  (no event for it, `discarded` for the unused reads), no event for assembly reads; on plain and
+  sharded calls with requests equal to the pin; `explainList` sends nothing, matches the plan the call then runs, fails with each
   refusal.
-- **Sharded** (`AggregateListSharded.test.ts` or the existing list tests): `within`, a Z-order
-  list's key values, `zorder` → `EDD-9104`, nothing sent; a sharded Z-order list writes and lists
-  whole partitions.
-- **`rekey`** (`RekeyAggregateList.test.ts`): a table written with a string list, the definition
-  moved to a Z-order list on new attributes: `rekey` writes every root's new keys
-  (`indexKeysRewritten`), a dry run predicts the same, a rerun moves nothing; a shape change on the
-  same attributes that leaves roots sparse removes their keys; an out-of-range stored value is
-  `uncomposable` and the aggregate is left; an `escapeKeys` flip rewrites prefix bytes;
-  `RekeyQuietRequests.test.ts` and `RekeyVisitOrder.test.ts` unchanged and green; the new
-  `REMOVE` joins `NoTableKeyWrites.test.ts` (it never names a table key attribute).
+- **Sharded** (`AggregateListSharded.test.ts` or the existing list tests): the §4.1 precedence on
+  `list` and `explainList` alike: a defined `within` key or an explicit `zorder` → `EDD-9104`,
+  nothing sent; `maxSkips`, `within: {}`, `within: { f: undefined }` → the plain fan-out with the
+  pin's requests; a cursor → `EDD-9051`; `cardinality` with a Z-order `sk` refused at both makes.
+- **`rekey`** (`RekeyAggregateList.test.ts`): S → B on a **distinct** GSI: a table written with
+  a string list, the definition moved to a Z-order list on new attributes: `rekey` writes every
+  root's new keys (`indexKeysRewritten`), a dry run predicts the same, a rerun moves nothing. B → B
+  on the same attributes (a layout change) rewrites by bytes. A shape change on the same attributes
+  that leaves roots sparse writes nothing and counts `listKeysLeft`, dry and real, with a declared
+  optional root field of the list attribute's name, a collection mirror sharing it, edge rows, and a
+  legitimate sparse pair beside it all left untouched. An unlisted stored literal is `uncomposable`
+  and the aggregate is left (not `failed`). A wide root rewritten under a stamp guard reports its
+  gap in `guardGaps`, as does a string list's rewrite; a concurrent root change between the read
+  and the rewrite cancels it; a dry run replays the same; reversed visit order gives the same
+  report. An `escapeKeys` flip rewrites prefix bytes;
+  `RekeyQuietRequests.test.ts` and `RekeyVisitOrder.test.ts` unchanged and green; the `B` rewrite
+  joins `NoTableKeyWrites.test.ts` (it never names a table key attribute).
 - **Table**: `EDD-9091` for a list `B` attribute shared with an `S` half; `create()` declares `B`.
+- **Definition** (both makes): a typo, an edge-owned field and a version field in `prefix` and in a
+  `zorder` entry, each refused at load (`EDD-9086` / `EDD-9177`); a stamped `createdAt` dimension
+  accepted; existing string list declarations load unchanged.
 - **Capacity**: `ConsumedCapacity.coverage.test.ts` gains a planned list case (probes and reads
   charged to `Aggregate.list`, no implicit `DynamoClient.Query` root). `explainList` sends
   nothing, so it is no new entry point.
@@ -851,11 +1089,23 @@ and on.
   `KeyFormInvariant.test.ts` (add `internal/ListPlan.ts` and `internal/WithinPlan.ts` to
   `SOURCES` if they compose keys from a record).
 
+- **Range counts** (P2c): the example's data (§14: three regions, `channel` two members, `status`
+  four members, March 2026 on the 16-bit daily dimension) pins, through `explainList`, the plan
+  and the number of ranges per region for each of the three queries, and each call's probes, index
+  reads and assembly reads counted separately; the guide quotes the same numbers.
+
 ### 11.3 Connected (DynamoDB Local; gate 4)
 
 `connected.aggregate-list-ranges.test.ts` runs the scenario helpers above against DynamoDB Local
 under both `escapeKeys` settings, with `B` keys, `BETWEEN` on `B`, probes, reverse, cursors, the
 `rekey` adoption, and the pin's plain calls returning the same items as on the recording table.
+**Ties at one address**: several roots in one region, channel and status on one day share the whole
+binary list key; `limit: 1` paging in both directions, a filtered over-read that ends without a
+`LastEvaluatedKey`, and a strategy change between pages each return every root id exactly once,
+and each cursor's key holds the full table and index key. No particular order among the tied roots
+is asserted. These run on DynamoDB Local only: the recording table refuses a start or a page cut
+among rows of one index key by design (`startAmongTies`, `limitAmongTies`), so the unit scenarios
+use data without ties.
 The example (§14) runs against DynamoDB Local (gate 6).
 
 ---
@@ -871,37 +1121,46 @@ before this design.
 | P1a | A bound right after the pinned composites is the key condition | **in** | The planner's `key` plan (§5). |
 | P1b | A bound further along skip-scanned, `maxSkips`, filter fallback, the entities' planner | **in** | Same `compositePlanner`, given an unlabelled key shape (§5.2). |
 | P2 | Proposal 2: `list.sk.prefix` / `list.sk.zorder`, typed from the root model as `Entity.make` types them | **in** | §3.3, §4.6, §6.1. |
-| P2a | The binary key composed on every root write (`create`, `update`, diff updates) | **in** | §6.2: every root `Put` recomposes it; an edge-only update leaves a root whose key still matches. |
+| P2a | The binary key composed on every root write (`create`, `update`, diff updates) | **in** | §6.2: every root `Put` (`create`, an `update` whose diff sends the root) recomposes it from the root's values (a date dimension from its persisted instant); an update that doesn't send the root sends no list attribute and leaves a key that still matches (a versioned one sends only `SET #ver`, and the version is never a list composite). |
 | P2b | `within` over the dimensions | **in** | §4.2, §6.5, §7. |
-| P2c | The issue's example serving all three queries as a few ranges each | **in** | The example and connected suite (§11, §14). |
+| P2c | The issue's example serving all three queries as a few ranges each | **in** | Made measurable: the example's cardinalities and dates are fixed and its range count per region, probes, index reads and assembly reads are pinned by test and quoted in the guide (§11.2 "Range counts"). `auto` may pick `jump` when the exact plan exceeds `maxRanges`. |
 | P3a | Parity: `explain()` on `list` | **changed** | A sibling `explainList(key, options)`: `list` returns an `Effect`, and changing its return type isn't compatible. It fails with the refusals `list` would fail with (§3.2). |
 | P3b | Parity: `onRequest` on `list` | **in** | An option, on plain calls too, requests unchanged (§7.4). |
-| P3c | Parity: cursor v2 for a list that jumps between ranges | **in** | `Query`'s cursors for planned calls; plain calls keep their bytes (§8). |
-| P3d | Parity: `rekey` or a documented backfill when a list index changes shape | **in** | `rekey`, extended to `B` keys and to keys a root no longer composes; the steps documented (§10). |
+| P3c | Parity: cursor v2 for a list that jumps between ranges | **in** | `Query`'s cursors for planned calls, with a list fingerprint naming the exact search (bounds with strictness, ordered fields, key attributes, casing, `escapeKeys`, layout); planned calls take only their own fingerprinted cursors; plain calls keep their bytes (§8). |
+| P3d | Parity: `rekey` or a documented backfill when a list index changes shape | **in** | `rekey` backfills (`B` comparison by bytes), reports what it can't compose and removes nothing; the adoption is a documented maintenance-window migration onto fresh attributes and a new index (§10). |
 | Q1 | Open question: more than one list index per aggregate *(coordinator)* | **out** | Independent of P1 and P2. A follow-up issue to file. |
 | Q2 | Open question: Z-order prefix segments follow the list key's casing *(coordinator)* | **in** | The list index definition carries no casing, so `effectiveCasing` is the schema's (§6.1). |
-| O1 | Out of scope: sharded lists | **out** | Planning across a sharded list's partitions is not built. A plan on `list.cardinality` is refused with `EDD-9104` (same meaning as for entity sharded indexes), nothing sent; whole-partition reads stay (§4.1 R4, §7.6). |
+| O1 | Out of scope: sharded lists | **out** | Planning across a sharded list's partitions is not built. A defined `within` or explicit `zorder` on `list.cardinality` is refused with `EDD-9104` (same meaning as for entity sharded indexes), nothing sent; the plain fan-out stays (§4.1 C3, §7.6). |
 | B1 | A call that plans nothing (no `within`, `within: {}`, a non-Z-order list) sends 1.50.1's requests | **in** *(coordinator)* | §9, pinned before any change. `onRequest` on it changes no request. |
 | B2 | Planned calls size requests as planned queries do (adaptive), not with `listRequestLimit` | **in** | One loop (§7.1); planned calls are new, so no sizing to keep. |
 | B3 | `maxPages` on `list` | **out** | Not in the issue; `limit` is `list`'s contract and `maxSkips` bounds probes. A follow-up if wanted (it would need a cursor rule when it stops a call; `Query` has one). |
-| B4 | Key sort key values beside `within`: leading pins as today; after a gap, folded into `{ eq }`; on a Z-order list, exact values; given in both, `EDD-9093` | **in** | §4.2. Folding is the same key-text test the gap match makes, now usable by the plan. Without `within` a gap is matched as today (B1). |
+| B4 | Key sort key values beside `within`: leading pins as today; after a gap, folded into `{ eq }` (with `escapeKeys` off, plus today's exact key-text check on a composite that can hold `#`); on a Z-order list, exact values; given in both, `EDD-9093` | **in** | §4.2. Folding uses the gap match's test in the plan; the residual check keeps the result identical to the gap match at every probe budget. Without `within` a gap is matched as today (B1). |
 | B5 | `prefix: true` with `within`, or on a Z-order list: refused with `EDD-9093` | **in** | §4.2: a text `begins_with` the planner has no bound for, as `.where()` and `.within()` exclude each other. |
 | B6 | Skip-scan over a text tuple composite with `escapeKeys` off takes the filter plan, unlike an entity's | **changed** | §5.2: unlabelled keys lose the label check that sends a misparse to the filter fallback, so a value holding `#` would hide rows silently. A plan choice, not a fallback read. Alternative: accept the entities' documented limitation. |
 | B7 | Unlabelled keys bounded with `KEY_TOP`, not `KEY_MAX` | **in** | §5.1: an emoji-first value outsorts U+FFFF. |
 | B8 | Composite bounds compare in key-text order (zoned dates not chronological, numbers numeric only with `escapeKeys` on) | **in** | Parity with an entity's composite `.within()` (§4.3). |
-| B9 | Z-order exact bounds: a `FilterExpression` only where the stored form is the key form and DynamoDB's order agrees; else a row check through the list's reader, `EDD-9168` when unreadable | **in** | §6.5: a `Schema.optional` date can be stored in two forms in one partition. |
-| B10 | `cardinality` with a Z-order `sk`: allowed at `make`; a plan on it refused at the call | **in** | §7.6: parity with entities (a Z-order sort key on a sharded index is allowed; `.within()` / `.zorder()` are `EDD-9104`). |
-| B11 | Adoption needs a new attribute and index; reads switch at deploy; old attributes linger until a root's next `Put` | **in** | §10. DynamoDB fixes an attribute's type; `rekey` doesn't clean attributes the definition no longer names. |
-| B12 | An unplaceable dimension value fails `create` and any root-rewriting `update` (`EDD-9092`); `rekey` reports `uncomposable` and leaves the aggregate | **in** | §6.2, §10.2. Aggregates recompose the whole root, as an entity's `put` does. |
-| B13 | No new EDD codes | **in** | Every refusal has an existing code of the same meaning (§13). |
+| B9 | Z-order exact bounds: a `FilterExpression` only where DynamoDB's order on the stored form agrees and every row holds the field one way; else a row check reading either stored form, `EDD-9168` when unreadable | **in** | §6.5: a `Schema.optional` date can be stored two ways in one partition (before and after #241). |
+| B10 | `cardinality` with a Z-order `sk` | **changed** | Refused at both makes (`EDD-9086`, §6.1 step 5). The first draft allowed it (writes, whole-partition reads); that widened the issue's out-of-scope note for a key nothing could bound. |
+| B11 | Adoption needs a new index on fresh attributes, run as a maintenance-window migration; old attributes linger until a root's next `Put` | **in** | §10. DynamoDB fixes an attribute's type; old and new definitions can't run side by side (each root `Put` writes one shape); an attribute reused with new meaning would change the live old index. A dual-write design is not offered. |
+| B12 | Values a dimension can't place: numbers and dates clamp to edge levels (as on entities); an unlisted literal or listed string fails `create` and any `update` that sends the root (`EDD-9092`), decided after the diff; `rekey` reports `uncomposable` and leaves the aggregate | **in** | §6.2, §10.2. A refusal before the diff would have failed edge-only and no-op updates of a root whose member was dropped from the declaration. |
+| B13 | No new EDD codes | **in** | Every refusal has an existing code of the same meaning (§13), the review's changes included. |
 | B14 | `ownsRows`, `fence`, `versioned`, `EDD-9130`, `EDD-9159`, `EDD-9160` keep their behaviour | **in** | §6.3. |
-| B15 | `TList` type parameter (no default, guard on the parameter); `Aggregate` / `BoundAggregate` gain it last with a default; the key stays untyped | **in** | §4.6. Typing the key record is a separate change. |
+| B15 | `TList` on both makes goes last with its constraint as default (never `undefined`), so explicit type arguments keep compiling; `Aggregate` / `BoundAggregate` gain `TList = undefined` last; `ListOptions<Model>` without `TList` is 1.50.1's shape plus `maxSkips` / `onRequest`; the key stays untyped | **in** | §4.6, compiled for `ListWithin` / `ListOptions`. The `make` placement is decided by the completion test: if its default wins over inference in the editor, `TList` moves before `TTimestamps` with no default and the changeset names the explicit-argument break. Typing the key record is a separate change. |
 | B16 | `explainList`'s error channel is `ValidationError` | **in** | §3.2: there is no builder to refuse into. |
-| B17 | `createdAt` / `updatedAt` as a list sort key composite or dimension keep today's rules | **in** | Composed from the stamp the same `Put` stores (§6.2); `EDD-9121` still guards the partition key. |
+| B17 | `createdAt` / `updatedAt` as a list sort key composite or dimension keep today's rules | **in** | A string list composes from the stamp the same `Put` stores, as today; a Z-order date dimension from the stamp's persisted instant (B27). `EDD-9121` / `EDD-9177` run over a Z-order half's derived composite (§6.1 step 4). |
 | B18 | The planner cores move to `internal/WithinPlan.ts` with a `KeyShape`; entity behaviour byte-identical | **in** | §5.3, §5.4: one planner, no drift. |
-| B19 | A Z-order list with no sort key value and no bound is a plain whole-partition read (R2), sharded lists included; `zorder` / `maxSkips` validated and inert there | **in** | §4.1: nothing to plan, and it keeps `cardinality` with a Z-order `sk` listable (B10). |
-| B20 | `rekey` removes list key attributes a root no longer composes (sparse under the new shape) | **in** | §10.2: otherwise a root stays in the index under a key its values don't compose. Only the list's own two attributes; a quiet table sends 1.40.0's requests. |
-| B21 | Skip-scan classification of a composite by `compositeValues`, moved out of `ProjectionEngine` | **in** | §5.2: one classifier for key spaces and list plans. |
+| B19 | A Z-order list with no sort key value and no bound is a plain whole-partition read (R2); `zorder` / `maxSkips` validated and inert there | **in** | §4.1: nothing to plan. Sharded lists are never Z-order (B10). |
+| B20 | `rekey` and list key attributes a root no longer composes | **changed** | Left and counted (`listKeysLeft`), never removed (§10.2). The first draft removed them; nothing proves the library wrote the attribute (a declared optional field or a collection mirror can share the name), and the rewrite's guard can be a weaker stamp guard. Shape changes go to fresh attributes instead (B11). |
+| B21 | Skip-scan classification of a composite by `compositeValues`, moved out of `ProjectionEngine` | **in** | §5.2, §4.2: one classifier for key spaces, list plans and the folded-value check. |
+| B22 | **Pre-existing limitation:** for a list composite whose encoding takes its own output (`StringFromBase64`, a prefixing or scaling codec), a list key value must be given in its stored form; the domain value composes a key no write composed and finds nothing (pins, gap values and complete keys alike) | **out (owner follow-up)** | Checked on 1.50.1 (§4.3). Bounds follow the same convention so a call means one thing. Changing it changes which values a 1.50.1 call matches, against B1; named in §17 and flagged for the owner. |
+| B23 | The root-stored-name check (`EDD-9088`, as `Entity.make` resolves an entry) applies to Z-order lists only | **in** | §6.1 step 3: new declarations can be strict; tightening string lists could refuse at load a definition that loads on 1.50.1. |
+| B24 | `onRequest` contract stated as `Query` delivers it (index requests only, examined responses, plan order on concurrent paths, no event on failure); the entity wording in the query guide and CLAUDE.md corrected to match | **in** | §7.1: "after every request, in order" overstated what concurrent paths and assembly reads give. Docs-only for entities. |
+| B25 | Entity cursor fingerprints unchanged (they keep the quantized box) | **in** | §8: changing them would refuse every outstanding entity cursor; the list gets the exact fingerprint because it is new. |
+| B26 | **Pre-existing defect:** `rekey`'s aggregate rewrite units don't report their guard gap (`report.guardGaps`), only moves do | **in (fix)** | §10.2: CLAUDE.md requires every path sending less than the whole-row or version guard to count its gap; fixed for string lists too, since the new `B` backfill uses the same path. |
+| B27 | A Z-order list's **date** dimension takes its level from the instant the root row persists (either stored form a row can hold); every other dimension and prefix value takes the key form string lists use | **in** | §6.2: a `Schema.optional` epoch-seconds date's key text holds milliseconds the row doesn't; from the persisted instant the write, every read and `rekey` agree. A `NumberFromString` dimension keeps its numeric key form (its stored text would not quantize). New keys, so no stored bytes move. |
+| B28 | An unlabelled key can equal a tuple (an empty last value): list plans read strictly below a finished tuple in reverse; `lt: ""` is the empty plan | **in** | §5.2 (`keyCanEqualTuple`): otherwise a reverse call returns the empty-valued root twice. Entities pass `false` and keep their steps. |
+| B29 | **Pre-existing defect:** a string list key over a `Schema.optional` epoch-seconds date holds sub-second key text the row doesn't store, so `rekey` rewrites it after every write that stores a sub-second instant | **out (separate fix)** | Reported by the design review (not reproduced here; the fix PR starts with a test). Not caused or touched by #305 (string list key text is unchanged here); fixed on its own PR so this one keeps string list bytes. Z-order lists avoid it by construction (B27). Flagged for the owner. |
+| B30 | Release mechanics: the changeset is added unconsumed | **in** *(coordinator)* | CI refuses an unconsumed release changeset on a PR into `main`; whether this PR targets a `release/**` branch or gains a `pnpm changeset version` commit before merging is the release step's decision (§14). |
 
 ---
 
@@ -913,14 +1172,14 @@ Registry):
 
 | Code | New site | Meaning, unchanged |
 |---|---|---|
-| `EDD-9086`, `EDD-9087` | `Aggregate.make` (both), `list.sk` (`normalizeZOrderSk`) | Malformed Z-order sort key; invalid entry or prefix options |
-| `EDD-9088`, `EDD-9089` | `Aggregate.make` (both), `internal/ZOrderBinding.ts` | An entry doesn't fit its field; bit budget |
+| `EDD-9086`, `EDD-9087` | `Aggregate.make` (both), `list.sk` (`normalizeZOrderSk`), and `cardinality` beside a Z-order `sk` | Malformed Z-order sort key (here: one where it can't be); invalid entry or prefix options |
+| `EDD-9088`, `EDD-9089` | `Aggregate.make` (both), `internal/ZOrderBinding.ts`; a Z-order entry naming a value the root doesn't store | An entry doesn't fit its field; bit budget |
 | `EDD-9091` | `Table.ts`, a list's `B` sort key attribute | One attribute declared with two types |
-| `EDD-9092` | `Aggregate.ts` writes (`create`, `update`) and `list` bounds | A value a dimension can't place |
+| `EDD-9092` | `Aggregate.ts` writes (`create`, an `update` that sends the root) and `list` bounds: an unlisted literal or listed-string value (numbers and dates clamp) | A value a dimension can't place |
 | `EDD-9093` | `Aggregate.list` / `explainList` (`operation: "list"`) | Misuse reachable from untyped code (the `within` cases of §4.2, `prefix: true` with a plan) |
 | `EDD-9094` | `Aggregate.list` planned calls | A cursor that doesn't belong to the call |
 | `EDD-9095` | `Aggregate.list` / `explainList` | Invalid library option (`maxSkips`, `zorder`, `zorder` on a non-Z-order list) |
-| `EDD-9104` | `Aggregate.list` / `explainList` on a `cardinality` list | A plan on a sharded index |
+| `EDD-9104` | `Aggregate.list` / `explainList` on a `cardinality` list (a defined `within`, an explicit `zorder`) | A plan on a sharded index |
 | `EDD-9168` | `Aggregate.list` row checks | A list index row with no readable value for a composite the call compares |
 
 The next free code stays `EDD-9195` (`EDD-9193` and `EDD-9194` are taken on another branch).
@@ -947,7 +1206,14 @@ The next free code stays `EDD-9195` (`EDD-9193` and `EDD-9194` are taken on anot
 - **CLAUDE.md** "Aggregate Operations": one bullet for `within` / Z-order lists, the byte-identical
   rule and `rekey` adoption.
 - **Changeset**: `.changeset/<name>.md`, `minor` for the five lockstep packages; not consumed
-  (no `pnpm changeset version`).
+  (no `pnpm changeset version`), as instructed for this work. CI's consumption gate fails a PR into
+  `main` that carries it, so the PR either targets a `release/**` integration branch or gains the
+  `pnpm changeset version` commit (five manifests, changelogs) before it merges: the release step's
+  call, made when the PR is opened (row B30).
+- **Example data** is fixed for the range-count test (§11.2): three regions, `channel` two members,
+  `status` four members, orders across March 2026, several roots sharing one region, channel,
+  status and day (the connected tie case).
+- **Query guide / CLAUDE.md**: the `onRequest` wording of row B24.
 
 ---
 
@@ -956,13 +1222,14 @@ The next free code stays `EDD-9195` (`EDD-9193` and `EDD-9194` are taken on anot
 **`packages/schema`:** `Aggregate.ts` (list config types, `TList`, `listIndex.sk.type`,
 normalise / bind), `KeyComposer.ts` (`normalizeZOrderSk` extracted, `composeZOrderSk` `site`),
 `Entity.ts` (`bindZOrderHalf` moved out; `ZOrderHalfGuard` exported `@internal`),
-`internal/ZOrderBinding.ts` (new), `internal/AggregateSchemas.ts` (list composite checks over the
-derived composite).
+`internal/ZOrderBinding.ts` (new), `internal/AggregateDates.ts` (new: `storedDateEncodings`,
+`dateAttrEncoder` moved from the runtime `Aggregate.ts`), `internal/AggregateSchemas.ts` (list
+composite checks over the derived composite, the Z-order root-name check).
 
 **`packages/effect-dynamodb`:** `Aggregate.ts` (`ListOptions`, `ListWithin`, `ListZOrderOptions`,
 `explainList`, `TList` on `Aggregate` / `BoundAggregate` / `make`, the list's bound Z-order
 half, `buildDynamoItems`, `list` routing, `queryListPartition` observers, `staleIndexFields` and
-the rekey `REMOVE` / `uncomposable`), `internal/WithinPlan.ts` (new: `KeyShape`, range composers,
+`listKeysLeft`, rewrite-unit guard gaps and `uncomposable`; `listKeyInput` for pins), `internal/WithinPlan.ts` (new: `KeyShape`, range composers,
 the two cores), `internal/ListPlan.ts` (new: the list's `WithinSite`, query and terminals),
 `internal/CompositeValues.ts` (new: `compositeValues` moved from `internal/ProjectionEngine.ts`, which
 imports it back),
@@ -986,24 +1253,69 @@ Single-line commit messages, no trailers.
    existing test green, entity requests unchanged.
 4. Schema: list Z-order config, `ZOrderBinding`, `normalizeZOrderSk`, `listIndex.sk.type`, both
    makes' validation; `Table` `B` attribute.
-5. Write path: `buildDynamoItems` Z-order branch; `rekey` `B` comparison, `REMOVE`, `uncomposable`.
+5. Write path: `buildDynamoItems` Z-order branch (refusal after the diff); `rekey` `B` comparison,
+   `listKeysLeft`, rewrite-unit guard gaps, `uncomposable`.
 6. Read path: `ListPlan`, `within` / `zorder` / `maxSkips` / `onRequest`, `explainList`, cursors,
    sharded refusal.
 7. Types (`TList`, `ListWithin`) and the completion test.
 8. Docs, example, CLAUDE.md, DESIGN.md registry and cursor text, changeset.
 
-Each commit passes `pnpm lint`, `pnpm check` and `pnpm test`; commits 3 to 6 also pass the
+The rewrite-gap fix (B26) goes with commit 5.
+
+Each commit passes `pnpm lint`, `pnpm check` and `pnpm test`; commits 2 to 8 also pass the
 connected suite (`DYNAMODB_ENDPOINT` and `S3_ENDPOINT` set, `--maxWorkers=4` straight after the
-script name).
+script name). Commit 8 also passes the doctest sync (`pnpm --filter @effect-dynamodb/doctest test`)
+and runs the new example against DynamoDB Local.
 
 ---
 
 ## 17. Named limits
 
-- With `escapeKeys` off, composite bounds inherit the entities' accepted limitations (key order isn't
-  value order below `#`; numbers sort as text), and text tuple composites are read by the filter
-  plan (B6).
-- Results of a Z-order list come in address order, not by any dimension.
+- With `escapeKeys` off, composite range bounds inherit the entities' accepted limitations (key
+  order isn't value order below `#`, so `gt: "new"` and `"new york"` can be judged differently by a
+  key condition and a row check, and the result can depend on the plan; numbers sort as text), pins
+  and `{ eq }` bounds inherit the pins' (`#` can imitate a segment), and text tuple composites are
+  read by the filter plan (B6). Folded gap values are exact (B4).
+- A list key value for a composite whose encoding takes its own output (`StringFromBase64`, a
+  prefixing or scaling codec) is given in its stored form, in the key and in `within` alike, as on
+  1.50.1 (§4.3, B22).
+- With `escapeKeys` off, a reverse skip-scan over a list misses a root whose value holds `"`
+  followed by U+10FFFF (§5.2).
+- Results of a Z-order list come in address order, not by any dimension; ties at one address come
+  in DynamoDB's order.
+- The list index is eventually consistent, and the assembled aggregate can be newer than the root
+  row the plan matched (§4.4).
 - A probe costs a root row's read; `maxSkips` bounds how many a call sends.
 - One list per aggregate (Q1).
-- A sharded list can't be planned (O1).
+- A sharded list can't be planned and can't be Z-order (O1, B10).
+- Adopting a new list shape is a maintenance-window migration (B11).
+
+---
+
+## 18. Review notes
+
+The design was revised after an adversarial review. Every finding was checked against the code;
+the substance of each was accepted unless listed below (the sections above and rows B9–B12, B17,
+B19–B30 carry the changes). The parts declined, one line each:
+
+- Finding 1 (operand conversion): bounds keep the plain list's conversion instead of the write's two
+  steps; checked on 1.50.1, plain pins and gap values already take the stored form for a field whose
+  encoding takes its own output, so the write's conversion would make a bound and a pin disagree
+  (B22, an owner follow-up).
+- Finding 2 (stored instants): only date dimensions take the persisted instant; other fields keep
+  the key form, since a stored text form (`NumberFromString`) would not quantize (B27).
+- Finding 4 (unsafe range bounds with `escapeKeys` off): no wider plan for direct range bounds; it
+  is the entities' documented limitation, named in §17, while folded values get the exact check.
+- Finding 5 (fingerprints): entity fingerprints are left as they are (B25); only the new list
+  fingerprint names exact bounds.
+- Finding 6 (key-only binary cursors): instead of validating key-only positions, a planned list
+  call accepts no fingerprint-less cursor at all, which removes the path.
+- Finding 7 (sparse removal): no old-shape metadata or opt-in removal; removal is dropped (B20).
+- Finding 12 (cutover): no dual-write design; the documented maintenance window is the path (B11).
+- Finding 15 (observer ordering): no new coordination in the caller's fiber; the contract is
+  restated as `Query` delivers it (B24).
+- Finding 17 (ties): no tie-aware unit driver; the connected suite covers ties, and unit data avoids
+  them, since the recording table refuses tied page cuts by design.
+- Finding 18 (release branch): the target branch and the version bump are left to the release step,
+  as the coordinator instructed (B30).
+

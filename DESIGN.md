@@ -5513,11 +5513,15 @@ Designed in [`docs/designs/aggregate-list-ranges.md`](docs/designs/aggregate-lis
 composites as an entity's `.within()` does (key plan, skip-scan, filter fallback), through the same
 planner and `Query`'s planned-read loop, given an unlabelled key shape (`KEY_TOP` sentinels, no
 truncated-row pins). `list.sk: { field, prefix?, zorder }` declares a Z-order list (a `B` sort key
-on a new attribute, composed on every root write, sparse, prefix segments in the schema's casing).
-`explainList(key, options)` explains a call without sending. A call that plans nothing sends
-exactly 1.50.1's requests and cursors (`test/fixtures/aggregate-list-requests-1.50.1.json`).
-Planned calls emit v2 cursors with a fingerprint; a plan on a sharded list is `EDD-9104`. A list
-changing shape is adopted with a new index and `rekey`. No new diagnostic codes.
+on a new attribute, composed on every root `Put`, sparse, prefix segments in the schema's casing;
+not on a sharded list). `explainList(key, options)` explains a
+call without sending. A call that plans nothing sends exactly 1.50.1's requests and cursors
+(`test/fixtures/aggregate-list-requests-1.50.1.json`); a list key value keeps 1.50.1's conversion,
+in the key and in `within` alike. A date dimension's level comes from the instant the root row
+persists. Planned
+calls emit v2 cursors with a list fingerprint naming the exact search, and take only those; a plan
+on a sharded list is `EDD-9104`. A list changing shape is adopted onto a new index and fresh
+attributes, in a maintenance window, with `rekey` (which removes nothing). No new diagnostic codes.
 
 ### Assembly (Read Path)
 
