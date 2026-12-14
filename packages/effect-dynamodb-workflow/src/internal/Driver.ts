@@ -84,15 +84,20 @@ export type TimeBudget = (() => number) & {
   readonly restartAt: (at: bigint) => void
 }
 
-function timeBudget(options: DriveOptions, fallback: number) {
+function timeBudget(options: DriveOptions, fallback: number, countdown: boolean) {
   return Clock.clockWith((clock) =>
     Effect.sync((): TimeBudget => {
-      let start = clock.monotonicTimeNanosUnsafe()
+      const began = clock.monotonicTimeNanosUnsafe()
+      let start = began
+      // With a hook, the cap restarts and the drive's deadline samples the caller's budget again,
+      // so a budget that doesn't count down would be renewed. It's read as a countdown from its
+      // first sample instead, which a live countdown never exceeds (#302 §9).
+      const first = countdown ? (options.remainingMillis?.() ?? Infinity) : Infinity
       const remaining = () => {
         const caller = options.remainingMillis?.() ?? Infinity
-        return Number.isNaN(caller)
-          ? 0
-          : Math.min(fallback - elapsedMs(start, clock.monotonicTimeNanosUnsafe()), caller)
+        if (Number.isNaN(caller) || Number.isNaN(first)) return 0
+        const now = clock.monotonicTimeNanosUnsafe()
+        return Math.min(fallback - elapsedMs(start, now), caller, first - elapsedMs(began, now))
       }
       return Object.assign(remaining, {
         restartAt: (at: bigint) => {
@@ -294,6 +299,7 @@ export const driver = Effect.fnUntraced(function* (
       const remainingMillis = yield* timeBudget(
         options,
         Math.max(30000, settings.activationSliceMs),
+        settings.activation !== undefined,
       )
       const outOfTime = () =>
         batch ? deadlineFor("Drive", hint.workId) : Effect.succeed("yielded" as const)
@@ -664,9 +670,11 @@ export const driver = Effect.fnUntraced(function* (
       const maxClaims = yield* bounded(options.maxClaims, 32, 128, "maxClaims")
       const pageSize = yield* bounded(options.pageSize, 8, 32, "pageSize")
       const concurrency = yield* bounded(options.concurrency, 2, 8, "concurrency")
+      // A sweep's cap never restarts, so nothing renews its caller's budget (#302 §9).
       const remainingMillis = yield* timeBudget(
         options,
         Math.max(30000, settings.activationSliceMs),
+        false,
       )
       const { group, ring } = yield* routing()
       const stats: Counters = {

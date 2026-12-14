@@ -2176,4 +2176,78 @@ describe("a claim's deadlines around its commit and its retries", () => {
       }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
     },
   )
+
+  it.effect(
+    "doesn't renew a caller's allowance that doesn't count down when the cap restarts",
+    () => {
+      let completed = false
+      const options = {
+        ...roomy,
+        handoffReserveMs: 500,
+        activation: { timeoutMs: 100, minBodyMs: 100 },
+      }
+      const env = hooked(options, () => Effect.succeed(ActivationHook.Continue()))
+      const live = Flow.toLayer(() =>
+        Effect.sleep(3200).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              completed = true
+              return "done"
+            }),
+          ),
+        ),
+      ).pipe(Layer.provideMerge(env.backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "fixed-allowance" }, { discard: true })
+        const fiber = yield* driver
+          .drive(env.ticket("run", id), { remainingMillis: () => 2000 })
+          .pipe(Effect.exit, Effect.forkScoped)
+        yield* tick(fiber, 5000)
+        const result = yield* Fiber.join(fiber)
+        // 2,000 ms from the start of the drive, less the 500 ms reserve: the body hands off at 1.5 s.
+        expect(completed).toBe(false)
+        expect(result).toMatchObject({ _tag: "Success", value: "yielded" })
+        expect(env.run(id).state?.S).toBe("ready")
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    },
+  )
+
+  it.effect("still reads a caller's live countdown as it is, though the cap restarts", () => {
+    let bodies = 0
+    const options = {
+      ...roomy,
+      handoffReserveMs: 500,
+      activation: { timeoutMs: 100, minBodyMs: 100 },
+    }
+    const env = hooked(options, () => Effect.succeed(ActivationHook.Continue()))
+    const live = Flow.toLayer(() =>
+      Effect.sync(() => {
+        bodies++
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "countdown" }, { discard: true })
+      // Reading the claim's ownership back takes 1.7 s of the caller's 2 s, into its 500 ms reserve.
+      let confirmed = false
+      env.faults.beforeSnapshot = () => {
+        if (confirmed || env.run(id).state?.S !== "running") return Effect.void
+        confirmed = true
+        return Effect.sleep(1700)
+      }
+      const clock = yield* TestClock.testClockWith(Effect.succeed)
+      const start = clock.currentTimeMillisUnsafe()
+      const fiber = yield* driver
+        .drive(env.ticket("run", id), {
+          remainingMillis: () => 2000 - (clock.currentTimeMillisUnsafe() - start),
+        })
+        .pipe(Effect.forkScoped)
+      yield* tick(fiber, 2500, 5)
+      expect(confirmed).toBe(true)
+      expect(yield* Fiber.join(fiber)).toBe("yielded")
+      expect(bodies).toBe(0)
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
 })
