@@ -1,4 +1,4 @@
-import type { Context, Effect } from "effect"
+import { type Context, Data, type Effect } from "effect"
 import type { Activation } from "../ActivationHook.js"
 
 /** What the engine reads from a hook built by `ActivationHook.layer`. */
@@ -19,13 +19,9 @@ export type HookInternals = {
 }
 
 /** A handler that failed or died. Its cause is kept out of logs and spans. */
-export class HandlerFailed {
-  readonly _tag = "HandlerFailed"
+export class HandlerFailed extends Data.TaggedError("HandlerFailed")<{
   readonly kind: "failure" | "defect" | "interrupt"
-  constructor(kind: "failure" | "defect" | "interrupt") {
-    this.kind = kind
-  }
-}
+}> {}
 
 const internals = new WeakMap<object, HookInternals>()
 

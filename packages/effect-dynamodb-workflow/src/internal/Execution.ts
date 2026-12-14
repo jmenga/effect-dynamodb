@@ -1140,7 +1140,9 @@ export function execution(storage: Storage, hook?: HookInternals) {
                   state: park ? "parked" : "ready",
                   owner: undefined,
                   leaseUntil: undefined,
-                  pending: "none",
+                  // An explicit request stays for the next claim's hook, which can't park on it
+                  // (design #302 §6.4). The claim clears it.
+                  pending: h.pending === "explicit" ? "explicit" : "none",
                   pendingTrace: undefined,
                   failedPark: park && suspended.failed,
                   lastOwner: owner.owner,

@@ -124,13 +124,13 @@ export const layer = <E, R>(
         Effect.suspend(() => onActivation(activation)).pipe(
           Effect.catchCause((cause) =>
             Effect.fail(
-              new HandlerFailed(
-                cause.reasons.some((reason) => reason._tag === "Fail")
+              new HandlerFailed({
+                kind: cause.reasons.some((reason) => reason._tag === "Fail")
                   ? "failure"
                   : cause.reasons.some((reason) => reason._tag === "Die")
                     ? "defect"
                     : "interrupt",
-              ),
+              }),
             ),
           ),
           Effect.updateContext<never, R>(
