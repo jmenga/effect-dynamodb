@@ -8,7 +8,7 @@ import { Cause, Clock, Config, ConfigProvider, Console, Data, Effect, Exit, Laye
 import { FetchHttpClient } from "effect/http"
 import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
-import { DynamoClient, DynamoSchema, Entity, Table } from "effect-dynamodb"
+import { DynamoClient, DynamoSchema, Entity, Expression, Table, Transaction } from "effect-dynamodb"
 import {
   ActivationHook,
   type Deadline,
@@ -340,11 +340,18 @@ const guardedActivation = ActivationHook.layer(
           Effect.as(true),
           Effect.catchTag("ItemNotFound", () => Effect.succeed(false)),
         )
-      // Keyed by the predecessor's epoch and created only if absent, so it needs no read.
-      const writes = Option.match(activation.predecessor, {
+      // The claim or park commits only while the hold is as read; a change reruns the hook.
+      const holdAsRead = Transaction.check(
+        Holds.get({ workflowName: activation.workflowName }),
+        Expression.condition(held ? { attributeExists: "pk" } : { attributeNotExists: "pk" }),
+      )
+      // Deaths, and timed yields that wrote no journal entry. Keyed by the predecessor's epoch
+      // and created only if absent, so it needs no read.
+      const audit = Option.match(activation.predecessor, {
         onNone: () => [],
-        onSome: ({ epoch, owner, disposition }) =>
-          disposition === "ownerDeath" || disposition === "timedYield"
+        onSome: ({ epoch, owner, disposition, journal }) =>
+          disposition === "ownerDeath" ||
+          (disposition === "timedYield" && journal === activation.journal)
             ? [
                 db.entities.Displacements.create({
                   executionId: activation.executionId,
@@ -355,6 +362,7 @@ const guardedActivation = ActivationHook.layer(
               ]
             : [],
       })
+      const writes = [holdAsRead, ...audit]
       if (held) return ActivationHook.Park({ reason: "held", writes })
       if (stalled(activation)) return ActivationHook.Park({ reason: "stalled", writes })
       return ActivationHook.Continue({ writes })
@@ -481,4 +489,4 @@ async function walkthrough() {
 if (argv[1] && pathToFileURL(argv[1]).href === import.meta.url) await walkthrough()
 
 // Run runWorker at the process entry point and let a process supervisor restart it on failure.
-export { runWorker }
+export { AppTable, guardedActivation, Holds, runWorker }

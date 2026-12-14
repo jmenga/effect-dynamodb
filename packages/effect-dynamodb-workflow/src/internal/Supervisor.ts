@@ -83,7 +83,10 @@ export function supervisor(
   const activate = Effect.fnUntraced(function* (
     key: ExecutionKey,
     ticket: Ticket,
-    options: DriveOptions,
+    options: DriveOptions & {
+      /** Moves the driver's own cap later by the time the claim took (design #302 §9). */
+      readonly extend?: (ms: number) => void
+    },
   ) {
     const id = target(key)
     yield* checkHealth()
@@ -132,7 +135,14 @@ export function supervisor(
       // With a hook, the body's slice starts at the commit, so neither the
       // snapshot nor the hook comes out of it (#302 §9).
       activate: (claim) =>
-        runClaimed(claim, began, settings.activation ? availableFrom(claim.committed) : available),
+        settings.activation
+          ? Effect.suspend(() => {
+              // Neither does the claim come out of the driver's own cap; the caller's budget
+              // still binds.
+              options.extend?.(elapsedMs(began, claim.committed))
+              return runClaimed(claim, began, availableFrom(claim.committed))
+            })
+          : runClaimed(claim, began, available),
       parked: (parkedKey) => results.published(parkedKey),
     })
   })

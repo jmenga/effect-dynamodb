@@ -25,6 +25,7 @@ import {
   Entity,
   Table,
   type TableConfig,
+  Transaction,
 } from "effect-dynamodb"
 import { describe, expect } from "vitest"
 import { classifyError } from "../../effect-dynamodb/src/DynamoClient.js"
@@ -618,43 +619,80 @@ describe("a hook that fails or is refused defers the ticket and claims nothing",
     }).pipe(verify((result) => expectDeferred(result))),
   )
 
+  /** Creates a row `takenRow` already holds, so the caller's condition always loses. */
+  const createTaken = (a: ActivationHook.Activation) =>
+    Effect.gen(function* () {
+      const db = yield* appDb
+      return ActivationHook.Continue({
+        writes: [
+          db.entities.Displaced.create({
+            id: a.executionId,
+            epoch: 0,
+            owner: "taken",
+            disposition: "x",
+          }),
+        ],
+      })
+    })
+  const takenRow = (id: string) =>
+    appDb.pipe(
+      Effect.flatMap((db) =>
+        db.entities.Displaced.put({ id, epoch: 0, owner: "first", disposition: "x" }).asEffect(),
+      ),
+      Effect.asVoid,
+    )
+
   it.effect(
     "defers a caller condition that keeps losing, after rerunning the hook each attempt",
     () =>
       Effect.gen(function* () {
         const result = yield* deferredBy(
-          (a) =>
-            Effect.gen(function* () {
-              const db = yield* appDb
-              return ActivationHook.Continue({
-                writes: [
-                  db.entities.Displaced.create({
-                    id: a.executionId,
-                    epoch: 0,
-                    owner: "taken",
-                    disposition: "x",
-                  }),
-                ],
-              })
-            }),
+          createTaken,
           { activationSliceMs: 30000, leaseMs: 40000 },
-          (id) =>
-            appDb.pipe(
-              Effect.flatMap((db) =>
-                db.entities.Displaced.put({
-                  id,
-                  epoch: 0,
-                  owner: "first",
-                  disposition: "x",
-                }).asEffect(),
-              ),
-              Effect.asVoid,
-            ),
+          takenRow,
         )
         expectDeferred(result)
         expect(result.calls).toBe(7)
       }),
   )
+
+  it.effect(
+    "defers a caller condition that keeps losing while a short slice can still send the deferral",
+    () =>
+      Effect.gen(function* () {
+        // 800 ms slice, 100 ms reserve: the retries' backoff would spend the claim's budget.
+        const result = yield* deferredBy(createTaken, {}, takenRow)
+        expectDeferred(result)
+        expect(result.calls).toBeGreaterThanOrEqual(1)
+      }),
+  )
+
+  it.live("defers a synchronous hook that overruns timeoutMs", () => {
+    let bodies = 0
+    const env = hooked({ ...config, ...routes, activation: { timeoutMs: 15, retryMs: 5000 } }, () =>
+      Effect.sync(() => {
+        // Holds the event loop past the bound, so the timer can't fire first.
+        const end = Date.now() + 70
+        while (Date.now() < end) {}
+        return ActivationHook.Continue()
+      }),
+    )
+    const live = Flow.toLayer(() =>
+      Effect.sync(() => {
+        bodies++
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "overrun" }, { discard: true })
+      const before = runTicket(env, id)!.generation?.S
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("yielded")
+      expect(bodies).toBe(0)
+      expect(env.run(id).state?.S).toBe("ready")
+      expect(runTicket(env, id)!.generation?.S).not.toBe(before)
+    }).pipe(Effect.provide(live, { local: true }))
+  })
 })
 
 describe("a write on the workflow store", () => {
@@ -764,6 +802,34 @@ describe("attributing a cancelled claim that carries caller items", () => {
           expect(result.calls).toBe(2)
           expect(result.bodies).toBe(1)
           expect(result.rows("Displaced")).toHaveLength(1)
+        }),
+      ),
+  )
+
+  it.effect(
+    "defers a caller expression DynamoDB refuses as invalid at once when H is unchanged",
+    () =>
+      deferredBy((a) =>
+        Effect.gen(function* () {
+          const db = yield* appDb
+          // `status` is a reserved word, so DynamoDB refuses the expression on every send.
+          return ActivationHook.Continue({
+            writes: [
+              Transaction.check(db.entities.Slot.get({ id: a.executionId }), {
+                expression: "attribute_not_exists(status)",
+                names: {},
+                values: {},
+              }),
+            ],
+          })
+        }),
+      ).pipe(
+        verify((result) => {
+          expect(result.outcome).toBe("yielded")
+          expect(result.calls).toBe(1)
+          expect(result.bodies).toBe(0)
+          expect(result.ticket.moved).toBe(true)
+          expect(result.ticket.delay).toBeGreaterThanOrEqual(5000)
         }),
       ),
   )
@@ -1178,6 +1244,75 @@ describe("hook time and the activation's budgets", () => {
       expect(env.run(id).lastEnd?.S).toBe("timedYield")
     }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
   })
+})
+
+describe("the drive's own cap with a hook", () => {
+  const hookMs = 4000
+  const options = {
+    ...config,
+    ...routes,
+    leaseMs: 60_000,
+    renewMs: 10_000,
+    activationSliceMs: 30_000,
+    handoffReserveMs: 5_000,
+    activation: { timeoutMs: 5_000 },
+  }
+  /** Drives a body that never finishes behind a hook taking hookMs, the caller reporting `callerMs`. */
+  const slowHook = (callerMs: number, check: (bodyMs: number) => void) => {
+    let bodyStarted = 0
+    const entered = Deferred.makeUnsafe<void>()
+    const env = hooked(options, () =>
+      Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Effect.sleep(hookMs)),
+        Effect.as(ActivationHook.Continue()),
+      ),
+    )
+    const live = Flow.toLayer(() =>
+      Effect.gen(function* () {
+        bodyStarted = yield* Clock.currentTimeMillis
+        return yield* Effect.never
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "slow-hook" }, { discard: true })
+      const clock = yield* Clock.clockWith(Effect.succeed)
+      const start = clock.currentTimeMillisUnsafe()
+      const fiber = yield* driver
+        .drive(env.ticket("run", id), {
+          remainingMillis: () => callerMs - (clock.currentTimeMillisUnsafe() - start),
+        })
+        .pipe(Effect.forkScoped)
+      yield* Deferred.await(entered)
+      yield* TestClock.adjust(hookMs)
+      for (let i = 0; i < 2000 && bodyStarted === 0; i++) yield* Effect.yieldNow
+      expect(bodyStarted).toBe(start + hookMs)
+      let bodyMs = 0
+      while (fiber.pollUnsafe() === undefined && bodyMs < 40_000) {
+        yield* TestClock.adjust(250)
+        bodyMs += 250
+      }
+      expect(yield* Fiber.join(fiber)).toBe("yielded")
+      expect(env.run(id).lastEnd?.S).toBe("timedYield")
+      check(bodyMs)
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  }
+
+  it.effect("gives the body the default slice from the commit, not from the drive", () =>
+    // The caller has two minutes: the slice less the reserve, 25 s, runs from the commit.
+    slowHook(120_000, (bodyMs) => {
+      expect(bodyMs).toBeGreaterThanOrEqual(25_000)
+      expect(bodyMs).toBeLessThanOrEqual(25_500)
+    }),
+  )
+
+  it.effect("still ends the body within the caller's remaining time", () =>
+    // 27 s from the drive, less the 4 s hook and the 5 s reserve: 18 s of body.
+    slowHook(27_000, (bodyMs) => {
+      expect(bodyMs).toBeGreaterThanOrEqual(18_000)
+      expect(bodyMs).toBeLessThanOrEqual(18_500)
+    }),
+  )
 })
 
 describe("configuring the activation hook", () => {

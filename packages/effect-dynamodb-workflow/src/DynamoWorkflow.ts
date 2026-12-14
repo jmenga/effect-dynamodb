@@ -11,6 +11,7 @@ import { makeEngine } from "./internal/Engine.js"
 import { execution } from "./internal/Execution.js"
 import { type HookInternals, internalsOf } from "./internal/HookInternals.js"
 import {
+  type ActivationOptions,
   configError,
   indexName,
   type Layout,
@@ -43,6 +44,15 @@ export type {
 export { queueConsumer } from "./internal/QueueConsumer.js"
 export { forRevision } from "./internal/Registration.js"
 
+type StoreLayer<R> = Layer.Layer<
+  | WorkflowEngine.WorkflowEngine
+  | WorkflowDriver
+  | PersistedQueue.PersistedQueueStore
+  | PersistedQueue.PersistedQueueFactory,
+  DriverError,
+  DynamoClient | TableConfig | R
+>
+
 export type Backend<B> = {
   readonly table: StoreTable
   /**
@@ -51,20 +61,17 @@ export type Backend<B> = {
    * acquisition also fails with `WorkflowConfigError` (`EDD-9187`, setting
    * `activation`) when the hook is missing or wasn't built by
    * `ActivationHook.layer`.
+   *
+   * Two plain overloads, not a generic, so an object literal keeps its
+   * excess-property checks: a misspelled `activation` is a compile error
+   * rather than a store without its hook.
    */
-  readonly layer: <const O extends Options>(
-    options: O,
-  ) => Layer.Layer<
-    | WorkflowEngine.WorkflowEngine
-    | WorkflowDriver
-    | PersistedQueue.PersistedQueueStore
-    | PersistedQueue.PersistedQueueFactory,
-    DriverError,
-    | DynamoClient
-    | TableConfig
-    | B
-    | (O extends { readonly activation: object } ? ActivationHook.Hook : never)
-  >
+  readonly layer: {
+    (
+      options: Options & { readonly activation: ActivationOptions },
+    ): StoreLayer<B | ActivationHook.Hook>
+    (options: Options): StoreLayer<B>
+  }
 }
 
 /** Builds the claim-aware upstream queue factory for the workflow store. */

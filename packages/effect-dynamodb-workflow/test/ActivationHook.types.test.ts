@@ -25,6 +25,16 @@ describe("the store layer's requirements", () => {
     expect([hooked, timed, plain, widened, wrong]).toHaveLength(5)
   })
 
+  it("refuses a misspelled option rather than silently dropping the hook", () => {
+    // @ts-expect-error a typo in activation's name is an excess property
+    const misspelled = store.layer({ routes: {}, activaton: {} })
+    // @ts-expect-error a typo inside activation is an excess property too
+    const inner = store.layer({ routes: {}, activation: { timeoutMs: 100, minBdyMs: 10 } })
+    // @ts-expect-error and so is one beside no activation at all
+    const plain = store.layer({ routes: {}, leasMs: 1000 })
+    expect([misspelled, inner, plain]).toHaveLength(3)
+  })
+
   it("builds a hook only through ActivationHook.layer", () => {
     // @ts-expect-error the service is opaque
     const forged = Layer.succeed(ActivationHook.Hook, {})

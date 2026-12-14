@@ -18,11 +18,17 @@ export type PredecessorDisposition =
    * time, an interrupt-only body exit, or no registration at run time.
    */
   | "interrupt"
-  /** Its body suspended: parked and later woken, or requeued on a pending signal. */
+  /**
+   * Its body suspended: parked and later woken, or requeued on a pending signal,
+   * resume or cancellation, including a body the engine stopped for an oversize payload.
+   */
   | "suspended"
   /** This hook parked it and someone resumed it explicitly. */
   | "parked"
-  /** The engine parked it for an oversize payload and someone resumed it. */
+  /**
+   * The engine parked it for an oversize payload and someone resumed it. A block
+   * that a pending resume or cancellation requeued instead is `suspended`.
+   */
   | "blocked"
 
 export type Predecessor = {

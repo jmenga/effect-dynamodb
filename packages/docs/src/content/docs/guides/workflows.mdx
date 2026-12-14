@@ -380,9 +380,9 @@ The hook receives an `ActivationHook.Activation`: the workflow name, execution I
 | `ownerDeath` | Its lease expired without a handoff: a crash, a kill, lost authority, or an engine call that failed in the body, such as a write still throttled after retries |
 | `timedYield` | Handed off at its slice deadline after at least `minBodyMs` of body time |
 | `interrupt` | Handed off because it was interrupted locally: a withdrawal, a shutdown, or a deadline handoff after less than `minBodyMs` of body time |
-| `suspended` | Suspended, then woke or was requeued on a pending signal |
+| `suspended` | Suspended, then woke, or was requeued on a pending signal, resume or cancellation, including a body the engine stopped for an oversize payload |
 | `parked` | Was parked by the hook and resumed explicitly |
-| `blocked` | Was parked by the engine for an oversize payload and resumed explicitly |
+| `blocked` | Was parked by the engine for an oversize payload and resumed explicitly. A block that a pending resume or cancellation requeues instead is `suspended` |
 
 The engine keeps two no-progress counts on the workflow header, at no extra request. Both count claims since the last progress, by how the predecessor ended. `stalls.deaths` counts owner deaths, and `stalls.idleYields` counts timed yields with no new journal entry; each leaves the other count unchanged. A timed yield that made progress, `suspended`, `parked` or `blocked` resets both, and an `interrupt` leaves both unchanged. Park on deaths at a higher threshold than on idle yields: sustained throttling stops activations with nothing written, so it shows up as owner deaths though the body is healthy.
 
@@ -399,7 +399,7 @@ export const stallGuard = ActivationHook.layer((activation) =>
 )
 ```
 
-Items may write the application's own tables. Declare every table they write in `ActivationHook.layer(…, { tables })` and provide those tables' layers to the hook's layer. A missing table layer fails the hook's layer with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when it is built; the compiler can't catch it. This hook keeps an audit row for each activation that died or yielded idle, and parks every `Import` execution while an operator hold row exists.
+Items may write the application's own tables. Declare every table they write in `ActivationHook.layer(…, { tables })` and provide those tables' layers to the hook's layer. A missing table layer fails the hook's layer with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when it is built; the compiler can't catch it. This hook keeps an audit row for each activation that died or yielded idle, a timed yield whose journal marker didn't move, and parks every `Import` execution while an operator hold row exists. Its check on the hold row commits the claim or the park only while the hold is as the hook read it, so a hold placed or lifted in between cancels the transaction and the hook runs again.
 
 ```typescript region="activation-tables" example="guide-workflow.ts"
 class Hold extends Schema.Class<Hold>("Hold")({
@@ -447,11 +447,18 @@ const guardedActivation = ActivationHook.layer(
           Effect.as(true),
           Effect.catchTag("ItemNotFound", () => Effect.succeed(false)),
         )
-      // Keyed by the predecessor's epoch and created only if absent, so it needs no read.
-      const writes = Option.match(activation.predecessor, {
+      // The claim or park commits only while the hold is as read; a change reruns the hook.
+      const holdAsRead = Transaction.check(
+        Holds.get({ workflowName: activation.workflowName }),
+        Expression.condition(held ? { attributeExists: "pk" } : { attributeNotExists: "pk" }),
+      )
+      // Deaths, and timed yields that wrote no journal entry. Keyed by the predecessor's epoch
+      // and created only if absent, so it needs no read.
+      const audit = Option.match(activation.predecessor, {
         onNone: () => [],
-        onSome: ({ epoch, owner, disposition }) =>
-          disposition === "ownerDeath" || disposition === "timedYield"
+        onSome: ({ epoch, owner, disposition, journal }) =>
+          disposition === "ownerDeath" ||
+          (disposition === "timedYield" && journal === activation.journal)
             ? [
                 db.entities.Displacements.create({
                   executionId: activation.executionId,
@@ -462,6 +469,7 @@ const guardedActivation = ActivationHook.layer(
               ]
             : [],
       })
+      const writes = [holdAsRead, ...audit]
       if (held) return ActivationHook.Park({ reason: "held", writes })
       if (stalled(activation)) return ActivationHook.Park({ reason: "stalled", writes })
       return ActivationHook.Continue({ writes })
@@ -508,7 +516,7 @@ Each displaced activation is reported in exactly one committed claim or park, an
 - Items must be in the workflow table's account and region, since a DynamoDB transaction can't span either. They share the transaction's limits with the engine's two or three items, so 97 items, after unique constraints and retained versions expand them, is the practical ceiling.
 - An item on a workflow store entity or on a table the hook didn't declare, a decision of the wrong shape, or a park reason longer than 1,024 UTF-8 bytes is refused (`EDD-9193`) before anything is sent.
 
-A hook that fails, dies, outlives `timeoutMs` or is refused doesn't claim. Neither does one whose items DynamoDB refuses or whose conditions keep failing. The engine moves the ticket `retryMs` into the future instead (`EDD-9194` for failures), and `drive` returns `yielded`. During that delay, signals, resumes and cooperative cancellation wait as well. `interruptUnsafe` still settles the execution, since settlement doesn't run the hook.
+A hook that fails, dies, outlives `timeoutMs` or is refused doesn't claim; a synchronous hook that answers after `timeoutMs` has outlived it too. Neither does one whose items DynamoDB refuses, such as an invalid expression or a missing table, or whose conditions keep failing, whether through every retry or until the claim's remaining time could no longer pay for another try and the deferral. The engine moves the ticket `retryMs` into the future instead (`EDD-9194` for failures), and `drive` returns `yielded`. During that delay, signals, resumes and cooperative cancellation wait as well. `interruptUnsafe` still settles the execution, since settlement doesn't run the hook.
 
 ### Parking and resuming
 

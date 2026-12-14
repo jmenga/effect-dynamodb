@@ -865,6 +865,9 @@ export const sampleOwner = Effect.fnUntraced(function* (
 
 class ConditionalConflict extends Data.TaggedError("WorkflowConditionalConflict") {}
 
+/** The longest wait `conflicts` takes before another attempt. */
+export const conflictBackoffCapMs = 1000
+
 export function conflicts<A, R>(
   name: string,
   target: string,
@@ -881,7 +884,7 @@ export function conflicts<A, R>(
       schedule: Schedule.exponential("50 millis").pipe(
         Schedule.jittered,
         Schedule.modifyDelay(({ duration }) =>
-          Effect.succeed(Duration.min(duration, Duration.seconds(1))),
+          Effect.succeed(Duration.min(duration, Duration.millis(conflictBackoffCapMs))),
         ),
       ),
       times: conflictAttempts - 1,

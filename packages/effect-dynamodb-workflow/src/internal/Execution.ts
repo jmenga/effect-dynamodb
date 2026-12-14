@@ -34,6 +34,7 @@ import {
   activeHeader,
   type CallerLoss,
   conflictAttempts,
+  conflictBackoffCapMs,
   conflicts,
   digestTarget,
   hasOwner,
@@ -621,6 +622,11 @@ export function execution(storage: Storage, hook?: HookInternals) {
         case "ConditionalCheckFailed":
         case "RefNotFound":
         case "TransactionOverflow":
+        // DynamoDB refused the request as written, or a caller's table is missing. The engine's
+        // own items are well formed and the H re-read proves the store's table, so the cause is
+        // the caller's items, and every resend would be refused the same way.
+        case "DynamoValidationError":
+        case "ResourceNotFoundError":
           return "terminal"
         case "ValidationError": {
           const { entityType, operation } = error as {
@@ -717,6 +723,14 @@ export function execution(storage: Storage, hook?: HookInternals) {
       )
       return "deferred" as const
     })
+    // Another attempt may wait out one backoff and then spend the hook's whole bound. A loss
+    // retried without that room would run out of budget before it could defer, leaving the
+    // ticket due for every redelivery to start over (design #302 §7.3).
+    const affordsRetry = snapshotBudget.pipe(
+      Effect.map(
+        (left) => left - settings.minBodyMs > conflictBackoffCapMs + settings.activation!.timeoutMs,
+      ),
+    )
     const consult = (activation: Activation, span: Tracer.Span) =>
       Effect.gen(function* () {
         if (Option.isSome(activation.predecessor))
@@ -734,11 +748,15 @@ export function execution(storage: Storage, hook?: HookInternals) {
         const bound = Math.min(timeoutMs, room)
         const started = yield* Clock.monotonicTimeNanos
         const context = yield* Effect.context<never>()
-        const outcome = yield* awaitHook(hook!.invoke(activation, driverReferences(context)), bound)
-        yield* observeMillis(
-          "ActivationHook",
-          elapsedMillis(started, yield* Clock.monotonicTimeNanos),
+        const answered = yield* awaitHook(
+          hook!.invoke(activation, driverReferences(context)),
+          bound,
         )
+        const hookMs = elapsedMillis(started, yield* Clock.monotonicTimeNanos)
+        yield* observeMillis("ActivationHook", hookMs)
+        // A synchronous hook holds the event loop, so the timer can't fire before it answers:
+        // a decision that arrives past the bound is a timeout all the same.
+        const outcome = Option.filter(answered, () => hookMs <= bound)
         const failed = (cause: FailureCause) =>
           Effect.gen(function* () {
             yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "failed" })
@@ -975,8 +993,11 @@ export function execution(storage: Storage, hook?: HookInternals) {
           if (!committed) {
             const loss = attribution.loss
             if (loss === undefined) return undefined
-            // Only the final attempt's loss decides; earlier ones rerun the hook on a fresh snapshot.
-            if ((loss === "caller" || loss === "ambiguous") && !final) return undefined
+            // Only the last attempt's loss decides; earlier ones rerun the hook on a fresh snapshot.
+            // The last is the final one, or the first the remaining budget couldn't follow
+            // with a backoff and another hook while keeping enough to send the deferral.
+            const last = final || !(yield* affordsRetry)
+            if ((loss === "caller" || loss === "ambiguous") && !last) return undefined
             if (loss !== "caller") {
               const [latest] = yield* snapshot("Claim", id, e.Execution.get(key))
               if (latest?.revision !== h.revision) return undefined
@@ -1108,8 +1129,6 @@ export function execution(storage: Storage, hook?: HookInternals) {
       release.kind === "yield"
         ? undefined
         : { failed: release.kind === "block" || release.failed, data: release.data }
-    const lastEnd: Ending =
-      release.kind === "yield" ? release.ending : block ? "blocked" : "suspended"
     const name = block ? "Block" : suspended ? "Park" : "Yield"
     return operation(
       name,
@@ -1124,6 +1143,10 @@ export function execution(storage: Storage, hook?: HookInternals) {
             h.cancel === "none" &&
             h.pending !== "explicit" &&
             (h.pending !== "automatic" || suspended.failed)
+          // A block is recorded only when it parks; one requeued on a pending request is a
+          // suspension like any other (design #302 §4).
+          const lastEnd: Ending =
+            release.kind === "yield" ? release.ending : block && park ? "blocked" : "suspended"
           const next = storage.ticket("run", owner.key, now, {
             revision: h.handlerRevision,
             readyReason: h.pending === "none" ? "handoff" : "wake",

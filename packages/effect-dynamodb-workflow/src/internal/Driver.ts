@@ -78,16 +78,27 @@ const bounded = (value: number | undefined, defaultValue: number, max: number, s
       ? Effect.succeed(Math.min(value, max))
       : Effect.fail(new WorkflowConfigError({ operation: "Sweep", setting }))
 
+/** What is left of the caller's budget and the driver's own cap, the cap movable later. */
+export type TimeBudget = (() => number) & {
+  /** Starts the driver's own cap `ms` later; the caller's budget still binds. */
+  readonly extend: (ms: number) => void
+}
+
 function timeBudget(options: DriveOptions, fallback: number) {
   return Clock.clockWith((clock) =>
-    Effect.sync(() => {
-      const start = clock.monotonicTimeNanosUnsafe()
-      return () => {
+    Effect.sync((): TimeBudget => {
+      let start = clock.monotonicTimeNanosUnsafe()
+      const remaining = () => {
         const caller = options.remainingMillis?.() ?? Infinity
         return Number.isNaN(caller)
           ? 0
           : Math.min(fallback - elapsedMs(start, clock.monotonicTimeNanosUnsafe()), caller)
       }
+      return Object.assign(remaining, {
+        extend: (ms: number) => {
+          if (ms > 0) start += BigInt(Math.round(ms * 1_000_000))
+        },
+      })
     }),
   )
 }
@@ -117,6 +128,22 @@ function within<A>(
     Effect.timeoutOption(remaining),
     Effect.flatMap((answer) => (Option.isSome(answer) ? Effect.succeed(answer.value) : deadline)),
   )
+}
+
+/** As `within`, for a budget that can move later while the effect runs. */
+function withinMoving<A>(
+  name: string,
+  target: string,
+  remaining: () => number,
+  effect: Effect.Effect<A, DriverError>,
+) {
+  const deadline = deadlineFor(name, target)
+  const expiry: Effect.Effect<never, DriverError> = Effect.suspend(() => {
+    const left = remaining()
+    return left <= 0 ? deadline : Effect.sleep(left).pipe(Effect.andThen(expiry))
+  })
+  if (remaining() <= 0) return deadline
+  return Effect.raceFirst(effect, expiry)
 }
 
 const driverContext = (context: Context.Context<never>) =>
@@ -320,12 +347,21 @@ export const driver = Effect.fnUntraced(function* (
       if (remainingMillis() <= settings.handoffReserveMs) return yield* outOfTime()
       yield* observeMillis("DueAge", now - ticket.due, ticket.kind)
       if (ticket.kind === "run")
-        return yield* within(
-          "Activate",
-          target(key),
-          remainingMillis(),
-          supervisor.activate(key, ticket, { remainingMillis }),
-        )
+        // With a hook, the body's slice starts at the claim's commit, and so does the drive's
+        // own cap: activate moves it by the time the claim took (design #302 §9, D22).
+        return yield* settings.activation
+          ? withinMoving(
+              "Activate",
+              target(key),
+              remainingMillis,
+              supervisor.activate(key, ticket, { remainingMillis, extend: remainingMillis.extend }),
+            )
+          : within(
+              "Activate",
+              target(key),
+              remainingMillis(),
+              supervisor.activate(key, ticket, { remainingMillis }),
+            )
       const advance = Effect.gen(function* () {
         switch (ticket.kind) {
           case "clock": {

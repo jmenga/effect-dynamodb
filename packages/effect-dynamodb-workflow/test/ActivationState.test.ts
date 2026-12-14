@@ -490,6 +490,36 @@ it.effect(
   },
 )
 
+it.effect("a block that requeues under a pending cancellation doesn't record blocked", () => {
+  const env = memory({ ...config, ...routes })
+  const live = Flow.toLayer(() => Effect.sync(() => "x".repeat(420_000))).pipe(
+    Layer.provideMerge(env.backend),
+  )
+  const sizeError = new DynamoValidationError({
+    operation: "TransactWriteItems",
+    cause: Object.assign(new Error("Item size has exceeded the maximum allowed size"), {
+      name: "ValidationException",
+    }),
+  })
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Flow.execute({ id: "block-cancel" }, { discard: true })
+    yield* Flow.interrupt(id)
+    env.faults.beforeWrite = (items) =>
+      items.some((item) => entity(item) === "Wf1RunResult" && item.kind?.S === "complete")
+        ? Effect.fail(sizeError)
+        : Effect.void
+    yield* driver.drive(env.ticket("run", id)).pipe(Effect.exit)
+    // Nothing parked it, so no one has to resume it: the cancellation requeued it.
+    expect(env.run(id).state?.S).toBe("ready")
+    expect(env.run(id).failedPark?.BOOL).toBe(false)
+    expect(lineage(env.run(id))).toMatchObject({
+      lastOwner: lastClaim(env, id).owner?.S,
+      lastEnd: "suspended",
+    })
+  }).pipe(Effect.provide(live, { local: true }))
+})
+
 it.effect(
   "a renewal writes the marker, and an owner death counts with the marker as last renewed",
   () => {
