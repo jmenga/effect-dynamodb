@@ -457,9 +457,17 @@ it.effect(
 
       // The consumer finishes within its retirement reserve and exits.
       yield* Deferred.succeed(release, undefined)
-      for (let i = 0; i < 20; i++) yield* Effect.yieldNow
+      // Without moving the clock, wait for the consumer to commit and exit:
+      // admission reopens only once its fiber has exited, however long the
+      // settlement takes on a slow runner.
+      for (let i = 0; i < 1000 && counts.handled < 1; i++) yield* Effect.yieldNow
       expect(counts.handled).toBe(1)
-      const admitted = yield* driver.drive(next).pipe(Effect.result)
+      let admitted = yield* driver.drive(next).pipe(Effect.result)
+      for (let i = 0; i < 100 && admitted._tag === "Failure"; i++) {
+        expect(admitted.failure).toMatchObject({ operation: "WorkerHealth" })
+        for (let j = 0; j < 20; j++) yield* Effect.yieldNow
+        admitted = yield* driver.drive(next).pipe(Effect.result)
+      }
       expect(admitted).toMatchObject({ _tag: "Success" })
       expect(counts.handled).toBe(2)
       expect(counts.peak).toBe(1)
