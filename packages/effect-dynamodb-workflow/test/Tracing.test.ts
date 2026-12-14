@@ -61,8 +61,16 @@ it.effect("links admission and the clock wake while keeping replay beneath the d
     const driver = yield* WorkflowDriver
     const id = yield* admit().pipe(Effect.withSpan("Submit", { sampled: false }))
     const origin = traces.latest("TracedTask.execute")
+    expect(env.run(id).originTrace?.M).toMatchObject({
+      traceId: { S: origin.traceId },
+      spanId: { S: origin.spanId },
+      sampled: { BOOL: false },
+    })
+    expect(origin.traceId).not.toBe("noop")
+    expect(origin.spanId).not.toBe("noop")
     // Joining under a different span leaves the successful admission's context in place.
     expect(yield* admit()).toBe(id)
+    yield* TestClock.adjust(23)
     const sweep = yield* driver
       .sweep({ maxPages: 40 })
       .pipe(Effect.withSpan("First sweep"), Effect.provide(capacity, { local: true }))
@@ -70,7 +78,7 @@ it.effect("links admission and the clock wake while keeping replay beneath the d
     const first = traces.latest("Workflow.Activate")
     const digest = yield* digestTarget(target({ workflowName: Task._tag, executionId: id }))
     expect(recordedSpan(first)).toMatchObject({
-      sampled: true,
+      sampled: false,
       parent: spanContext(traces.latest("First sweep")),
       links: [link("origin", origin)],
     })
@@ -80,6 +88,7 @@ it.effect("links admission and the clock wake while keeping replay beneath the d
       "workflow.revision": "1",
       "workflow.reason": "run",
       "workflow.epoch": 1,
+      "workflow.delay_ms": 23,
     })
     expect(first.traceId).not.toBe(origin.traceId)
     expect(origin.sampled).toBe(false)
@@ -94,15 +103,25 @@ it.effect("links admission and the clock wake while keeping replay beneath the d
       const span = traces.latest(name)
       expect(span, name).toBeDefined()
       expect(descendsFrom(span, first), name).toBe(true)
+      expect(span.sampled, name).toBe(false)
+    }
+    for (const span of traces.spans.filter((span) => descendsFrom(span, first))) {
+      expect(span.sampled, span.name).toBe(false)
     }
     yield* TestClock.adjust(50)
     expect(yield* driver.drive(env.ticket("clock", id))).toBe("advanced")
+    yield* TestClock.adjust(37)
     expect(yield* driver.drive(env.ticket("run", id)).pipe(Effect.withSpan("Second sweep"))).toBe(
       "advanced",
     )
     const second = recordedSpan(traces.latest("Workflow.Activate"))
+    expect(second.sampled).toBe(true)
     expect(second.parent).toEqual(spanContext(traces.latest("Second sweep")))
-    expect(second.attributes).toMatchObject({ "workflow.reason": "wake", "workflow.epoch": 2 })
+    expect(second.attributes).toMatchObject({
+      "workflow.reason": "wake",
+      "workflow.epoch": 2,
+      "workflow.delay_ms": 37,
+    })
     expect(second.links).toEqual([
       link("origin", origin),
       link("previous", first),
@@ -115,7 +134,7 @@ it.effect("links admission and the clock wake while keeping replay beneath the d
 })
 
 it.effect("chains a deadline handoff and a takeover under separate driver spans", () => {
-  const env = memory(settings)
+  const env = memory({ ...settings, skewMs: 10 })
   const traces = recordingTracer()
   const firstStarted = Deferred.makeUnsafe<void>()
   const secondStarted = Deferred.makeUnsafe<void>()
@@ -130,7 +149,7 @@ it.effect("chains a deadline handoff and a takeover under separate driver spans"
   ).pipe(Layer.provideMerge(env.backend))
   return Effect.gen(function* () {
     const driver = yield* WorkflowDriver
-    const id = yield* admit()
+    const id = yield* admit().pipe(Effect.withSpan("Submit", { sampled: false }))
     const origin = traces.latest("TracedTask.execute")
     const drive = (name: string) => driver.drive(env.ticket("run", id)).pipe(Effect.withSpan(name))
     const firstDriver = yield* drive("Deadline").pipe(Effect.forkScoped)
@@ -139,22 +158,26 @@ it.effect("chains a deadline handoff and a takeover under separate driver spans"
     yield* TestClock.adjust(config.activationSliceMs - config.handoffReserveMs)
     expect(yield* Fiber.join(firstDriver)).toBe("yielded")
 
+    yield* TestClock.adjust(19)
     const secondDriver = yield* drive("Handoff").pipe(Effect.forkScoped)
     yield* Deferred.await(secondStarted)
     const second = traces.latest("Workflow.Activate")
     expect(recordedSpan(second)).toMatchObject({
-      attributes: { "workflow.reason": "handoff", "workflow.epoch": 2 },
+      attributes: { "workflow.reason": "handoff", "workflow.epoch": 2, "workflow.delay_ms": 19 },
       parent: spanContext(traces.latest("Handoff")),
       links: [link("origin", origin), link("previous", first)],
     })
     yield* Fiber.interrupt(secondDriver)
     expect(env.run(id).state?.S).toBe("running")
-    yield* TestClock.adjust(config.leaseMs)
+    yield* Task.resume(id).pipe(Effect.withSpan("Operator"))
+    const pending = traces.latest("Workflow.Resume")
+    yield* TestClock.adjust(config.leaseMs + 10 + 31)
     expect(yield* drive("Recovery")).toBe("advanced")
     expect(recordedSpan(traces.latest("Workflow.Activate"))).toMatchObject({
-      attributes: { "workflow.reason": "takeover", "workflow.epoch": 3 },
+      attributes: { "workflow.reason": "takeover", "workflow.epoch": 3, "workflow.delay_ms": 31 },
       parent: spanContext(traces.latest("Recovery")),
-      links: [link("origin", origin), link("previous", second)],
+      sampled: false,
+      links: [link("origin", origin), link("previous", second), link("signal", pending)],
     })
   }).pipe(
     Effect.scoped,
@@ -176,7 +199,7 @@ it.effect(
       .pipe(Layer.provideMerge(env.backend))
     return Effect.gen(function* () {
       const driver = yield* WorkflowDriver
-      const id = yield* admit()
+      const id = yield* admit().pipe(Effect.withSpan("Submit", { sampled: false }))
       yield* driver.drive(env.ticket("run", id))
       const first = traces.latest("Workflow.Activate")
       expect(env.run(id).failedPark?.BOOL).toBe(true)
@@ -186,8 +209,10 @@ it.effect(
       yield* Task.resume(id).pipe(Effect.withSpan("Operator"))
       const signal = traces.latest("Workflow.Resume")
       expect(descendsFrom(signal, traces.latest("Operator"))).toBe(true)
-      yield* driver.drive(env.ticket("run", id))
+      yield* driver.drive(env.ticket("run", id)).pipe(Effect.withSpan("Driver", { sampled: false }))
       expect(recordedSpan(traces.latest("Workflow.Activate"))).toMatchObject({
+        sampled: true,
+        parent: spanContext(traces.latest("Driver")),
         attributes: { "workflow.reason": "wake", "workflow.epoch": 2 },
         links: [
           link("origin", traces.latest("TracedTask.execute")),
@@ -270,6 +295,7 @@ it.effect.each(["ready", "parked", "unsafe"] as const)(
       const driver = yield* WorkflowDriver
       const id = yield* admit()
       const origin = traces.latest("TracedTask.execute")
+      yield* TestClock.adjust(11)
       if (mode !== "ready") yield* driver.drive(env.ticket("run", id))
       const previous = mode === "ready" ? undefined : traces.latest("Workflow.Activate")
       const interrupt =
@@ -281,6 +307,7 @@ it.effect.each(["ready", "parked", "unsafe"] as const)(
         mode === "unsafe" ? "Workflow.HardInterrupt" : "Workflow.Interrupt",
       )
       expect(descendsFrom(signal, traces.latest("Cancel request"))).toBe(true)
+      yield* TestClock.adjust(17)
       const ticket = env.ticket(mode === "unsafe" ? "settle" : "run", id)
       expect(
         yield* driver
@@ -290,7 +317,11 @@ it.effect.each(["ready", "parked", "unsafe"] as const)(
       const cleanup = traces.latest("Workflow.Activate")
       expect(recordedSpan(cleanup)).toMatchObject({
         parent: spanContext(traces.latest("Cleanup driver")),
-        attributes: { "workflow.reason": "cleanup", "workflow.epoch": mode === "ready" ? 1 : 2 },
+        attributes: {
+          "workflow.reason": "cleanup",
+          "workflow.epoch": mode === "ready" ? 1 : 2,
+          "workflow.delay_ms": mode === "ready" ? 28 : 17,
+        },
         links: [
           link("origin", origin),
           ...(previous ? [link("previous", previous)] : []),
@@ -318,16 +349,23 @@ it.effect.each([true, false])(
     ).pipe(Layer.provideMerge(env.backend))
     return Effect.gen(function* () {
       const driver = yield* WorkflowDriver
-      const parentId = yield* admit()
+      const parentId = yield* admit().pipe(Effect.withSpan("Submit", { sampled: false }))
       const origin = traces.latest("TracedTask.execute")
       expect(yield* driver.drive(env.ticket("run", parentId))).toBe("advanced")
       const parent = traces.latest("Workflow.Activate")
+      expect(parent.sampled).toBe(false)
       expect(env.run(parentId).state?.S).toBe("parked")
       const childId = yield* Child.executionId({ id: "private input" })
       expect(env.run(childId).originTrace?.M?.spanId?.S).toBe(enabled ? parent.spanId : undefined)
-      expect(yield* driver.drive(env.ticket("run", childId))).toBe("advanced")
+      expect(
+        yield* driver.drive(env.ticket("run", childId)).pipe(Effect.withSpan("Child driver")),
+      ).toBe("advanced")
       const child = traces.latest("Workflow.Activate")
-      expect(recordedSpan(child).links).toEqual(enabled ? [link("origin", parent)] : [])
+      expect(recordedSpan(child)).toMatchObject({
+        parent: spanContext(traces.latest("Child driver")),
+        sampled: !enabled,
+        links: enabled ? [link("origin", parent)] : [],
+      })
       expect(
         yield* driver.drive(env.ticket("in", childId)).pipe(Effect.withSpan("Delivery driver")),
       ).toBe("advanced")
@@ -419,11 +457,26 @@ it.effect(
       expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
       const first = traces.latest("Workflow.Activate")
       expect(first.links).toEqual([])
-      yield* callback(id).pipe(Effect.withTracerEnabled(false))
-      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
-      expect(recordedSpan(traces.latest("Workflow.Activate")).links).toEqual([
-        link("previous", first),
-      ])
+      yield* callback(id).pipe(Effect.withSpan("Callback"))
+      const signal = traces.latest("Workflow.CompleteDeferred")
+      const drive = (executionId: string) =>
+        driver
+          .drive(env.ticket("run", executionId))
+          .pipe(Effect.withSpan("Driver", { sampled: false }))
+      expect(yield* drive(id)).toBe("advanced")
+      expect(recordedSpan(traces.latest("Workflow.Activate"))).toMatchObject({
+        sampled: false,
+        parent: spanContext(traces.latest("Driver")),
+        links: [link("previous", first), link("signal", signal)],
+      })
+      const sampledId = yield* Task.execute({ id: "sampled order" }, { discard: true }).pipe(
+        Effect.withSpan("Submit", { sampled: true }),
+      )
+      expect(yield* drive(sampledId)).toBe("advanced")
+      expect(recordedSpan(traces.latest("Workflow.Activate"))).toMatchObject({
+        sampled: true,
+        parent: spanContext(traces.latest("Driver")),
+      })
     }).pipe(
       Effect.provide(live, { local: true }),
       Effect.provideService(Tracer.Tracer, traces.tracer),

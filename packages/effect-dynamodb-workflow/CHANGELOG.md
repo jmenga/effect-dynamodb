@@ -4,7 +4,7 @@
 
 ### Minor Changes
 
-- [`4cf8134`](https://github.com/jmenga/effect-dynamodb/commit/4cf81348934d419bbba7e684956bbe8fd491f4f2) Thanks [@mixja](https://github.com/mixja)! - Follow a durable workflow across callers, callbacks, driver invocations, and process restarts. Each activation stays in its driver's trace and links to the workflow's admission, previous activation, and wake signal when available. Trace context is saved in the existing DynamoDB transactions, so tracing adds no database requests.
+- [`4cf8134`](https://github.com/jmenga/effect-dynamodb/commit/4cf81348934d419bbba7e684956bbe8fd491f4f2) Thanks [@mixja](https://github.com/mixja)! - Each workflow activation stays in its driver's trace and links to the workflow's admission, previous activation, and wake signal when available. Activations and their descendants use the stored admission sampling decision, with a sampled wake signal enabling sampling for that activation. Executions without a stored origin follow the driver. Child workflows inherit the parent activation's decision at admission. `workflow.delay_ms` reports the time between the work becoming due and the activation starting, using the ticket or the prior lease expiry plus skew. Tracing uses the existing DynamoDB requests.
 
 ## 1.49.0
 

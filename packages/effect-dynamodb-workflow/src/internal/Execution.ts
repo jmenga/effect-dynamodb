@@ -531,7 +531,8 @@ export function execution(storage: Storage) {
         h,
         epoch,
         reason,
-        h.pendingTrace ?? current.signalTrace,
+        current,
+        expired === undefined ? current.due : h.leaseUntil! + settings.skewMs,
       ).pipe(Effect.provideService(Scope.Scope, activationScope))
       return yield* operationSpan(
         "Claim",
@@ -897,7 +898,8 @@ export function execution(storage: Storage) {
             h,
             h.epoch,
             "cleanup",
-            current.signalTrace,
+            current,
+            current.due,
           )
           return yield* operationSpan(name, digest, publish(traceContextOf(span))).pipe(
             Effect.withParentSpan(span, { captureStackTrace: false }),

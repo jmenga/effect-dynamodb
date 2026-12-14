@@ -47,10 +47,10 @@ Workflow handlers and their codecs use application services from their revision'
 
 ```typescript region="workflow" example="guide-workflow.ts"
 const Import = Workflow.make("Import", {
-  payload: { key: Schema.String },
+  payload: { orderId: Schema.String, key: Schema.String, submittedAt: Schema.Number },
   success: Schema.String,
   error: Schema.String,
-  idempotencyKey: ({ key }) => key,
+  idempotencyKey: ({ orderId }) => orderId,
 })
 const Approval = DurableDeferred.make("approved", { success: Schema.Boolean })
 const Index = DurableQueue.make({
@@ -66,8 +66,9 @@ After a crash, the engine starts the pinned handler from the beginning and repla
 Scheduled activity retry and positive durable sleeps persist deadlines. Replaying a completed activity skips its call. Keep names unique within their durable key spaces and reserve `Activity.retry/`, `DurableClock/`, and `DurableQueue/` for Effect's generated names.
 
 ```typescript region="handler" example="guide-workflow.ts"
-const runImport = ({ key }: { readonly key: string }) =>
+const runImport = ({ orderId, key, submittedAt }: typeof Import.payloadSchema.Type) =>
   Effect.gen(function* () {
+    yield* Workflow.addFinalizer((exit) => recordCompletion(submittedAt, exit))
     const approved = yield* DurableDeferred.await(Approval)
     if (!approved) return "rejected"
 
@@ -84,7 +85,7 @@ const runImport = ({ key }: { readonly key: string }) =>
     yield* DurableClock.sleep({ name: "before-index", duration: "20 millis" })
     const indexed = yield* DurableQueue.process(Index, { key })
     return `${result} (${indexed})`
-  })
+  }).pipe(Effect.annotateSpans("app.order_id", orderId))
 
 const handlers = Layer.merge(
   Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("1")),
@@ -101,9 +102,10 @@ const live = (tableName: string, database = client) =>
 Use discard mode to submit and return the execution ID immediately after admission. Pass a deferred token to the application that will complete the callback. Tokens are unsigned, deterministic routing identifiers that a caller can construct. Treat them as public identifiers and authorize the exact workflow, execution, and deferred tuple for an authenticated caller. For delegated callbacks, wrap the token in an application-signed, expiring, audience-bound envelope and verify the signature, expiration, audience, and authorized tuple before completing it. Apply the matching deferred codec. The first eligible completion wins, including callbacks received before Start.
 
 ```typescript region="admission" example="guide-workflow.ts"
-const submit = (key: string) =>
+const submit = (orderId: string, key: string) =>
   Effect.gen(function* () {
-    const executionId = yield* Import.execute({ key }, { discard: true })
+    const submittedAt = yield* Clock.currentTimeMillis
+    const executionId = yield* Import.execute({ orderId, key, submittedAt }, { discard: true })
     const token = DurableDeferred.tokenFromExecutionId(Approval, {
       workflow: Import,
       executionId,
@@ -413,14 +415,11 @@ The `effect_dynamodb.workflow.open_pins` histogram samples an execution's durabl
 
 ### Trace export
 
-Each `Workflow.Activate` span is a child of the current driver span. Replay, activities, and engine operations appear beneath it. The activation records `workflow.name`, the hashed `workflow.target`, the handler's `workflow.revision`, the owner `workflow.epoch`, and `workflow.reason` (`run`, `wake`, `takeover`, `handoff`, or `cleanup`). Follow the links labeled by `workflow.link` to the admission span (`origin`), the preceding activation (`previous`), or the wake signal (`signal`). A child workflow's origin is its parent's activation. The driver trace determines sampling.
+Each `Workflow.Activate` span is a child of the current driver span. Replay, activities, and engine operations appear beneath it. The activation records `workflow.name`, the hashed `workflow.target`, the handler's `workflow.revision`, the owner `workflow.epoch`, and `workflow.reason` (`run`, `wake`, `takeover`, `handoff`, or `cleanup`). The `workflow.delay_ms` attribute measures how long the claimed work was due when the activation started. It uses the ticket's due time for ready work and hard-stop settlement, and the previous lease expiry plus skew for takeover. Follow the links labeled by `workflow.link` to the admission span (`origin`), the preceding activation (`previous`), or the wake signal (`signal`).
 
 The example submits the import, lets a scheduled worker park it, then approves it from a separate runtime. The next sweep shows an activation linked to `Import.execute`, the activation that parked, and the callback's `Workflow.CompleteDeferred` span.
 
 ```typescript region="trace-activations" example="guide-workflow.ts"
-const tracedSubmit = (key: string) => submit(key).pipe(Effect.withSpan("Import request"))
-const tracedApprove = (token: DurableDeferred.Token) =>
-  approve(token).pipe(Effect.withSpan("Approval callback"))
 const tracedSweep = (context: Deadline) =>
   Lambda.scheduled({}, context, { maxPages: 40, maxClaims: 32 }).pipe(
     Effect.withSpan("Scheduled workflow sweep"),
@@ -459,6 +458,97 @@ const redactedTraceJson = Layer.effect(
 export const redactedWorkflowTracing = (url: string, serviceName: string) =>
   OtlpTracer.layer({ url, resource: { serviceName } }).pipe(Layer.provide(redactedTraceJson))
 ```
+
+### Tracing an order end to end
+
+Store a non-sensitive application order ID and `submittedAt` in the workflow payload. Use `Effect.annotateSpans` on the workflow body and around each call that starts or signals it. Put the annotation outside the request span so it applies to every span created within the request. Apply the same annotation in child handlers and queue consumers that have the order ID. Backend spans opened before the payload is loaded, including `Workflow.Activate`, can be found by navigating from a tagged span or searching for `workflow.target`.
+
+```typescript region="trace-order-calls" example="guide-workflow.ts"
+const tracedSubmit = (orderId: string, key: string) =>
+  submit(orderId, key).pipe(
+    Effect.withSpan("Import request"),
+    Effect.annotateSpans("app.order_id", orderId),
+  )
+const tracedApprove = (orderId: string, token: DurableDeferred.Token) =>
+  approve(token).pipe(
+    Effect.withSpan("Approval callback"),
+    Effect.annotateSpans("app.order_id", orderId),
+  )
+export const tracedResume = (orderId: string, executionId: string) =>
+  Import.resume(executionId).pipe(
+    Effect.withSpan("Operator resume", { sampled: true }),
+    Effect.annotateSpans("app.order_id", orderId),
+  )
+```
+
+Record the elapsed time from `submittedAt` in a completion activity. It annotates its span with the duration and outcome and updates a histogram labeled by outcome. Keep order IDs out of metric labels.
+
+```typescript region="trace-completion" example="guide-workflow.ts"
+const completionTime = Metric.histogram("import.completion_ms", {
+  boundaries: [100, 500, 1_000, 5_000, 30_000, 120_000, 600_000],
+})
+
+const recordCompletion = (submittedAt: number, exit: Exit.Exit<unknown, unknown>) =>
+  Activity.make({
+    name: "record-completion",
+    execute: Effect.gen(function* () {
+      const elapsed = Math.max(0, (yield* Clock.currentTimeMillis) - submittedAt)
+      const outcome = Exit.match(exit, {
+        onSuccess: (value) => (value === "rejected" ? "rejected" : "succeeded"),
+        onFailure: (cause) => (Cause.hasInterruptsOnly(cause) ? "interrupted" : "failed"),
+      })
+      yield* Effect.annotateCurrentSpan({
+        "app.completion_ms": elapsed,
+        "app.outcome": outcome,
+      })
+      yield* Metric.update(Metric.withAttributes(completionTime, { outcome }), elapsed)
+    }).pipe(Effect.uninterruptible),
+  })
+```
+
+The handler shown earlier registers the completion activity with `Workflow.addFinalizer` before its first branch or wait. The workflow finalizer calls it on every terminal handler path, including approval, rejection, failure, and cooperative interruption. An ordinary wait leaves the finalizer for a later activation. Hard-stop settlement bypasses the handler. Count hard stops from terminal state if they belong in the same report.
+
+Replay uses the recorded activity exit and skips the histogram update. A worker can die after updating the histogram and before recording that exit. The next worker then runs the activity again, and the histogram counts that completion twice. For a latency histogram that is usually acceptable. For exact counts, write one completion record per order with a conditional put keyed by `Activity.idempotencyKey`, and derive the counts from those records.
+
+Set the `OtlpTracer` sampler ratio on the runtime that admits workflows. Give driver runtimes a tracer with no sampler, or set `ratio: 1` with `parentBased: false`. A parent-based sampler can veto a sampled activation under an unsampled driver span. An activation uses the stored admission decision, and a child workflow inherits the decision of the parent activation that started it. When no origin was stored, the driver's span supplies the decision.
+
+```typescript region="trace-order-sampling" example="guide-workflow.ts"
+const traceTransport = Layer.merge(OtlpSerialization.layerJson, FetchHttpClient.layer)
+
+export const admissionTracing = (url: string) =>
+  OtlpTracer.layer({
+    url,
+    resource: { serviceName: "import-api" },
+    sampler: { ratio: 0.1 },
+  }).pipe(Layer.provide(traceTransport))
+
+export const driverTracing = (url: string) =>
+  OtlpTracer.layer({
+    url,
+    resource: { serviceName: "import-worker" },
+  }).pipe(Layer.provide(traceTransport))
+```
+
+To switch tracing on for an order with an unsampled origin, resume the parked workflow from a request whose resume span is sampled. Run `tracedResume` with a tracer that keeps that span. The sampled signal makes the activation it wakes sampled. A later activation uses the original admission decision and its own wake signal. Resume schedules replay. Supply the deferred completion separately if the workflow is still waiting for it.
+
+Detect problems with durable state and metrics. Use traces to diagnose them.
+
+| Situation | What to alert on | What the trace shows |
+| --- | --- | --- |
+| Slow or failing activity with retries | Activity latency, retry rate, or exhausted attempts | The activity duration, failed attempts, and scheduled retry wakeups |
+| Business failure with compensation | Failed terminal outcomes or failing compensating activities | The original business failure and the compensating activity spans |
+| Waiting for a person or timer | A missed approval deadline or timer overdue beyond the sweep budget | A park at the deferred or timer, followed by a wake after the signal arrives. Waiting within the deadline is expected. |
+| Engine lag | Rising `SweepStats.oldestDueMs` or the `effect_dynamodb.workflow.milliseconds` histogram with `operation=DueAge` | High `workflow.delay_ms` on the affected activations |
+| Takeover after a crash | A rise in `TakeOver/claimed` workflow events | A `takeover` activation linking to the earlier activation if its span was exported |
+| Handoff chain | Repeated yields or `Activate/replay-only-handoff` events | Consecutive `handoff` activations with cached replay and little or no new activity |
+| Failure suspension, poison work, or revision error | Failure-suspended executions, sweep errors, `SweepTarget/poison`, or `SweepTarget/WorkflowRevisionError` | The failure that parked the order or the driver's attempt to read or claim the work. A ticket or revision rejected before claim has no activation. |
+| Signal never arrived | An unacknowledged callback or a wait past the application's deadline | A parked execution without a corresponding signal or wake. Check the sender and durable state since sampling can also leave gaps. |
+
+1. Start with the alert and note its time window, outcome, and any workflow or ticket digest.
+2. Find the application order ID, workflow name, and execution ID in the order record or request logs.
+3. Poll the execution by ID and check whether it completed, failed, or suspended. A `None` result calls for checking admission, current work, and retention.
+4. Search the trace backend for `app.order_id` or `executionId` if it is exported. Open the latest matching activation and check its reason, epoch, and delay.
+5. Follow `previous` links from that activation back through the run. Open the `origin` and `signal` links to inspect the admission and each wake. Use durable state and logs to bridge missing spans.
 
 ## Run locally
 

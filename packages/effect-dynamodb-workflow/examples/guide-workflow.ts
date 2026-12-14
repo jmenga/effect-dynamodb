@@ -4,7 +4,8 @@
  */
 import { argv } from "node:process"
 import { pathToFileURL } from "node:url"
-import { Config, ConfigProvider, Console, Data, Effect, Layer, ManagedRuntime, Option, Schedule, Schema } from "effect"
+import { Cause, Clock, Config, ConfigProvider, Console, Data, Effect, Exit, Layer, ManagedRuntime, Metric, Option, Schedule, Schema } from "effect"
+import { FetchHttpClient } from "effect/http"
 import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { DynamoClient, Table } from "effect-dynamodb"
@@ -46,10 +47,10 @@ const backend = (tableName: string, database = client) =>
 
 // #region workflow
 const Import = Workflow.make("Import", {
-  payload: { key: Schema.String },
+  payload: { orderId: Schema.String, key: Schema.String, submittedAt: Schema.Number },
   success: Schema.String,
   error: Schema.String,
-  idempotencyKey: ({ key }) => key,
+  idempotencyKey: ({ orderId }) => orderId,
 })
 const Approval = DurableDeferred.make("approved", { success: Schema.Boolean })
 const Index = DurableQueue.make({
@@ -71,9 +72,33 @@ const importFile = (key: string, requestKey: string) =>
   })
 const indexFile = ({ key }: { readonly key: string }) => Effect.succeed(`indexed:${key}`)
 
+// #region trace-completion
+const completionTime = Metric.histogram("import.completion_ms", {
+  boundaries: [100, 500, 1_000, 5_000, 30_000, 120_000, 600_000],
+})
+
+const recordCompletion = (submittedAt: number, exit: Exit.Exit<unknown, unknown>) =>
+  Activity.make({
+    name: "record-completion",
+    execute: Effect.gen(function* () {
+      const elapsed = Math.max(0, (yield* Clock.currentTimeMillis) - submittedAt)
+      const outcome = Exit.match(exit, {
+        onSuccess: (value) => (value === "rejected" ? "rejected" : "succeeded"),
+        onFailure: (cause) => (Cause.hasInterruptsOnly(cause) ? "interrupted" : "failed"),
+      })
+      yield* Effect.annotateCurrentSpan({
+        "app.completion_ms": elapsed,
+        "app.outcome": outcome,
+      })
+      yield* Metric.update(Metric.withAttributes(completionTime, { outcome }), elapsed)
+    }).pipe(Effect.uninterruptible),
+  })
+// #endregion
+
 // #region handler
-const runImport = ({ key }: { readonly key: string }) =>
+const runImport = ({ orderId, key, submittedAt }: typeof Import.payloadSchema.Type) =>
   Effect.gen(function* () {
+    yield* Workflow.addFinalizer((exit) => recordCompletion(submittedAt, exit))
     const approved = yield* DurableDeferred.await(Approval)
     if (!approved) return "rejected"
 
@@ -90,7 +115,7 @@ const runImport = ({ key }: { readonly key: string }) =>
     yield* DurableClock.sleep({ name: "before-index", duration: "20 millis" })
     const indexed = yield* DurableQueue.process(Index, { key })
     return `${result} (${indexed})`
-  })
+  }).pipe(Effect.annotateSpans("app.order_id", orderId))
 
 const handlers = Layer.merge(
   Import.toLayer(runImport).pipe(DynamoWorkflow.forRevision("1")),
@@ -103,9 +128,10 @@ const live = (tableName: string, database = client) =>
 // #endregion
 
 // #region admission
-const submit = (key: string) =>
+const submit = (orderId: string, key: string) =>
   Effect.gen(function* () {
-    const executionId = yield* Import.execute({ key }, { discard: true })
+    const submittedAt = yield* Clock.currentTimeMillis
+    const executionId = yield* Import.execute({ orderId, key, submittedAt }, { discard: true })
     const token = DurableDeferred.tokenFromExecutionId(Approval, {
       workflow: Import,
       executionId,
@@ -186,13 +212,45 @@ const redriveFailedIndexItem = (itemId: string) =>
 // #endregion
 
 // #region trace-activations
-const tracedSubmit = (key: string) => submit(key).pipe(Effect.withSpan("Import request"))
-const tracedApprove = (token: DurableDeferred.Token) =>
-  approve(token).pipe(Effect.withSpan("Approval callback"))
 const tracedSweep = (context: Deadline) =>
   Lambda.scheduled({}, context, { maxPages: 40, maxClaims: 32 }).pipe(
     Effect.withSpan("Scheduled workflow sweep"),
   )
+// #endregion
+
+// #region trace-order-calls
+const tracedSubmit = (orderId: string, key: string) =>
+  submit(orderId, key).pipe(
+    Effect.withSpan("Import request"),
+    Effect.annotateSpans("app.order_id", orderId),
+  )
+const tracedApprove = (orderId: string, token: DurableDeferred.Token) =>
+  approve(token).pipe(
+    Effect.withSpan("Approval callback"),
+    Effect.annotateSpans("app.order_id", orderId),
+  )
+export const tracedResume = (orderId: string, executionId: string) =>
+  Import.resume(executionId).pipe(
+    Effect.withSpan("Operator resume", { sampled: true }),
+    Effect.annotateSpans("app.order_id", orderId),
+  )
+// #endregion
+
+// #region trace-order-sampling
+const traceTransport = Layer.merge(OtlpSerialization.layerJson, FetchHttpClient.layer)
+
+export const admissionTracing = (url: string) =>
+  OtlpTracer.layer({
+    url,
+    resource: { serviceName: "import-api" },
+    sampler: { ratio: 0.1 },
+  }).pipe(Layer.provide(traceTransport))
+
+export const driverTracing = (url: string) =>
+  OtlpTracer.layer({
+    url,
+    resource: { serviceName: "import-worker" },
+  }).pipe(Layer.provide(traceTransport))
 // #endregion
 
 // #region trace-redaction
@@ -252,7 +310,8 @@ async function walkthrough() {
   try {
     const db = await provisioning.runPromise(provision(tableName))
     try {
-      const { executionId, token } = await withRuntime(tracedSubmit("report.csv"))
+      const orderId = "order-123"
+      const { executionId, token } = await withRuntime(tracedSubmit(orderId, "report.csv"))
       let approved = false
       for (let pass = 0; pass < 20; pass++) {
         // #region cold-sweep
@@ -264,12 +323,15 @@ async function walkthrough() {
         ).finally(() => worker.dispose())
         // #endregion
         if (!approved && result._tag === "Some" && result.value._tag === "Suspended") {
-          await withRuntime(tracedApprove(token))
+          await withRuntime(tracedApprove(orderId, token))
           approved = true
         }
         if (result._tag === "Some" && result.value._tag === "Complete") {
           const value = await Effect.runPromise(result.value.exit)
-          if (value !== "imported:report.csv (indexed:report.csv)") {
+          const recorded = await Effect.runPromise(
+            Metric.value(Metric.withAttributes(completionTime, { outcome: "succeeded" })),
+          )
+          if (value !== "imported:report.csv (indexed:report.csv)" || recorded.count !== 1) {
             throw new ExampleTimeout()
           }
           await Effect.runPromise(Console.log(value))
