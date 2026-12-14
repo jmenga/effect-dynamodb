@@ -107,8 +107,11 @@ export const settings = Effect.fnUntraced(function* (options: Options, external 
     }
     routes.set(name, { current: route.current, supported: [...route.supported] })
   }
+  // The least body time for a deadline handoff to count as a timed yield (#302 §9).
+  const minBodyMs = Math.min(1000, Math.floor((activationSliceMs - handoffReserveMs) / 4))
   return {
     routes,
+    minBodyMs,
     leaseMs,
     renewMs,
     skewMs,

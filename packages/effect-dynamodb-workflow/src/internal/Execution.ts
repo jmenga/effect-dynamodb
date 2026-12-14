@@ -1,4 +1,4 @@
-import { Effect, Exit, Option, type Schema, Scope } from "effect"
+import { Clock, Effect, Exit, Option, type Schema, Scope } from "effect"
 import { Expression, Transaction } from "effect-dynamodb"
 import {
   type DriverError,
@@ -8,6 +8,7 @@ import {
 } from "../Errors.js"
 import type { Disposition } from "../WorkflowDriver.js"
 import type { ActiveHeader, Header, Ticket, TraceContext } from "./Definitions.js"
+import { claimedFields, type Ending, type Lineage, lineageOf } from "./Predecessor.js"
 import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
 import { claimCheck, claimUseMargin, currentClaim, currentClaimGuard } from "./QueueClaim.js"
 import {
@@ -46,7 +47,17 @@ export type Claim = {
   readonly recovery: Ticket
   readonly revision: string
   readonly trace: TraceContext | undefined
+  /** The predecessor, marker and counts derived from the image this claim replaced (#302). */
+  readonly lineage: Lineage
+  /** Monotonic time sampled right after the claim committed: where body time starts (#302 §9). */
+  readonly committed: bigint
 }
+
+/** How an owner releases its activation, and the ending the next claim reads (#302 §4). */
+export type Release =
+  | { readonly kind: "yield"; readonly ending: Extract<Ending, "timedYield" | "interrupt"> }
+  | { readonly kind: "suspend"; readonly failed: boolean; readonly data: Schema.Json }
+  | { readonly kind: "block"; readonly data: Schema.Json }
 
 export function execution(storage: Storage) {
   const { entities: e, settings, snapshot, commit } = storage
@@ -241,6 +252,7 @@ export function execution(storage: Storage) {
                 e.ChildOf.create({ ...link.outbound, linkId }),
               ],
               {
+                progress: source,
                 reconciled: snapshot(
                   name,
                   target(key),
@@ -291,6 +303,7 @@ export function execution(storage: Storage) {
             ],
             {
               payload: { entity: "Invocation", field: "payload", value: prepared.payload },
+              progress: source,
               reconciled: snapshot(
                 name,
                 target(key),
@@ -363,7 +376,7 @@ export function execution(storage: Storage) {
               name,
               target(key),
               [...claim, storage.scheck(source, margin, true), ...record],
-              recorded ? { reconciled: recorded } : undefined,
+              recorded ? { reconciled: recorded, progress: source } : undefined,
             )
             return saved ? (true as const) : undefined
           })
@@ -424,6 +437,7 @@ export function execution(storage: Storage) {
               {
                 resultGuard:
                   h.state === "parked" ? { header: h, expected: "suspended" } : undefined,
+                progress: receipt ? source : undefined,
                 reconciled:
                   recorded ??
                   readRun(name, key).pipe(
@@ -452,6 +466,7 @@ export function execution(storage: Storage) {
           if (
             !(yield* commit(name, target(key), [...extra, ...plan.actions], {
               resultGuard: plan.resultGuard,
+              progress: receipt ? source : undefined,
               reconciled:
                 recorded ??
                 readRun(name, key).pipe(
@@ -506,6 +521,7 @@ export function execution(storage: Storage) {
       const expired = h.state === "running" ? now - settings.skewMs : undefined
       if (expired !== undefined && h.leaseUntil! > expired) return Option.none()
       yield* registered(h.handlerRevision)
+      const lineage = yield* lineageOf(h)
       const epoch = yield* checkedInt(h.epoch + 1, "epoch")
       const leaseUntil = yield* checkedInt(now + settings.leaseMs, "leaseUntil")
       const due = yield* checkedInt(leaseUntil + settings.skewMs, "recoveryDue")
@@ -517,6 +533,7 @@ export function execution(storage: Storage) {
         open: true,
         safeUntil: leaseUntil - settings.skewMs,
         clockAnchor: sampled,
+        journal: { claim: lineage.journal, count: 0 },
       }
       const recovery = storage.ticket("run", key, due, { revision: h.handlerRevision })
       const reason =
@@ -550,6 +567,7 @@ export function execution(storage: Storage) {
             pendingTrace: undefined,
             failedPark: false,
             activationTrace: trace,
+            ...claimedFields(lineage),
           } as const
           yield* requireBudget
           const committed = yield* commit(
@@ -581,11 +599,19 @@ export function execution(storage: Storage) {
             },
           )
           if (!committed) return undefined
+          const committedAt = yield* Clock.monotonicTimeNanos
           yield* confirmOwner(owner, "Claim")
           if (expired !== undefined) yield* signalMetrics("TakeOver", "claimed")
           return Option.some({
             span,
-            claim: { owner, recovery, revision: h.handlerRevision, trace },
+            claim: {
+              owner,
+              recovery,
+              revision: h.handlerRevision,
+              trace,
+              lineage,
+              committed: committedAt,
+            },
           })
         }).pipe(Effect.catchTag("WorkflowOwnershipLost", () => Effect.succeed(Option.none()))),
       ).pipe(
@@ -669,12 +695,14 @@ export function execution(storage: Storage) {
       ),
     )
 
-  const pause = (
-    owner: Owner,
-    recovery: Ticket,
-    suspended?: { readonly failed: boolean; readonly data: Schema.Json },
-    block = false,
-  ) => {
+  const pause = (owner: Owner, recovery: Ticket, release: Release) => {
+    const block = release.kind === "block"
+    const suspended =
+      release.kind === "yield"
+        ? undefined
+        : { failed: release.kind === "block" || release.failed, data: release.data }
+    const lastEnd: Ending =
+      release.kind === "yield" ? release.ending : block ? "blocked" : "suspended"
     const name = block ? "Block" : suspended ? "Park" : "Yield"
     return operation(
       name,
@@ -708,6 +736,8 @@ export function execution(storage: Storage) {
                   pending: "none",
                   pendingTrace: undefined,
                   failedPark: park && suspended.failed,
+                  lastOwner: owner.owner,
+                  lastEnd,
                 },
                 owner,
                 margin,
@@ -960,6 +990,7 @@ export function execution(storage: Storage) {
             ],
             {
               payload: { entity: "ActivityExit", field: "exit", value: exit },
+              progress: owner,
               reconciled: snapshot(
                 "RecordActivity",
                 target(owner.key),

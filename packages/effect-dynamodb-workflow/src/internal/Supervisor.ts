@@ -133,7 +133,7 @@ export function supervisor(
     const registration = registrations.get(key.workflowName, revision)
     if (!registration) {
       yield* execution
-        .pause(owner, recovery)
+        .pause(owner, recovery, { kind: "yield", ending: "interrupt" })
         .pipe(Effect.provideService(SnapshotBudget, ownerSnapshotBudget))
       return "yielded" as const
     }
@@ -171,7 +171,8 @@ export function supervisor(
 
     const watchdog = Effect.gen(function* () {
       while (run.accepting) {
-        const leaseLeft = leaseRemaining(owner, yield* sampleTime, settings.skewMs)
+        const sample = yield* sampleTime
+        const leaseLeft = leaseRemaining(owner, sample, settings.skewMs)
         const budget = (yield* available) - settings.handoffReserveMs
         if (leaseLeft <= 0) {
           // A wall-clock jump may invalidate request timestamps even if the
@@ -181,7 +182,8 @@ export function supervisor(
           return
         }
         if (budget <= 0) {
-          requestStop(run, { kind: "handoff", reason: "deadline" })
+          const bodyMs = elapsedMs(claim.committed, sample.mono)
+          requestStop(run, { kind: "handoff", reason: "deadline", bodyMs })
           return
         }
         yield* Effect.sleep(Math.max(1, Math.min(leaseLeft, budget, settings.watchMs, 250)))
@@ -392,7 +394,7 @@ export function supervisor(
             return yield* Effect.gen(function* () {
               if (Exit.isFailure(exit)) {
                 if (Cause.hasInterruptsOnly(exit.cause)) {
-                  yield* execution.pause(owner, recovery)
+                  yield* execution.pause(owner, recovery, { kind: "yield", ending: "interrupt" })
                   return "yielded" as const
                 }
                 const data = yield* encodeExit(Exit.failCause(exit.cause), "RunResult", {
@@ -413,7 +415,11 @@ export function supervisor(
                   .encode(result)
                   .pipe(Effect.flatMap((value) => jsonValue(value, "RunResult")))
                 if (result._tag === "Suspended") {
-                  yield* execution.pause(owner, recovery, { failed: result.failed === true, data })
+                  yield* execution.pause(owner, recovery, {
+                    kind: "suspend",
+                    failed: result.failed === true,
+                    data,
+                  })
                 } else {
                   yield* execution.finish(key, recovery, "complete", data, {
                     owner,
@@ -436,14 +442,23 @@ export function supervisor(
         case "revoked":
           return Effect.succeed("stale")
         case "handoff":
-          return execution.pause(owner, recovery).pipe(
-            Effect.andThen(() =>
-              event.reason === "deadline" && run.activityProgress === "replayed"
-                ? signalMetrics("Activate", "replay-only-handoff")
-                : Effect.void,
-            ),
-            Effect.as("yielded"),
-          )
+          return execution
+            .pause(owner, recovery, {
+              kind: "yield",
+              // A starved deadline handoff says nothing about the body (#302 §9).
+              ending:
+                event.reason === "deadline" && event.bodyMs >= settings.minBodyMs
+                  ? "timedYield"
+                  : "interrupt",
+            })
+            .pipe(
+              Effect.andThen(() =>
+                event.reason === "deadline" && run.activityProgress === "replayed"
+                  ? signalMetrics("Activate", "replay-only-handoff")
+                  : Effect.void,
+              ),
+              Effect.as("yielded"),
+            )
         case "problem":
           return event.error._tag === "WorkflowOwnershipLost"
             ? Effect.succeed("stale")
@@ -459,9 +474,7 @@ export function supervisor(
           const suspension = new Workflow.Suspended({ failed: true, cause: Cause.die(diagnostic) })
           return registration!.result.encode(suspension).pipe(
             Effect.flatMap((value) => jsonValue(value, "RunResult")),
-            Effect.flatMap((data) =>
-              execution.pause(owner, recovery, { failed: true, data }, true),
-            ),
+            Effect.flatMap((data) => execution.pause(owner, recovery, { kind: "block", data })),
             Effect.tap(() => signalMetrics("Block", "oversize")),
             Effect.andThen(Effect.fail(error)),
           )

@@ -32,6 +32,7 @@ import {
 } from "../Errors.js"
 import type { Hint } from "../WorkflowDriver.js"
 import type { ActiveHeader, definitions, Header, Ticket } from "./Definitions.js"
+import { type JournalCell, marker } from "./Predecessor.js"
 import {
   checkedInt,
   keyOf,
@@ -77,6 +78,8 @@ export type Owner = {
   open: boolean
   safeUntil: number
   clockAnchor: TimeSample
+  /** Shared by reference with every Source of the activation (#302 §5). */
+  readonly journal: JournalCell
 }
 
 // The phase is captured when the workflow hook is invoked. A body request
@@ -491,9 +494,23 @@ export const bindStorage: (
               })
             }
           })
+    // A journal write counts as soon as the transaction succeeds, before any
+    // confirming read; one only reconciled after a lost reply, or interrupted
+    // after DynamoDB applied it, isn't counted (#302 §5).
+    const progress = options?.progress
+    const counted = progress
+      ? checkedInt(marker(progress.journal) + 1, "journal").pipe(
+          Effect.andThen(guarded),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              progress.journal.count++
+            }),
+          ),
+        )
+      : guarded
     return validate.pipe(
       Effect.andThen(
-        guarded.pipe(
+        counted.pipe(
           Effect.provide(context),
           Effect.as(true),
           Effect.catch(
@@ -558,7 +575,13 @@ export const bindStorage: (
     margin?: number,
     extra?: HeaderGuard,
   ): Write {
-    return entities.Execution.put(next).condition((t, op) =>
+    // Every fenced owner write restates the marker from memory, so a field
+    // another writer dropped is restored (#302 §5).
+    const row =
+      owner && margin !== undefined
+        ? { ...next, claimJournal: owner.journal.claim, journal: marker(owner.journal) }
+        : next
+    return entities.Execution.put(row).condition((t, op) =>
       op.and(
         op.eq(t.revision, seen.revision),
         op.eq(t.state, seen.state),
@@ -735,6 +758,8 @@ type CommitOptions = {
   readonly payload?: PayloadField
   readonly reconciled?: Effect.Effect<boolean, DriverError>
   readonly requireBudget?: Effect.Effect<void, WorkflowDeadline> | undefined
+  /** The activation whose journal this write adds to (#302 §5). */
+  readonly progress?: Pick<Owner, "journal"> | undefined
 }
 
 type HeaderGuard = {

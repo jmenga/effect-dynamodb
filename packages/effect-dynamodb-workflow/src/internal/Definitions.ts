@@ -32,6 +32,14 @@ const execution = Schema.Struct({
   originTrace: optional(traceContext),
   activationTrace: optional(traceContext),
   pendingTrace: optional(traceContext),
+  // The activation hook's predecessor and journal marker (#302). All optional, so
+  // 1.49.0 rows decode; `lastEnd` is plain text, so a later release's ending does too.
+  lastOwner: optional(text),
+  lastEnd: optional(text),
+  journal: optional(integer),
+  claimJournal: optional(integer),
+  stallDeaths: optional(integer),
+  stallYields: optional(integer),
 })
 
 const result = Schema.Struct({
