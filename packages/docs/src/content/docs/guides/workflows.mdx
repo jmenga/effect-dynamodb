@@ -505,6 +505,7 @@ const guardedBackend = (tableName: string, appTableName: string, database = clie
 - `minBodyMs` is the least body time a claim must leave. A claim with less left after the hook isn't sent, and the body's slice starts when the claim commits. Set it to at least the time the body needs to record its first journal entry. A deadline handoff after less body time counts as `interrupt`, not `timedYield`. The default is the smaller of 1 second and a quarter of the slice left after `handoffReserveMs`.
 - `retryMs` is how far a failed or refused hook call pushes the ticket out. The default is 30 seconds.
 - Size `timeoutMs` and `minBodyMs` to the invocation. When the invocation's remaining time cuts a hook short, nothing is sent and the ticket stays due, so on Lambda invocations shorter than `timeoutMs + minBodyMs + handoffReserveMs` a hanging hook runs again at every invocation instead of being deferred.
+- Keep a hook's synchronous work well under `timeoutMs`. A synchronous hook holds the event loop, so its timeout can't fire until it returns. Its late decision is refused and the ticket deferred, but one that runs on into `handoffReserveMs` leaves no time to send the deferral, so the ticket stays due and the hook runs again at the next invocation.
 
 ### What commits exactly once
 
