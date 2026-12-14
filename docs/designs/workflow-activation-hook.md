@@ -2,7 +2,7 @@
 
 **Status.** Design only, not implemented. The base is `feat/298-workflow-tracing` (#299, unreleased `@effect-dynamodb/workflow` 1.50.0). Section numbers like §4 point to `docs/designs/workflow-engine.md`. Every behaviour below is stated against the code on that branch: `src/internal/Execution.ts` (`claim`, `renew`, `pause`, `enterCleanup`, `finish`, `signal`, `wake`), `Storage.ts` (`commit`, `hreplace`, `scheck`, `tmove`), `Supervisor.ts` (`activate`, `runClaimed`, `stop`), `Driver.ts`, `Engine.ts`, `Tracing.ts` and `Definitions.ts`.
 
-**Decision.** Add an optional activation hook, `ActivationHook.Hook`, a `Context.Service`. The driver calls it **inside the claim attempt**, after the claim snapshot has been validated and the new owner and epoch minted, and before the claim transaction is sent. It runs on every claim: first run, wake, handoff, takeover after owner death and cancellation cleanup. It never runs for hard-stop settlement. It returns `Continue` or `Park`, optionally with caller-supplied transaction items. Those items join the claim transaction, so the application's accounting, the acknowledgement of the predecessor and the change of ownership commit together or not at all. `Park` replaces the claim with a direct transition to the existing `parked` state with `failedPark = true`, the representation the oversize Block path already uses. Automatic wakes and old workers already honour it, and only an explicit `resume` or cooperative `interrupt` reopens it. The predecessor (owner, epoch, how it ended) and the journal-progress marker come from the header image the claim already reads. Five optional header attributes, written by header replacements the engine already sends, make that possible, including a no-progress streak the engine keeps so that the common policy needs no request of its own (§5.1, D18). With the hook configured and returning `Continue` with no items, the claim sends exactly the requests it sends today.
+**Decision.** Add an optional activation hook, `ActivationHook.Hook`, a `Context.Service`. The driver calls it **inside the claim attempt**, after the claim snapshot has been validated and the new owner and epoch minted, and before the claim transaction is sent. It runs on every claim: first run, wake, handoff, takeover after owner death and cancellation cleanup. It never runs for hard-stop settlement. It returns `Continue` or `Park`, optionally with caller-supplied transaction items. Those items join the claim transaction, so the application's accounting, the acknowledgement of the predecessor and the change of ownership commit together or not at all. `Park` replaces the claim with a direct transition to the existing `parked` state with `failedPark = true`, the representation the oversize Block path already uses. Automatic wakes and old workers already honour it, and only an explicit `resume` or cooperative `interrupt` reopens it. The predecessor (owner, epoch, how it ended) and the journal-progress marker come from the header image the claim already reads. Six optional header attributes, written by header replacements the engine already sends, make that possible, including two no-progress counts the engine keeps so that the common policy needs no request of its own (§5.1, D18). With the hook configured and returning `Continue` with no items, the claim sends exactly the requests it sends today.
 
 ---
 
@@ -29,9 +29,9 @@ export type Reason = "run" | "wake" | "handoff" | "takeover" | "cleanup"
 /** How the previous activation of this execution ended. */
 export type PredecessorDisposition =
   | "ownerDeath"  // its lease expired without a handoff: crash, kill, lost authority, storage outage
-  | "timedYield"  // it used its whole activation slice and handed off at the slice's deadline
+  | "timedYield"  // it handed off at its deadline after at least minBodyMs of body time
   | "interrupt"   // it handed off because it was interrupted locally: registration withdrawal,
-                  // worker shutdown, the invocation's time running out before the slice did,
+                  // worker shutdown, a deadline handoff after less than minBodyMs of body time,
                   // an interrupt-only body exit, or no registration at run time
   | "suspended"   // its body suspended: parked and later woken, or requeued on a pending signal
   | "parked"      // this hook parked it and someone resumed it explicitly
@@ -60,8 +60,8 @@ export type Activation = {
   readonly resumeRequested: boolean
   /** Monotonic journal-progress marker as of this claim (§5). */
   readonly journal: number
-  /** Consecutive claims without progress, counting this claim's predecessor (§5.1). */
-  readonly stalls: number
+  /** Claims since the last progress, counting this claim's predecessor, by kind (§5.1). */
+  readonly stalls: { readonly deaths: number; readonly idleYields: number }
   readonly predecessor: Option.Option<Predecessor>
 }
 
@@ -90,12 +90,12 @@ export class Hook extends Context.Service<Hook, HookService>()(
 export const layer: <E, R>(
   onActivation: (activation: Activation) => Effect.Effect<Decision, E, R>,
   options?: { readonly tables?: ReadonlyArray<Table.Table> },
-) => Layer.Layer<Hook, WorkflowConfigError, R | TableConfig>
+) => Layer.Layer<Hook, WorkflowConfigError, R>
 ```
 
 `Table.Table` stands for whatever name the core package exposes for any table definition. `HookService` is opaque, so a `Hook` can't be built with `Layer.succeed(ActivationHook.Hook, { ... })`, which would carry neither the captured context nor the declared tables and would have every item refused or unable to resolve its table. The store's acquisition also checks the brand, and refuses any other value with `WorkflowConfigError` (`EDD-9187`, setting `activation`). The layer maps any typed failure or defect of the handler into an internal failure and keeps the original only as a private cause (as `WorkflowStorageError` keeps an ORM error), so nothing the application put in its error reaches a log.
 
-**Declared tables aren't type-checked.** Every table's `Tag` is `Context.Service<TableConfig, TableConfig>`, so the services of any list of tables collapse to `TableConfig`, which `Backend.layer` already requires: forgetting `AppTable.layer` compiles. So the layer reads each declared table's tag with `Effect.serviceOption` when it is built, and fails with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when one is missing.
+**Declared tables aren't type-checked.** Every table's `Tag` is `Context.Service<TableConfig, TableConfig>`, so the services of any list of tables collapse to `TableConfig`, which `Backend.layer` already requires: forgetting `AppTable.layer` compiles. So the layer doesn't list them among its requirements: it reads each declared table's tag with `Effect.serviceOption` when it is built, and fails with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when one is missing.
 
 **Options.** `Options` gains one field. The service itself is not a plain value in `Options`, because its items need the context their tables are bound in:
 
@@ -103,7 +103,8 @@ export const layer: <E, R>(
 type ActivationOptions = {
   /** Upper bound on one hook call. Default min(5,000 ms, ⌊(activationSliceMs - handoffReserveMs - minBodyMs) / 2⌋). */
   readonly timeoutMs?: number
-  /** Least time the body must have left after the hook for the claim to be sent (§9). Default min(1,000 ms, ⌊(activationSliceMs - handoffReserveMs) / 4⌋). */
+  /** Least time the body must have left after the hook for the claim to be sent, and the least body time
+   *  for a deadline handoff to count as timedYield (§9). Default min(1,000 ms, ⌊(activationSliceMs - handoffReserveMs) / 4⌋). */
   readonly minBodyMs?: number
   /** How far a failed or refused hook call pushes the ticket out (§9). Default 30,000 ms. */
   readonly retryMs?: number
@@ -131,11 +132,11 @@ The type-level requirement doesn't fire for options typed as plain `Options`. So
 Typical assembly:
 
 ```ts
-// The common policy needs no request: the engine keeps the streak (§5.1).
+// The common policy needs no request: the engine keeps the no-progress counts (§5.1).
+// Deaths get a higher threshold: a throttling burst can end activations as owner deaths (§4).
+const stalled = (a: ActivationHook.Activation) => a.stalls.deaths >= 10 || a.stalls.idleYields >= 5
 const hook = ActivationHook.layer((a) =>
-  Effect.succeed(
-    a.stalls >= 5 ? ActivationHook.Park({ reason: "stalled" }) : ActivationHook.Continue(),
-  ),
+  Effect.succeed(stalled(a) ? ActivationHook.Park({ reason: "stalled" }) : ActivationHook.Continue()),
 )
 const engine = store.layer({ routes, activation: {} }).pipe(Layer.provide(hook) /* , client + tables */)
 
@@ -153,7 +154,7 @@ const audited = ActivationHook.layer(
             ? [db.entities.Displaced.create({ id: a.executionId, epoch: p.epoch, owner: p.owner, disposition: p.disposition })]
             : [],
       })
-      return a.stalls >= 5
+      return stalled(a)
         ? ActivationHook.Park({ reason: "stalled", writes })
         : ActivationHook.Continue({ writes })
     }),
@@ -183,8 +184,8 @@ A lost condition re-runs the whole attempt: a fresh snapshot, a fresh owner, and
 | --- | --- | --- | --- |
 | First run (epoch 0 → 1) | `run` | none | `journal` is 0. |
 | Wake after the body suspended | `wake` | `suspended` | Parked and woken by a completion, or requeued because a signal was pending at Park. |
-| Handoff at the slice deadline | `handoff` (`wake` if a signal arrived meanwhile) | `timedYield` | The disposition is stored separately from `readyReason`, so a pending signal doesn't hide the timed yield. A deadline set by the invocation's remaining time rather than the slice is `interrupt` (§9). |
-| Handoff after local interruption | `handoff` / `wake` | `interrupt` | Includes an invocation that ran out of time before the slice did. |
+| Handoff at the slice deadline | `handoff` (`wake` if a signal arrived meanwhile) | `timedYield` | The disposition is stored separately from `readyReason`, so a pending signal doesn't hide the timed yield. A deadline handoff after less than `minBodyMs` of body time is `interrupt` (§9). |
+| Handoff after local interruption | `handoff` / `wake` | `interrupt` | Includes a deadline handoff whose body ran less than `minBodyMs` (§9). |
 | Takeover after owner death | `takeover` | `ownerDeath` | Owner and epoch from the expired running image. |
 | Resume after this hook parked it | `wake` | `parked` | |
 | Resume after Block | `wake` | `blocked` | |
@@ -194,7 +195,7 @@ A lost condition re-runs the whole attempt: a fresh snapshot, a fresh owner, and
 
 ## 4. Predecessor and disposition
 
-**Stored on H.** All five attributes are optional and additive, under the v1 wire:
+**Stored on H.** All six attributes are optional and additive, under the v1 wire:
 
 | Attribute | Written by | Value |
 | --- | --- | --- |
@@ -202,7 +203,7 @@ A lost condition re-runs the whole attempt: a fresh snapshot, a fresh owner, and
 | `lastEnd` | the same | The disposition (`timedYield`, `interrupt`, `suspended`, `blocked` or `parked`). Cleared by every claim. Declared as plain text, not `Schema.Literals`, so a later release that adds a disposition doesn't make this release fail to decode H; a value this release doesn't know reads as no predecessor. |
 | `journal` | every header replacement under the owner's fence, except the claim (§5) | The journal marker. |
 | `claimJournal` | every claim, restated by every header replacement under the owner's fence (§5) | The marker at that claim. |
-| `stalls` | every claim, and a hook `Park` claim | The no-progress streak (§5.1). |
+| `stallDeaths`, `stallYields` | every claim, and a hook `Park` claim | The no-progress counts (§5.1). |
 
 The epoch isn't stored again. A release keeps `epoch` on H, and only a claim or a `HardInterrupt` (which ends terminal) moves it.
 
@@ -213,8 +214,8 @@ The epoch isn't stored again. A release keeps `epoch` on H, and only a claim or 
 | Body completed or faulted | Finish (terminal) | no next claim |
 | Body suspended and parked | Park (`pause` with a result) | `suspended` |
 | Body suspended and requeued (pending signal or cancel) | Park, ending ready | `suspended` |
-| `stop` handoff, reason `deadline`, set by the slice | Yield | `timedYield` |
-| `stop` handoff, reason `deadline`, set by the invocation's remaining time (§9) | Yield | `interrupt` |
+| `stop` handoff, reason `deadline`, after at least `minBodyMs` of body time | Yield | `timedYield` |
+| `stop` handoff, reason `deadline`, after less than `minBodyMs` of body time (§9) | Yield | `interrupt` |
 | `stop` handoff, reason `withdrawal` | Yield | `interrupt` |
 | Interrupt-only body exit | Yield | `interrupt` |
 | No registration in `runClaimed` | Yield | `interrupt` |
@@ -232,11 +233,11 @@ The epoch isn't stored again. A release keeps `epoch` on H, and only a claim or 
 
 The claim clears `lastOwner` and `lastEnd`. A stale ending can therefore never be attributed to a later activation, even after an old worker's release that doesn't write them.
 
-The fields are written whether or not a hook is configured, so a store that turns the hook on later reports predecessors from its first hooked claim. The cost is about 85 bytes on the header item and no request (§13).
+The fields are written whether or not a hook is configured, so a store that turns the hook on later reports predecessors from its first hooked claim. The cost is about 110 bytes on the header item and no request (§13).
 
 `ownerDeath` means precisely "the lease expired without a durable handoff". The durable view can't tell apart a crash, a SIGKILL, a worker that lost authority (a wall-clock jump, a revocation) and a storage outage that stopped renewals, so it covers all of them.
 
-It also covers a `problem` stop. Any `DriverError` an engine call raises inside the body, such as one journal write still throttled after the ORM's retries, stops the activation with nothing durable written (`Live.ts` raises the stop, and `Supervisor.stop` fails the drive). The lease then expires, and the next claim reports `ownerDeath`. Under sustained throttling, consecutive activations can therefore end as `ownerDeath` though nothing is wrong with the body, and the streak counts them (§5.1). The guide says so, and recommends that a policy parking on deaths use a higher threshold than one parking on timed yields. Telling the two apart durably would need a write after a storage failure, from an owner whose authority is uncertain (D25).
+It also covers a `problem` stop. Any `DriverError` an engine call raises inside the body, such as one journal write still throttled after the ORM's retries, stops the activation with nothing durable written (`Live.ts` raises the stop, and `Supervisor.stop` fails the drive). The lease then expires, and the next claim reports `ownerDeath`. Under sustained throttling, consecutive activations can therefore end as `ownerDeath` though nothing is wrong with the body, and `stalls.deaths` counts them (§5.1). The guide says so, and recommends parking on deaths at a higher threshold than on idle yields, which the separate counts allow, as the sample does. Telling the two apart durably would need a write after a storage failure, from an owner whose authority is uncertain (D25).
 
 ## 5. Journal-progress marker
 
@@ -254,23 +255,23 @@ It also covers a `problem` stop. Any `DriverError` an engine call raises inside 
 
 **Recommendation: A.** The issue's own policy doesn't need progress for owner death: "the owner dies repeatedly" counts as no progress by itself. Progress is the test only for timed yields. There A counts every write the run saw commit, and its one miss, a write interrupted at the stop that commits anyway, errs towards "no progress": a stall counted one claim early. The guide documents the lag on death. B is the owner's call if exactness on death is wanted. Its cost can be limited to stores that configure the hook.
 
-**Monotonic.** Only the owner writes `journal`, always as `claimJournal + count` with `count` non-decreasing, and every fenced owner write also restates `claimJournal` from the owner's memory, so a field another writer dropped is restored at the owner's next fenced write. Every other header replacement in this release (callbacks, pins, wakes, delivery flags, cancel requests) spreads the image it read (`{ ...withoutRevision(h) }`; `activeHeader` narrows the type and keeps every decoded field, so the five attributes only need declaring on the `Execution` schema) and is serialized with the owner by the revision guard, so it carries all five forward. A test pins each such site (§14). `checkedInt` refuses overflow (`EDD-9191`). The one exception is a 1.49.0 process: when it replaces H it drops the fields (§12).
+**Monotonic.** Only the owner writes `journal`, always as `claimJournal + count` with `count` non-decreasing, and every fenced owner write also restates `claimJournal` from the owner's memory, so a field another writer dropped is restored at the owner's next fenced write. Every other header replacement in this release (callbacks, pins, wakes, delivery flags, cancel requests) spreads the image it read (`{ ...withoutRevision(h) }`; `activeHeader` narrows the type and keeps every decoded field, so the six attributes only need declaring on the `Execution` schema) and is serialized with the owner by the revision guard, so it carries all six forward. A test pins each such site (§14). `checkedInt` refuses overflow (`EDD-9191`). The one exception is a 1.49.0 process: when it replaces H it drops the fields (§12).
 
 **Exposed as** `Activation.journal` (the marker now) and `Predecessor.journal` (the marker at the predecessor's claim). Progress since the predecessor started is `activation.journal - predecessor.journal`. It is a marker, not a row count.
 
-### 5.1 Stall streak
+### 5.1 No-progress counts
 
-Every claim (and park claim) writes `stalls`, computed from the image it read, and the hook sees the new value as `Activation.stalls`:
+Every claim (and park claim) writes `stallDeaths` and `stallYields`, computed from the image it read, and the hook sees the new values as `Activation.stalls.deaths` and `Activation.stalls.idleYields`. Both count claims since the last progress, by how the predecessor ended:
 
-| Predecessor | `stalls` |
-| --- | --- |
-| `ownerDeath` | previous + 1. The marker isn't consulted: it lags on death, and the issue counts repeated deaths as no progress by themselves. |
-| `timedYield` with `activation.journal === predecessor.journal` | previous + 1 |
-| `timedYield` with progress, `suspended`, `parked` or `blocked` | 0 |
-| `interrupt` | unchanged: a withdrawal, a shutdown or an invocation running out says nothing about the body |
-| none | 0 |
+| Predecessor | `deaths` | `idleYields` |
+| --- | --- | --- |
+| `ownerDeath` | previous + 1. The marker isn't consulted: it lags on death, and the issue counts repeated deaths as no progress by themselves. | unchanged |
+| `timedYield` with `activation.journal === predecessor.journal` | unchanged | previous + 1 |
+| `timedYield` with progress, `suspended`, `parked` or `blocked` | 0 | 0 |
+| `interrupt` | unchanged | unchanged: a withdrawal, a shutdown or a starved deadline handoff says nothing about the body |
+| none | 0 | 0 |
 
-"Previous" is `h.stalls ?? 0`. The streak costs about 2 bytes on H and no request, since the claim already rewrites the whole header. A deferral commits nothing, so the next claim computes the same value again. A policy other than this rule (counting `suspended`, ignoring deaths) keeps its own accounting through items. `checkedInt` refuses overflow. A 1.49.0 replacement drops it, which restarts the streak at 0 (§12).
+"Previous" is the stored value, or 0. They are separate because the two kinds deserve different thresholds: a death can come from the storage layer (§4), an idle yield only from the body. `timedYield` already means a body that had at least `minBodyMs` (§9), so a yield at the tail of an invocation never counts. Together they cost about 25 bytes on H and no request, since the claim already rewrites the whole header. A deferral commits nothing, so the next claim computes the same values again. A policy other than this rule (counting `suspended`, say) keeps its own accounting through items. `checkedInt` refuses overflow. A 1.49.0 replacement drops them, which restarts both at 0 (§12).
 
 ## 6. Decisions
 
@@ -282,7 +283,7 @@ The claim transaction is today's two items (H put to `running`, T moved to recov
 
 Instead of the claim, the same guarded H put goes **directly** to the park state, and the run ticket is deleted:
 
-* `H.put` carries the claim's guards: revision and state, plus the expired-lease guard on a takeover. It writes `state: "parked"`, `failedPark: true` and `epoch + 1`, with no owner or lease. It sets `pending: "none"` and clears `pendingTrace`. It sets `activationTrace` to this activation's span, `lastOwner` to the minted owner, `lastEnd: "parked"`, `claimJournal = journal` and `stalls` (§5.1). `cancel` and `pins` are preserved, so a park during cancellation keeps the cancellation pending (§6.4).
+* `H.put` carries the claim's guards: revision and state, plus the expired-lease guard on a takeover. It writes `state: "parked"`, `failedPark: true` and `epoch + 1`, with no owner or lease. It sets `pending: "none"` and clears `pendingTrace`. It sets `activationTrace` to this activation's span, `lastOwner` to the minted owner, `lastEnd: "parked"`, `claimJournal = journal` and the no-progress counts (§5.1). `cancel` and `pins` are preserved, so a park during cancellation keeps the cancellation pending (§6.4).
 * `RunResult.create` writes a v1 suspended result, encoded with the pinned registration's result codec: `Workflow.Suspended({ failed: true, cause: Cause.die({ _tag: "ActivationParked", reason }) })`. That is Block's shape with a different defect value. As an internal write, it bypasses the payload limit, as Block's does. The result guard expects no prior result (the §4.3 invariant).
 * `T` is deleted under its generation, its kind and `due <= now` (`tdelete`).
 
@@ -308,9 +309,11 @@ A parked execution has no run ticket, so nothing can claim it: not a sweep, a st
 
 ### 6.4 Park during cancellation, and a pending resume
 
-When the image has `cancel != "none"`, the hook runs with `cancelling: true` and its `Park` is **honoured**. The park claim keeps `cancel`, so the cancellation stays pending, and the next explicit wake (a resume, or the interrupt again) makes the execution ready and consults the hook again. `interruptUnsafe` always settles it, since settlement runs no hook.
+When the image has `cancel != "none"`, the hook runs with `cancelling: true` and its `Park` is **honoured**. The park claim keeps `cancel`, so the cancellation stays pending, and the next explicit wake makes the execution ready and consults the hook again. That wake is a `resume`: a second `interrupt` is a no-op, because `Execution.signal` treats an `Interrupt` on a row whose `cancel` is already set as one. `interruptUnsafe` always settles it, since settlement runs no hook.
 
-Overriding `Park` while cancelling would reopen the loop the hook exists to stop. A body that kills its owner never reaches the suspension point where the interrupt is delivered, and every cleanup and takeover claim has `cancel != "none"`, so an override would rerun it without end. Effect's default `interrupt` and a terminal parent's `cancelChildren` both take that path. With the streak, the loop is bounded: the cleanup claim after a park sees `parked` and resets `stalls`, the body gets N more activations, and then the hook parks it again with the cancellation still pending. A park claim goes straight to `parked`, so `pause`'s rule ("replay immediately if cancel is cooperative or delivering") doesn't apply to it.
+Overriding `Park` while cancelling would reopen the loop the hook exists to stop. A body that kills its owner never reaches the suspension point where the interrupt is delivered, and every cleanup and takeover claim has `cancel != "none"`, so an override would rerun it without end. Effect's default `interrupt` and a terminal parent's `cancelChildren` both take that path. With the no-progress counts, the loop is bounded: the cleanup claim after a park sees `parked` and resets the counts, the body gets N more activations, and then the hook parks it again with the cancellation still pending. A park claim goes straight to `parked`, so `pause`'s rule ("replay immediately if cancel is cooperative or delivering") doesn't apply to it.
+
+This makes a new combination reachable: `parked` with `failedPark` and `cancel` `cooperative` or `delivering` (`pause` never parks while cancelling, so 1.49.0 never writes it). Every reader of a parked row already handles it without looking at `cancel`. `Wake(automatic)` leaves it parked. `Wake(explicit)` from `resume` makes it ready and keeps `cancel`, so the next claim is a cleanup claim; a terminal parent's `cancelChildren` delivery calls `wake` directly with the same result. `Interrupt` is a no-op (`cancel` is set). `HardInterrupt` settles it and clears `cancel`. `Results.decode` reads the failed suspension as for any `failedPark`. A 1.49.0 process takes the same paths, since none of them changed, except that its cleanup claim runs the body without the hook. A child that a terminal parent's `cancelChildren` woke and the hook parked again has no parent left to wake it: only a `resume` or `interruptUnsafe` ends it (§16).
 
 When the image has `pending: "explicit"` (a resume or a cooperative interrupt arrived while the predecessor ran, so `resumeRequested` is true), `Park` is treated as `Continue` with its items, and `Activate/park-overridden` is incremented. A park writes `pending: "none"`, so honouring it would consume the operator's request with no effect; `pause` refuses to park in the same case. The claim clears `pending`, so the override costs at most one activation per explicit wake. A resume of a parked row sets `pending: "none"` itself, so it doesn't trigger the override.
 
@@ -397,10 +400,10 @@ A deferral delays more than the hook. `Wake` on a ready row keeps its ticket, so
 If the deferral transaction itself loses (H or T changed), there is nothing to defer, and the new state is driven normally. If it fails with a storage error, `drive` fails as today and the ticket stays as it was.
 
 * **Budgets with a hook.** Before the claim, `sliceBudget` is today's value, measured from the start of `activate` and bounded by the invocation's `remainingMillis`. Today's gate `sliceBudget > 0` becomes `sliceBudget > minBodyMs`, and the hook is bounded by `min(timeoutMs, sliceBudget - minBodyMs)`. The engine records which of the two bounds was in force.
-* **Timeout.** A hook that outlives `timeoutMs` while that was the bound is a hook failure, and the deferral is sent inside the handoff reserve, which exists to fit one commit after the budget is spent. A hook cut short by the budget (`sliceBudget - minBodyMs < timeoutMs`) isn't a failure: the result is `WorkflowDeadline` with nothing sent, no count and no warning, and the ticket stays due, as for any claim the invocation has no time for. So a healthy hook is never deferred because a sweep or a Lambda batch reached it late.
+* **Timeout.** A hook that outlives `timeoutMs` while that was the bound is a hook failure. At least `minBodyMs` of budget is then left, so the deferral is sent under `requireBudget` as any commit is. A hook cut short by the budget (`sliceBudget - minBodyMs < timeoutMs`) isn't a failure: the result is `WorkflowDeadline` with nothing sent, no count and no warning, and the ticket stays due, as for any claim the invocation has no time for. So a healthy hook is never deferred because a sweep or a Lambda batch reached it late.
 * **After the hook.** The claim is sent only while `sliceBudget >= minBodyMs`. Below it nothing is sent (`WorkflowDeadline`). `requireBudget` still gates every planner read and the send (§7.2), and the lease is computed after the hook (§3, step 5).
-* **The body's slice.** With `activation` configured, the body's slice is measured from the claim's commit, not from the start of `activate` (`began` is resampled after the commit, before `runClaimed`), so neither the snapshot nor the hook comes out of it; `remainingMillis` still bounds it. With the gate above, a committed claim leaves the body at least `minBodyMs`, less the commit itself. Without `activation`, nothing changes, including claims sent with 1 ms of budget (D22).
-* **Starved yields aren't stalls.** A deadline handoff records `timedYield` only when the slice's own bound was the binding one. When the invocation's remaining time ran out first, as at the tail of a batch, it records `interrupt`, which leaves the streak unchanged (§5.1). An execution reached late in an invocation is therefore never counted as stalled.
+* **The body's slice.** With `activation` configured, the body's slice is measured from the claim's commit, not from the start of `activate` (`began` is resampled after the commit, before `runClaimed`), so neither the snapshot nor the hook comes out of it; `remainingMillis` still bounds it. With the gate above, a committed claim leaves the body at least `minBodyMs`, less the commit itself. Without `activation`, the timing doesn't change, including claims sent with 1 ms of budget (D22); only the classification below applies.
+* **Starved yields aren't stalls.** A deadline handoff records `timedYield` only when its body ran for at least `minBodyMs` (the configured value, or the default of §2 on a store without `activation`), measured from the claim's commit to the handoff decision. A shorter one records `interrupt`, which leaves both counts unchanged (§5.1). The classification uses the body time the predecessor had, not which bound ended it: on Lambda the invocation's `remainingMillis` is usually below `activationSliceMs` when an activation starts, and the drive's own 30 s fallback starts before the slice does, so judging by the binding bound would classify every deadline handoff as `interrupt` and no idle yield would ever count. With the gate above, a hooked claim's body has at least `minBodyMs`, so only a slow commit or a store without `activation` produces a starved yield. The guide says to set `minBodyMs` to at least the time the body needs to record its first journal entry.
 * **Health.** A hook that overruns its timeout is detached and interrupted. Nothing was claimed, so it holds no authority, and it doesn't mark the supervisor unhealthy. That keeps it clear of #301.
 * **Errors stay out of `DriverError`.** Adding union members would be a visible type change for exhaustive matches, and a deferred ticket is a handled outcome. This is an owner decision (§17, D12).
 
@@ -417,9 +420,9 @@ There is no API change. The hook runs inside `drive`, within the invocation's `r
 
 ## 12. Compatibility with 1.49.0
 
-* **Rows.** Every new attribute is optional, and the v1 wire, keys, index and conditions are unchanged. A 1.49.0 header has none of `lastOwner`, `lastEnd`, `journal`, `claimJournal` or `stalls`. A ready row then reports **no** predecessor, because the engine doesn't invent one. An expired running row reports `ownerDeath` with `journal` 0. A parked 1.49.0 row that is resumed later reports none. There is no backfill.
-* **1.49.0 readers** ignore the new fields (struct decode), read a hook park as an ordinary failed suspension, and never claim it, since it has no ticket.
-* **1.49.0 writers** that replace H write their own schema and drop all five fields, as #298 documents for its trace fields. That isn't only a release written by an old worker. Any 1.49.0 process that replaces H drops them: a pin change from child admission or outbound release, a wake from a delivery or a clock, and a client's `resume` or `interrupt` of a running row. Because every fenced owner write in this release restates `claimJournal` and `journal` from memory (§5), a drop during an activation is repaired at the owner's next renewal. If the owner dies first, both read 0 and the next claim reports no progress, the safe direction, rather than false progress. A dropped `lastOwner` / `lastEnd` on a ready row reports no predecessor, and a dropped `stalls` restarts the streak at 0. 1.49.0 workers also run bodies without consulting the hook. The guide's rule: finish deploying this release to every process that uses the table, workers and clients alike, then set `activation`; no 1.49.0 process may touch the table once the hook is relied on.
+* **Rows.** Every new attribute is optional, and the v1 wire, keys, index and conditions are unchanged. A 1.49.0 header has none of `lastOwner`, `lastEnd`, `journal`, `claimJournal`, `stallDeaths` or `stallYields`. A ready row then reports **no** predecessor, because the engine doesn't invent one. An expired running row reports `ownerDeath` with `journal` 0. A parked 1.49.0 row that is resumed later reports none. There is no backfill.
+* **1.49.0 readers** ignore the new fields (struct decode), read a hook park as an ordinary failed suspension, and never claim it, since it has no ticket. A hook park made while cancelling (§6.4) takes the same 1.49.0 paths: automatic wakes leave it, `Interrupt` is a no-op, `HardInterrupt` settles it, and a `resume` makes it ready for a cleanup claim, which a 1.49.0 worker runs without the hook.
+* **1.49.0 writers** that replace H write their own schema and drop all six fields, as #298 documents for its trace fields. That isn't only a release written by an old worker. Any 1.49.0 process that replaces H drops them: a pin change from child admission or outbound release, a wake from a delivery or a clock, and a client's `resume` or `interrupt` of a running row. Because every fenced owner write in this release restates `claimJournal` and `journal` from memory (§5), a drop during an activation is repaired at the owner's next renewal. If the owner dies first, both read 0 and the next claim reports no progress, the safe direction, rather than false progress. A dropped `lastOwner` / `lastEnd` on a ready row reports no predecessor, and dropped counts restart at 0. 1.49.0 workers also run bodies without consulting the hook. The guide's rule: finish deploying this release to every process that uses the table, workers and clients alike, then set `activation`; no 1.49.0 process may touch the table once the hook is relied on.
 * **Later releases.** `lastEnd` is plain text, so a release that adds a disposition doesn't break this release's decode of H; this release reads an unknown value as no predecessor.
 * **Mixed configuration within this release.** A worker without `activation` claims and runs normally and consumes the predecessor silently, so every worker serving the routes must configure the hook. A runtime check is possible: stamp `hooked: true` on H at the first hooked claim and refuse unhooked claims of such rows. It would strand executions when a hook is removed on purpose, so it's left out (§17, D15).
 
@@ -427,8 +430,8 @@ There is no API change. The hook runs inside `drive`, within the invocation's `r
 
 | Path | Requests compared with today |
 | --- | --- |
-| No `activation` configured | Same request count. The header grows by about 85 bytes, since claims and releases now write `claimJournal`, `lastOwner`, `lastEnd`, `journal` and `stalls` (D17). |
-| Hook returns `Continue` with no items | Identical. A hook that reads, such as one keeping its own counter, adds its own reads on every claim; the engine's streak (§5.1) lets the common policy read nothing. |
+| No `activation` configured | Same request count. The header grows by about 110 bytes, since claims and releases now write `claimJournal`, `lastOwner`, `lastEnd`, `journal`, `stallDeaths` and `stallYields` (D17). |
+| Hook returns `Continue` with no items | Identical. A hook that reads, such as one keeping its own counter, adds its own reads on every claim; the engine's no-progress counts (§5.1) let the common policy read nothing. |
 | Hook returns `Continue` with items | Same request count. The claim transaction carries more items, each a transactional write (twice the WCU of a plain write), and the ORM may plan reads for the caller's items. |
 | Duplicate hints on one ticket | Today the losing driver pays a snapshot and loses at the commit. With a hook it also runs the hook, and the hook's reads, before losing. Duplicate hints are normal (a dispatcher `notify` after Yield plus the stream's `MODIFY`, and sweeps), so in such a deployment a hook that reads should expect up to one extra call per handoff. |
 | Hook returns `Park` | One request fewer than a claim (no confirmation after the commit), and no replay or payload load. |
@@ -449,8 +452,8 @@ Every test below is first shown failing on the base branch, before the implement
 | Acceptance | Unit scenarios |
 | --- | --- |
 | **1. After owner death, the predecessor is reported exactly once, including when the new owner crashes before acknowledging** | A claims, its activation is dropped without a handoff, and its lease expires. B's hook sees `{ owner: A, epoch: 1, disposition: "ownerDeath" }` and returns an accounting put conditioned on absence, keyed by the predecessor's epoch. (a) Stop B's claim transaction before the send (the existing "drop before send" injection): the next claim reports A again (the hook is called for A twice; exactly once applies to what commits, D23), and there is exactly one accounting row for A. (b) Apply B's claim, then lose its reply: reconciled, one row. (c) Commit B, then abandon B before the body (a fault after the claim commit): C's hook sees B only, and rows A and B exist exactly once each. (d) Two drivers race on the same image: one row. (e) A caller condition loses once: the hook runs again with fresh state. A condition that keeps losing: deferral, no claim, `EDD-9194`. |
-| **2. A timed yield with no journal progress is reported as such, and progress resets it** | A body replays only cached activities until the slice deadline (the `ReplayCeiling` helper). The next hook sees `timedYield` with `activation.journal === predecessor.journal`, and `stalls` increments. An activation then records a new activity before its deadline: the next hook sees `journal > predecessor.journal`, and `stalls` resets to 0. An accounting hook's own counter, kept through items, follows the same steps. Also covered: the marker across a renewal; the `interrupt` (withdrawal, interrupt-only exit), `suspended` (park then wake, requeue on a pending signal) and `blocked` dispositions; a timed yield with a pending signal is still `timedYield`; on owner death the marker equals its value at the last renewal; a journal write in flight at a deadline handoff that commits before the closing join ends is counted; `stalls` follows every row of §5.1, `interrupt` leaving it unchanged. |
-| **3. `park` stops the body from running and is honoured on every later claim** | The hook returns `Park`. The handler is invoked 0 times and the Invocation is never read. H is parked, with `failedPark`, epoch + 1 and `lastEnd: parked`. The result is suspended with the `ActivationParked` cause, T is deleted, and a poll returns the suspension. The caller's items commit atomically: a failing caller condition means no park and no write. Then a deferred completion, a clock fire, a child result delivery, a redelivered stale hint and a full sweep each leave it parked, without invoking the body or the hook. An explicit resume invokes the hook with `predecessor.disposition = "parked"`. `Park` again: still no body. Resume and `Continue`: the body runs. A cooperative interrupt of a parked execution leads to a cleanup claim with `cancelling: true`: `Continue` runs compensation, and `Park` parks again with `cancel` kept, after which a resume consults the hook again. A takeover image with `pending: "explicit"`: `Park` is overridden once (counter), and the next claim honours it. `interruptUnsafe` settles without a hook call. Park from an expired takeover image. A reader with the 1.49.0 schema decodes the parked result. |
+| **2. A timed yield with no journal progress is reported as such, and progress resets it** | A body replays only cached activities until the slice deadline (the `ReplayCeiling` helper). The next hook sees `timedYield` with `activation.journal === predecessor.journal`, and `stalls.idleYields` increments. An activation then records a new activity before its deadline: the next hook sees `journal > predecessor.journal`, and both counts reset to 0. An accounting hook's own counter, kept through items, follows the same steps. Also covered: the marker across a renewal; the `interrupt` (withdrawal, interrupt-only exit), `suspended` (park then wake, requeue on a pending signal) and `blocked` dispositions; a timed yield with a pending signal is still `timedYield`; on owner death the marker equals its value at the last renewal; a journal write in flight at a deadline handoff that commits before the closing join ends is counted; both counts follow every row of §5.1, `interrupt` leaving them unchanged; a deadline handoff after less than `minBodyMs` of body time is `interrupt`, and one after more is `timedYield` even when the invocation's `remainingMillis`, not the slice, ended it; a `problem` stop (a journal write failing in the body) counts in `stalls.deaths` only. |
+| **3. `park` stops the body from running and is honoured on every later claim** | The hook returns `Park`. The handler is invoked 0 times and the Invocation is never read. H is parked, with `failedPark`, epoch + 1 and `lastEnd: parked`. The result is suspended with the `ActivationParked` cause, T is deleted, and a poll returns the suspension. The caller's items commit atomically: a failing caller condition means no park and no write. Then a deferred completion, a clock fire, a child result delivery, a redelivered stale hint and a full sweep each leave it parked, without invoking the body or the hook. An explicit resume invokes the hook with `predecessor.disposition = "parked"`. `Park` again: still no body. Resume and `Continue`: the body runs. A cooperative interrupt of a parked execution leads to a cleanup claim with `cancelling: true`: `Continue` runs compensation, and `Park` parks again with `cancel` kept, after which a resume consults the hook again. A takeover image with `pending: "explicit"`: `Park` is overridden once (counter), and the next claim honours it. A hook park made while cancelling: H is `parked` with `failedPark` and `cancel` kept; an automatic wake leaves it, a second `interrupt` is a no-op, a `resume` leads to a cleanup claim, `interruptUnsafe` settles it, a poll returns the suspension, and a `cancelChildren` delivery to such a child makes it ready once. A reader with the 1.49.0 schema handles the same row. `interruptUnsafe` settles without a hook call. Park from an expired takeover image. A reader with the 1.49.0 schema decodes the parked result. |
 | **4. The hook runs on replay** | Start, suspend on a deferred, complete it, wake. The hook is invoked twice (`run`, then `wake`), and the activity before the suspension executes once (cached on replay). Handoff and takeover replays also invoke the hook. Hard-stop settlement doesn't. |
 
 Supporting unit tests:
@@ -460,8 +463,8 @@ Supporting unit tests:
 * **Attribution** (§7.3): an engine-position cancellation counts as a claim conflict, a caller-position one as a caller loss; `OptimisticLockError` on a caller's versioned item with H unchanged counts as a caller loss, and the same error after a concurrent H change as a claim conflict; `UniqueConstraintViolation` and `ItemNotFound` from caller items go to a deferral when H is unchanged, and `UniqueConstraintViolation` from a caller sentinel while H also changed counts as a claim conflict (the H re-read); `TooManyItems` (a `DynamoError`) on a transaction with caller items goes to a deferral, not a storage error; a spent `conflicts` budget whose final loss was a claim conflict stays a retryable `WorkflowStorageError`; a throttling error stays a storage error.
 * **Hook presence**: `activation` set with no `Hook` provided, under options typed as plain `Options`, fails acquisition with `EDD-9187`. A `Hook` provided with `Layer.succeed` rather than `ActivationHook.layer` is refused at acquisition (`EDD-9187`). A declared table whose layer isn't provided fails the hook layer with `EDD-9187` (`activation.tables`).
 * **Failures** (`EDD-9194`): a typed failure, a defect, a timeout on `timeoutMs` with an uninterruptible hook (the invocation isn't held), an item that is too large, too many items (the `DynamoError` route). Each defers by `retryMs`, `drive` returns `yielded`, and the supervisor stays healthy.
-* **Budgets.** A hook cut short by the invocation's budget leads to `WorkflowDeadline` with nothing sent, no count and no deferral; one cut short by `timeoutMs` defers. A claim with less than `minBodyMs` left after the hook isn't sent. The lease and the body's slice start after the hook, so a claim reached with a nearly spent slice still gives the body at least `minBodyMs`. A deadline handoff bound by the invocation records `interrupt`, one bound by the slice `timedYield`. Without `activation`, the slice still starts at `activate`.
-* **Carry-forward.** Every non-owner header replacement (wake, pin admission and release, delivery flags, cancel request, callback completion) keeps `journal`, `claimJournal`, `lastOwner`, `lastEnd` and `stalls`. Every fenced owner write restates `claimJournal`. A replacement with the 1.49.0 schema during an activation is repaired by the next renewal, and an owner death before it reports no progress.
+* **Budgets.** A hook cut short by the invocation's budget leads to `WorkflowDeadline` with nothing sent, no count and no deferral; one cut short by `timeoutMs` defers. A claim with less than `minBodyMs` left after the hook isn't sent. The lease and the body's slice start after the hook, so a claim reached with a nearly spent slice still gives the body at least `minBodyMs`. A deadline handoff is `timedYield` after at least `minBodyMs` of body time and `interrupt` after less, whichever bound ended it. Without `activation`, the slice still starts at `activate`, and the default `minBodyMs` still classifies handoffs.
+* **Carry-forward.** Every non-owner header replacement (wake, pin admission and release, delivery flags, cancel request, callback completion) keeps `journal`, `claimJournal`, `lastOwner`, `lastEnd`, `stallDeaths` and `stallYields`. Every fenced owner write restates `claimJournal`. A replacement with the 1.49.0 schema during an activation is repaired by the next renewal, and an owner death before it reports no progress.
 * **Planner reads.** A retain-versioned caller entity's retained-history `query` passes `requireBudget`. A versioned caller put without a condition on the hook's read loses a concurrent update inside one engine attempt (pinning the documented limit), and one conditioned on that read doesn't.
 * **Request counts** (`SweepBudget.test.ts` and the #298 counts): identical without a hook and with a hook that returns `Continue` with no items.
 * **Tracing** (`Tracing.test.ts`): the hook span as a child of `Workflow.Activate`, and its attributes, the `previous` link's disposition, and a park's `activationTrace` linked after a resume.
@@ -505,6 +508,8 @@ The configuration settings (`activation`, `activation.timeoutMs`, `activation.mi
 * A guarded (versioned or unique) caller item's version check fences only the ORM's own planner read, not the hook's (§7.2).
 * A hook that reads pays for those reads on each losing driver of a duplicate hint too (§13).
 * With `activation` configured, a claim is not sent with less than `minBodyMs` of body time left, so an invocation's tail leaves more work to the next one (§9).
+* On a deployment whose invocations are shorter than `timeoutMs + minBodyMs + handoffReserveMs`, a hook that hangs is always cut short by the budget, so it is never deferred and runs again at each invocation (§9). The guide says to size `timeoutMs` to the invocation.
+* A hook park made while cancelling keeps the cancellation pending. A second `interrupt` is a no-op, so only a `resume` or `interruptUnsafe` reopens it, and a child that a terminal parent's `cancelChildren` woke and the hook parked again has no one left to wake it (§6.4).
 
 ## 17. Scoping decisions for the owner
 
@@ -528,15 +533,15 @@ Each item is marked in, out or changed against the issue's proposal, with a reco
 | D14 | Hard-stop settlement | no hook; a hook without a veto | **No hook** | No body runs, and nothing should veto a hard stop. |
 | D15 | Enforcing the hook across the fleet | document it; stamp `hooked` on H and refuse unhooked claims | **Document it** | Enforcement would strand executions when a hook is removed on purpose. |
 | D16 | Legacy rows without the new fields | no predecessor; `disposition: "unknown"` | **No predecessor** (owner death is still reported) | The engine shouldn't fabricate a predecessor, or add a union member that exists only for a migration window. |
-| D17 | Writing the new header fields without a hook | always; only with `activation` | **Always** | About 85 bytes and no requests, and predecessors and the streak are accurate from the first hooked claim. |
-| D18 | A stall counter kept by the engine | add `stalls` on H with a fixed rule (§5.1); leave all accounting to the application | **In**, with the fixed rule. **Changed** from out. | The claim already rewrites H and holds the predecessor and the marker, so the streak costs about 2 bytes and no request, and the common hook becomes a pure function. Left to the application, every claim pays a read and a transactional write (twice the WCU) and needs `tables`. Policies that differ from the rule still keep their own counts through items. |
+| D17 | Writing the new header fields without a hook | always; only with `activation` | **Always** | About 110 bytes and no requests, and predecessors and the counts are accurate from the first hooked claim. |
+| D18 | No-progress counts kept by the engine | add `stallDeaths` and `stallYields` on H with a fixed rule (§5.1); one combined streak; leave all accounting to the application | **In**, two counts with the fixed rule. **Changed** from out. | The claim already rewrites H and holds the predecessor and the marker, so the counts cost about 25 bytes and no request, and the common hook becomes a pure function. Two counts, because a death can come from the storage layer (D25) and deserves a higher threshold than an idle yield. Left to the application, every claim pays a read and a transactional write (twice the WCU) and needs `tables`. Other policies still keep their own counts through items. |
 | D19 | Park from a takeover image | allow; refuse | **Allow** | That is the "owner dies repeatedly" case. |
 | D20 | Queue consumer claims | run the hook there too; workflow claims only | **Workflow claims only** | Queue items aren't executions, and they have their own attempts and dead letters. |
 | D21 | Cooperative interrupt of a hook-parked execution | run the body until the next suspension point, as for any parked execution; settle it without running the body | **As for any parked execution**, with the cleanup claim consulting the hook (D10) | Cancellation semantics stay uniform, and the hook may park again. An application that must run nothing uses `interruptUnsafe`. Making cooperative cancel skip the body would need a new cancellation path. |
-| D22 | Hook time and the body's slice | keep the hook inside the body's slice with every timeout a failure; or: a timeout set by the invocation's budget is `WorkflowDeadline`, a `minBodyMs` floor before the send, the body's slice measured from the commit, and a deadline set by the invocation recorded as `interrupt` | **The second**, only with `activation` configured. **In**, new. | Otherwise a claim reached late in a batch commits with almost no body time, hands off at once and records `timedYield` with no progress, a false stall the engine makes and the very signal the hook parks on, and a healthy hook cut short there is deferred and reported as failing. Without `activation`, today's timing stays, including claims sent with 1 ms of budget. |
+| D22 | Hook time and the body's slice | keep the hook inside the body's slice with every timeout a failure; or: a timeout set by the invocation's budget is `WorkflowDeadline`, a `minBodyMs` floor before the send, the body's slice measured from the commit, and a deadline handoff after less than `minBodyMs` of body time recorded as `interrupt` | **The second.** The floor, the slice restart and the budget rule apply only with `activation` configured; the classification uses the default `minBodyMs` without it. **In**, new. | Otherwise a claim reached late in a batch commits with almost no body time, hands off at once and records `timedYield` with no progress, a false stall the engine makes and the very signal the hook parks on, and a healthy hook cut short there is deferred and reported as failing. Classifying by which bound ended the slice instead would make every Lambda deadline handoff `interrupt`, since `remainingMillis` usually binds there. Without `activation`, today's timing stays, including claims sent with 1 ms of budget. |
 | D23 | What "reported exactly once" means (acceptance 1) | the hook is called exactly once per predecessor; the hook's items commit exactly once, with the hook called at least once | **Items exactly once.** **Changed** from the issue's wording. | A call can't be exactly once: a crash or a lost race after the hook and before the commit loses the call's outcome, and duplicate hints make such races routine. Test 1(a) expects A to be reported again. Exactly once applies to what commits. |
 | D24 | `Park` on an image with a pending explicit resume | honour it (the resume is consumed); override it once; refuse the claim | **Override once**, exposing `resumeRequested`. **In**, new. | A park writes `pending: "none"`, so honouring it drops the operator's resume silently; `pause` refuses to park in the same case. The claim clears `pending`, so the override costs one activation per explicit wake. |
-| D25 | A `problem` stop (one engine call failing in the body) | report it as `ownerDeath`; write a best-effort Yield with a new `lastEnd` | **Report it as `ownerDeath`**, and document it. **In**, new. | A write after a storage failure would usually fail too, and an owner whose authority is uncertain shouldn't write. The guide warns that sustained throttling can look like repeated deaths. |
+| D25 | A `problem` stop (one engine call failing in the body) | report it as `ownerDeath`; write a best-effort Yield with a new `lastEnd` | **Report it as `ownerDeath`**, counted in `stalls.deaths` apart from idle yields (D18), and document it. **In**, new. | A write after a storage failure would usually fail too, and an owner whose authority is uncertain shouldn't write. The guide warns that sustained throttling can look like repeated deaths, and the sample parks on deaths at a higher threshold. |
 
 D1 to D21 keep their numbers. This revision changed the recommendation of D10 and D18, the rationale of D6, D12, D13, D17 and D21, and added D22 to D25.
 
@@ -544,7 +549,7 @@ D1 to D21 keep their numbers. This revision changed the recommendation of D10 an
 
 Findings from the design review not applied as proposed, one sentence each:
 
-* **Storing the slice the predecessor actually had**, so the hook can discount starved yields: not added, because recording a deadline set by the invocation as `interrupt` (D22) keeps starved yields out of `timedYield` without another attribute.
+* **Storing the slice the predecessor actually had**, so the hook can discount starved yields: not added as an attribute, because the release already measures its body time and records a deadline handoff after less than `minBodyMs` as `interrupt` (D22), which keeps starved yields out of `timedYield` and out of the counts.
 * **A durable disposition for a `problem` stop**, distinct from owner death: not applied (D25), because it needs a write after a storage failure from an owner whose authority is uncertain, which would usually fail as well.
 * **Making the hook failure the service method's public error type**: not applied, because with the service opaque there is no public method, so both error classes stay internal (D12).
 * **Honouring `Park` while cancelling only when the predecessor is `ownerDeath`**: not chosen, because a body whose replay outlives its slice loops the same way through timed yields, so the hook decides in every case (D10).
