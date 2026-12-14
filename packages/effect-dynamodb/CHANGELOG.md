@@ -1,5 +1,12 @@
 # effect-dynamodb
 
+## 1.50.1
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @effect-dynamodb/schema@1.50.1
+
 ## 1.50.0
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@effect-dynamodb/workflow",
-  "version": "1.50.0",
+  "version": "1.50.1",
   "description": "Durable Effect workflows backed by DynamoDB",
   "type": "module",
   "license": "MIT",

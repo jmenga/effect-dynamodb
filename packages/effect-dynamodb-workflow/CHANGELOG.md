@@ -1,5 +1,13 @@
 # @effect-dynamodb/workflow
 
+## 1.50.1
+
+### Patch Changes
+
+- [`41aabb2`](https://github.com/jmenga/effect-dynamodb/commit/41aabb25cd04eeea65c326de8443a391af821a0f) Thanks [@mixja](https://github.com/mixja)! - A running workflow no longer loses its execution to a slow header read. If a read of the execution header was sent before the lease was renewed and only answered after the renewal committed, it carried the old lease. Once the clock had passed that old lease, the activation treated itself as no longer the owner and stopped, and the execution then waited for its own renewed lease to run out before anyone could pick it up again. That read is now checked against the lease this activation renewed, and only when the header still names the same owner and epoch. A header naming another owner or epoch, or a renewed lease that has really expired, still stops the activation.
+
+- [`64185a1`](https://github.com/jmenga/effect-dynamodb/commit/64185a179106b30378b2e80f324ea2f3ec3647d8) Thanks [@mixja](https://github.com/mixja)! - A worker that abandoned uninterruptible work now admits work again once that work has exited. When an activation's body or a finite queue consumer outlasted its bounded shutdown, the worker refused every later activation, finite queue consumption, hint, sweep and Lambda invocation with `WorkflowDeadline` operation `WorkerHealth` until the process restarted or the runtime was rebuilt, even after the abandoned work had finished. It now refuses only while that work is still running; its handler authority was already closed when it was abandoned. An activation interrupted while it waited for its body to retire, or as it began retiring it, left the worker healthy while that body kept running; it now holds the worker unhealthy the same way. A finite queue drive cancelled while its consumer ran let another drive start a second handler beside it until the handoff reserve had passed; the worker is now unhealthy from the moment the drive is cancelled until that consumer exits. Work that never exits still keeps the worker unhealthy, so disposing and rebuilding the runtime on `WorkerHealth` remains the advice for Lambda and long-running hosts.
+
 ## 1.50.0
 
 ### Minor Changes
