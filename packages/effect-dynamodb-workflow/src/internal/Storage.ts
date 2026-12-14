@@ -468,6 +468,12 @@ export const bindStorage: (
                   value: (input: Parameters<typeof client.transactWriteItems>[0]) =>
                     budget.pipe(Effect.andThen(() => client.transactWriteItems(input))),
                 },
+                // A retain-versioned caller item's retained-history read (#302 §7.2).
+                query: {
+                  writable: true,
+                  value: (input: Parameters<typeof client.query>[0]) =>
+                    budget.pipe(Effect.andThen(() => client.query(input))),
+                },
               }) as typeof client,
           ),
         )
@@ -508,10 +514,12 @@ export const bindStorage: (
           ),
         )
       : guarded
+    // Caller items resolve their tables here; the workflow's client and table tag win.
+    const provided = options?.context ? Context.merge(options.context, context) : context
     return validate.pipe(
       Effect.andThen(
         counted.pipe(
-          Effect.provide(context),
+          Effect.provide(provided),
           Effect.as(true),
           Effect.catch(
             Effect.fnUntraced(function* (error): Effect.fn.Return<boolean, DriverError> {
@@ -519,7 +527,13 @@ export const bindStorage: (
               // transaction still goes through ordinary reconciliation.
               if (error instanceof DynamoError && error.cause instanceof ClaimNotSent)
                 return yield* error.cause.deadline
-              if (isConflict(error)) {
+              const loss = options?.attribute?.(error)
+              if (loss !== undefined && loss !== "conflict" && options?.attribution) {
+                options.attribution.loss = loss
+                yield* signalMetrics(name, "caller-loss")
+                return false
+              }
+              if (loss === "conflict" || isConflict(error)) {
                 yield* signalMetrics(name, "conflict")
                 if (options?.resultGuard) yield* checkResultGuard(name, options.resultGuard)
                 return false
@@ -682,6 +696,7 @@ export const bindStorage: (
   }
 
   return {
+    table,
     entities,
     read,
     snapshot,
@@ -700,6 +715,7 @@ export const bindStorage: (
 })
 
 export type Storage = {
+  readonly table: StoreTable
   readonly entities: TypedClient<StoreTable["entities"]>["entities"]
   readonly read: <A, E>(
     name: string,
@@ -760,7 +776,21 @@ type CommitOptions = {
   readonly requireBudget?: Effect.Effect<void, WorkflowDeadline> | undefined
   /** The activation whose journal this write adds to (#302 §5). */
   readonly progress?: Pick<Owner, "journal"> | undefined
+  /**
+   * Attributes a failure of a transaction carrying caller items (#302 §7.3):
+   * "conflict" is the engine's, anything else is recorded in `attribution`
+   * and returned as an uncommitted write.
+   */
+  readonly attribute?: (error: unknown) => CallerLoss | undefined
+  readonly attribution?: { loss?: Exclude<CallerLoss, "conflict"> }
+  /** Services the caller items' tables need, under the workflow's own. */
+  readonly context?: Context.Context<never>
 }
+
+export type CallerLoss = "conflict" | "caller" | "ambiguous" | "terminal"
+
+/** Every attempt `conflicts` makes: the first and its retries. */
+export const conflictAttempts = 7
 
 type HeaderGuard = {
   readonly bodyAdmission?: boolean
@@ -854,7 +884,7 @@ export function conflicts<A, R>(
           Effect.succeed(Duration.min(duration, Duration.seconds(1))),
         ),
       ),
-      times: 6,
+      times: conflictAttempts - 1,
       while: (error) => error._tag === "WorkflowConditionalConflict",
     }),
     Effect.catchTag("WorkflowConditionalConflict", () =>

@@ -1,24 +1,46 @@
-import { Clock, Effect, Exit, Option, type Schema, Scope } from "effect"
-import { Expression, Transaction } from "effect-dynamodb"
+import {
+  Cause,
+  Clock,
+  Context,
+  Effect,
+  Exit,
+  Fiber,
+  Option,
+  type Schema,
+  Scope,
+  Tracer,
+} from "effect"
+import { ConsumedCapacity, Entity, Expression, Transaction } from "effect-dynamodb"
+import type { Activation } from "../ActivationHook.js"
 import {
   type DriverError,
   type ExecutionKey,
-  type WorkflowDeadline,
+  WorkflowDeadline,
   WorkflowExpired,
 } from "../Errors.js"
 import type { Disposition } from "../WorkflowDriver.js"
+import {
+  type FailureCause,
+  type RefusalProblem,
+  WorkflowActivationFailed,
+  WorkflowActivationRefused,
+} from "./ActivationErrors.js"
 import type { ActiveHeader, Header, Ticket, TraceContext } from "./Definitions.js"
+import type { HandlerFailed, HookInternals } from "./HookInternals.js"
 import { claimedFields, type Ending, type Lineage, lineageOf } from "./Predecessor.js"
 import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
 import { claimCheck, claimUseMargin, currentClaim, currentClaimGuard } from "./QueueClaim.js"
 import {
   activeHeader,
+  type CallerLoss,
+  conflictAttempts,
   conflicts,
   digestTarget,
   hasOwner,
   lost,
   type Owner,
   observeDelivery,
+  observeMillis,
   observePins,
   operation,
   operationCapacity,
@@ -59,7 +81,94 @@ export type Release =
   | { readonly kind: "suspend"; readonly failed: boolean; readonly data: Schema.Json }
   | { readonly kind: "block"; readonly data: Schema.Json }
 
-export function execution(storage: Storage) {
+/** What claim needs from the supervisor that drives it. */
+export type ClaimRun = {
+  readonly registered: (revision: string) => Effect.Effect<void, DriverError>
+  /** The suspended result a hook park stores, encoded with the pinned registration's codec. */
+  readonly parkData: (
+    revision: string,
+    reason: string | undefined,
+  ) => Effect.Effect<Schema.Json, DriverError>
+  /** Gates the claim's planner reads and its send. */
+  readonly sendBudget: Effect.Effect<void, WorkflowDeadline>
+  readonly snapshotBudget: Effect.Effect<number>
+  readonly activate: (claim: Claim) => Effect.Effect<Disposition, DriverError>
+  /** Publishes a hook park to local result listeners. */
+  readonly parked: (key: ExecutionKey) => Effect.Effect<void>
+}
+
+/** How a failed claim carrying caller items is attributed (design #302 §7.3). */
+type Loss = CallerLoss
+
+type ClaimOutcome =
+  | { readonly _tag: "claimed"; readonly span: Tracer.Span; readonly claim: Claim }
+  | { readonly _tag: "parked" }
+  | { readonly _tag: "deferred" }
+
+type Decided = {
+  readonly _tag: "Continue" | "Park"
+  readonly writes: readonly Write[]
+  readonly reason?: string
+}
+
+const maxReasonBytes = 1024
+const utf8 = new TextEncoder()
+const transientCodes = new Set([
+  "ThrottlingError",
+  "ProvisionedThroughputExceeded",
+  "RequestLimitExceeded",
+  "InternalServerError",
+])
+
+const tagOf = (error: unknown) =>
+  typeof error === "object" && error !== null && "_tag" in error ? error._tag : undefined
+
+const conditionCheck = Symbol.for("effect-dynamodb/ConditionCheck")
+
+type DescribedEntity = { readonly _tableTag?: { readonly key: string } }
+
+/** The entity a transaction descriptor writes, or undefined for anything else. */
+function entityOf(write: unknown): DescribedEntity | undefined {
+  if (typeof write !== "object" || write === null) return undefined
+  if (conditionCheck in write) return (write as { readonly _entity?: DescribedEntity })._entity
+  const info = Entity.extractTransactable(write)
+  return info && info.opType !== "get" ? (info.entity as DescribedEntity) : undefined
+}
+
+const elapsedMillis = (start: bigint, now: bigint) => Number(now - start) / 1000000
+
+/**
+ * The driver's references a hook keeps over its captured context: the clock,
+ * the tracer, the parent span and the current capacity operation, so its span
+ * nests under the activation and its requests under the claim (design #302 §3).
+ */
+function driverReferences(context: Context.Context<never>): Context.Context<never> {
+  const kept = ConsumedCapacity.detachContext(context)
+  const perCall = new Map([...context.mapUnsafe].filter(([key]) => !kept.mapUnsafe.has(key)))
+  return Context.makeUnsafe<never>(perCall).pipe(
+    Context.add(Clock.Clock, Context.get(context, Clock.Clock)),
+    Context.add(Tracer.Tracer, Context.get(context, Tracer.Tracer)),
+  ) as Context.Context<never>
+}
+
+/**
+ * Runs the hook in a detached fiber that keeps the caller's context, awaited
+ * with a timeout, so an uninterruptible hook can't hold the invocation.
+ */
+function awaitHook<A>(effect: Effect.Effect<A, HandlerFailed>, timeoutMs: number) {
+  return Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const worker = yield* Effect.forkDetach(Effect.interruptible(effect))
+      const outcome = yield* restore(
+        Fiber.await(worker).pipe(Effect.timeoutOption(timeoutMs)),
+      ).pipe(Effect.onInterrupt(() => Effect.sync(() => worker.interruptUnsafe())))
+      if (Option.isNone(outcome)) worker.interruptUnsafe()
+      return outcome
+    }),
+  )
+}
+
+export function execution(storage: Storage, hook?: HookInternals) {
   const { entities: e, settings, snapshot, commit } = storage
   const run = (key: ExecutionKey) => e.DueWork.get({ workId: workId("run", key) })
   const readRun = (name: string, key: ExecutionKey) =>
@@ -489,19 +598,212 @@ export function execution(storage: Storage) {
     )
   }
 
-  const claim = Effect.fnUntraced(function* (
-    candidate: Ticket,
-    key: ExecutionKey,
-    registered: (revision: string) => Effect.Effect<void, DriverError>,
-    requireBudget: Effect.Effect<void, WorkflowDeadline>,
-    snapshotBudget: Effect.Effect<number>,
-    activate: (claim: Claim) => Effect.Effect<Disposition, DriverError>,
-  ) {
+  /** Classifies a failed claim transaction that carries caller items (design #302 §7.3). */
+  const attribute =
+    (engineItems: number) =>
+    (error: unknown): Loss | undefined => {
+      if (Transaction.isTooManyItems(error)) return "terminal"
+      switch (tagOf(error)) {
+        case "TransactionCancelled": {
+          const { reasons } = error as { readonly reasons: readonly { readonly code?: string }[] }
+          const codes = reasons.map(({ code }) => code ?? "None")
+          if (codes.some((code) => transientCodes.has(code))) return undefined
+          const lost = (code: string) =>
+            code === "ConditionalCheckFailed" || code === "TransactionConflict"
+          if (codes.slice(0, engineItems).some(lost)) return "conflict"
+          const caller = codes.slice(engineItems).filter((code) => code !== "None")
+          if (caller.length === 0) return undefined
+          return caller.every(lost) ? "caller" : "terminal"
+        }
+        case "OptimisticLockError":
+        case "ConcurrentModification":
+          return "ambiguous"
+        case "UniqueConstraintViolation":
+        case "ItemNotFound":
+        case "ConditionalCheckFailed":
+        case "RefNotFound":
+        case "TransactionOverflow":
+          return "terminal"
+        case "ValidationError": {
+          const { entityType, operation } = error as {
+            readonly entityType?: string
+            readonly operation?: string
+          }
+          return !entityType?.startsWith("Wf1") || operation === "transactWrite"
+            ? "terminal"
+            : undefined
+        }
+        default:
+          return undefined
+      }
+    }
+
+  /** The decision a hook returned, checked against the library's own invariants (design #302 §7.4). */
+  const checkDecision = (value: unknown, tables: ReadonlySet<string>): Decided | RefusalProblem => {
+    if (typeof value !== "object" || value === null) return "decision"
+    const decision = value as {
+      readonly _tag?: unknown
+      readonly writes?: unknown
+      readonly reason?: unknown
+    }
+    if (decision._tag !== "Continue" && decision._tag !== "Park") return "decision"
+    if (decision.writes !== undefined && !Array.isArray(decision.writes)) return "decision"
+    const reason = decision._tag === "Park" ? decision.reason : undefined
+    if (
+      reason !== undefined &&
+      (typeof reason !== "string" || utf8.encode(reason).byteLength > maxReasonBytes)
+    )
+      return "reason"
+    const writes = (decision.writes ?? []) as readonly unknown[]
+    for (const write of writes) {
+      const owner = entityOf(write)
+      if (owner === undefined) return "write"
+      const tableKey = owner._tableTag?.key
+      if (storeEntities.has(owner) || tableKey === storage.table.Tag.key) return "store"
+      if (tableKey === undefined || !tables.has(tableKey)) return "table"
+    }
+    return {
+      _tag: decision._tag,
+      writes: writes as readonly Write[],
+      ...(typeof reason === "string" && { reason }),
+    }
+  }
+  const storeEntities: ReadonlySet<unknown> = new Set(Object.values(storage.table.entities))
+
+  const claim = Effect.fnUntraced(function* (candidate: Ticket, key: ExecutionKey, run: ClaimRun) {
+    const { registered, sendBudget, snapshotBudget, activate } = run
     const scope = yield* Effect.scope
     const driverContext = yield* Effect.context()
     const id = target(key)
     const digest = yield* digestTarget(id)
+    let attempts = 0
+    const deadline = Effect.gen(function* () {
+      return yield* new WorkflowDeadline({
+        operation: "Activate",
+        target: digest,
+        handoffKnown: false,
+      })
+    })
+    // Commits the deferral of a failed or refused hook (design #302 §9).
+    const defer = Effect.fnUntraced(function* (
+      h: ActiveHeader,
+      current: Ticket,
+      error: WorkflowActivationFailed | WorkflowActivationRefused,
+    ) {
+      const now = yield* wallMillis
+      const due = yield* checkedInt(now + settings.activation!.retryMs, "deferDue")
+      const next = storage.ticket("run", key, due, {
+        revision: h.handlerRevision,
+        readyReason: current.readyReason,
+        signalTrace: current.signalTrace,
+      })
+      const sent = yield* operationCapacity(
+        "ActivationDefer",
+        digest,
+        commit("ActivationDefer", id, [storage.hcheck(h), storage.tmove(current, next, now)], {
+          requireBudget: sendBudget,
+          reconciled: readRun("ActivationDefer", key).pipe(
+            Effect.map(([, due]) => due?.generation === next.generation),
+          ),
+        }),
+      )
+      // H or T changed: there is nothing to defer, and the new state is driven normally.
+      if (!sent) return undefined
+      yield* signalMetrics("Activate", "hook-deferred")
+      yield* Effect.logWarning("Workflow activation hook deferred").pipe(
+        Effect.annotateLogs({
+          "workflow.target": digest,
+          "workflow.error": error._tag,
+          "workflow.code": error.code,
+        }),
+      )
+      return "deferred" as const
+    })
+    const consult = (activation: Activation, span: Tracer.Span) =>
+      Effect.gen(function* () {
+        if (Option.isSome(activation.predecessor))
+          yield* Effect.annotateCurrentSpan({
+            "workflow.journal.progressed":
+              activation.journal > activation.predecessor.value.journal,
+          })
+        const budget = yield* snapshotBudget
+        const room = budget - settings.minBodyMs
+        if (room <= 0) {
+          yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "deadline" })
+          return yield* deadline
+        }
+        const timeoutMs = settings.activation!.timeoutMs
+        const bound = Math.min(timeoutMs, room)
+        const started = yield* Clock.monotonicTimeNanos
+        const context = yield* Effect.context<never>()
+        const outcome = yield* awaitHook(hook!.invoke(activation, driverReferences(context)), bound)
+        yield* observeMillis(
+          "ActivationHook",
+          elapsedMillis(started, yield* Clock.monotonicTimeNanos),
+        )
+        const failed = (cause: FailureCause) =>
+          Effect.gen(function* () {
+            yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "failed" })
+            yield* signalMetrics("Activate", "hook-failed")
+            return yield* new WorkflowActivationFailed({
+              operation: "ActivationHook",
+              target: digest,
+              cause: { _tag: cause },
+            })
+          })
+        if (Option.isNone(outcome)) {
+          // Cut short by the invocation's budget: nothing is sent and the ticket stays due.
+          if (room < timeoutMs) {
+            yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "deadline" })
+            return yield* deadline
+          }
+          return yield* failed("HookTimeout")
+        }
+        const exit = outcome.value
+        if (Exit.isFailure(exit)) {
+          const kind = Option.getOrUndefined(Cause.findErrorOption(exit.cause))?.kind
+          return yield* failed(
+            kind === "failure"
+              ? "HookFailure"
+              : kind === "defect"
+                ? "HookDefect"
+                : "HookInterrupted",
+          )
+        }
+        const checked = checkDecision(exit.value, hook!.tableKeys)
+        if (typeof checked === "string") {
+          yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "refused" })
+          yield* signalMetrics("Activate", "hook-refused")
+          return yield* new WorkflowActivationRefused({
+            operation: "ActivationHook",
+            target: digest,
+            problem: checked,
+          })
+        }
+        const overridden = checked._tag === "Park" && activation.resumeRequested
+        yield* Effect.annotateCurrentSpan({
+          "workflow.hook.decision": overridden ? "overridden" : checked._tag.toLowerCase(),
+          "workflow.hook.items": checked.writes.length,
+        })
+        if (overridden) {
+          // A park would consume the operator's pending resume with no effect (design #302 §6.4).
+          yield* signalMetrics("Activate", "park-overridden")
+          return { _tag: "Continue", writes: checked.writes } satisfies Decided
+        }
+        yield* signalMetrics("Activate", checked._tag === "Park" ? "hook-park" : "hook-continue")
+        return checked
+      }).pipe(
+        Effect.withSpan(
+          "Workflow.ActivationHook",
+          { attributes: { "workflow.target": digest }, parent: span },
+          { captureStackTrace: false },
+        ),
+        (effect) => operationCapacity("ActivationHook", digest, effect),
+      )
+
     const attempt = Effect.gen(function* () {
+      attempts++
+      const final = attempts >= conflictAttempts
       const [row, current] = yield* readRun("Claim", key)
       const sampled = yield* sampleTime
       const now = sampled.wall
@@ -510,7 +812,7 @@ export function execution(storage: Storage) {
         current.kind !== "run" ||
         current.due > now
       )
-        return Option.none()
+        return Option.none<ClaimOutcome>()
       if (!row || (row.state !== "ready" && row.state !== "running"))
         return yield* badWire("Claim", "Execution")
       const h = yield* activeHeader(row, "Claim")
@@ -519,29 +821,18 @@ export function execution(storage: Storage) {
         return yield* badWire("Claim", "DueWork")
       }
       const expired = h.state === "running" ? now - settings.skewMs : undefined
-      if (expired !== undefined && h.leaseUntil! > expired) return Option.none()
+      if (expired !== undefined && h.leaseUntil! > expired) return Option.none<ClaimOutcome>()
       yield* registered(h.handlerRevision)
       const lineage = yield* lineageOf(h)
       const epoch = yield* checkedInt(h.epoch + 1, "epoch")
-      const leaseUntil = yield* checkedInt(now + settings.leaseMs, "leaseUntil")
-      const due = yield* checkedInt(leaseUntil + settings.skewMs, "recoveryDue")
-      const owner: Owner = {
-        key,
-        epoch,
-        owner: uuid(),
-        runId: uuid(),
-        open: true,
-        safeUntil: leaseUntil - settings.skewMs,
-        clockAnchor: sampled,
-        journal: { claim: lineage.journal, count: 0 },
-      }
-      const recovery = storage.ticket("run", key, due, { revision: h.handlerRevision })
+      const ownerId = uuid()
       const reason =
         expired !== undefined
           ? "takeover"
           : h.cancel !== "none"
             ? "cleanup"
             : (current.readyReason ?? (h.epoch === 0 ? "run" : "handoff"))
+      const disposition = Option.getOrUndefined(lineage.predecessor)?.disposition
       const activationScope = yield* Scope.fork(scope)
       const span = yield* makeActivationSpan(
         driverContext,
@@ -551,58 +842,164 @@ export function execution(storage: Storage) {
         reason,
         current,
         expired === undefined ? current.due : h.leaseUntil! + settings.skewMs,
+        disposition,
       ).pipe(Effect.provideService(Scope.Scope, activationScope))
       return yield* operationSpan(
         "Claim",
         digest,
         Effect.gen(function* () {
           const trace = traceContextOf(span)
-          const next = {
-            ...withoutRevision(h),
-            state: "running",
-            owner: owner.owner,
+          let decided: Decided = { _tag: "Continue", writes: [] }
+          let leaseSample = sampled
+          if (hook) {
+            const activation: Activation = {
+              workflowName: key.workflowName,
+              executionId: key.executionId,
+              revision: h.handlerRevision,
+              owner: ownerId,
+              epoch,
+              reason,
+              cancelling: h.cancel !== "none",
+              resumeRequested: h.pending === "explicit",
+              journal: lineage.journal,
+              stalls: lineage.stalls,
+              predecessor: lineage.predecessor,
+            }
+            const consulted = yield* Effect.result(consult(activation, span))
+            if (consulted._tag === "Failure") {
+              const error = consulted.failure
+              if (
+                error._tag !== "WorkflowActivationFailed" &&
+                error._tag !== "WorkflowActivationRefused"
+              )
+                return yield* Effect.fail(error)
+              const deferred = yield* defer(h, current, error)
+              return deferred ? Option.some<ClaimOutcome>({ _tag: "deferred" }) : undefined
+            }
+            decided = consulted.success
+            // Hook time doesn't eat the new owner's lease (design #302 §3, step 5).
+            leaseSample = yield* sampleTime
+          }
+          const leaseUntil = yield* checkedInt(leaseSample.wall + settings.leaseMs, "leaseUntil")
+          const due = yield* checkedInt(leaseUntil + settings.skewMs, "recoveryDue")
+          const owner: Owner = {
+            key,
             epoch,
-            leaseUntil,
-            pending: "none",
-            pendingTrace: undefined,
-            failedPark: false,
-            activationTrace: trace,
-            ...claimedFields(lineage),
-          } as const
-          yield* requireBudget
-          const committed = yield* commit(
-            "Claim",
-            id,
-            [
-              storage.hreplace(
-                h,
-                next,
-                undefined,
-                undefined,
-                expired === undefined ? undefined : { expired },
-              ),
-              storage.tmove(current, recovery, now),
-            ],
-            {
-              requireBudget,
-              reconciled: readRun("Claim", key).pipe(
-                Effect.flatMap(([actual, due]) =>
-                  wallMillis.pipe(
+            owner: ownerId,
+            runId: uuid(),
+            open: true,
+            safeUntil: leaseUntil - settings.skewMs,
+            clockAnchor: leaseSample,
+            journal: { claim: lineage.journal, count: 0 },
+          }
+          const recovery = storage.ticket("run", key, due, { revision: h.handlerRevision })
+          const park = decided._tag === "Park"
+          const parkData = park ? yield* run.parkData(h.handlerRevision, decided.reason) : undefined
+          const next = park
+            ? ({
+                ...withoutRevision(h),
+                ...claimedFields(lineage),
+                state: "parked",
+                owner: undefined,
+                epoch,
+                leaseUntil: undefined,
+                pending: "none",
+                pendingTrace: undefined,
+                failedPark: true,
+                activationTrace: trace,
+                lastOwner: ownerId,
+                lastEnd: "parked",
+              } as const)
+            : ({
+                ...withoutRevision(h),
+                state: "running",
+                owner: ownerId,
+                epoch,
+                leaseUntil,
+                pending: "none",
+                pendingTrace: undefined,
+                failedPark: false,
+                activationTrace: trace,
+                ...claimedFields(lineage),
+              } as const)
+          const headerWrite = storage.hreplace(
+            h,
+            next,
+            undefined,
+            undefined,
+            expired === undefined ? undefined : { expired },
+          )
+          const engine: readonly Write[] = park
+            ? [
+                headerWrite,
+                e.RunResult.create({ ...key, wire, kind: "suspended", data: parkData! }),
+                storage.tdelete(current, now),
+              ]
+            : [headerWrite, storage.tmove(current, recovery, now)]
+          yield* sendBudget
+          const attribution: { loss?: Exclude<Loss, "conflict"> } = {}
+          const callers = decided.writes
+          const committed = yield* commit("Claim", id, [...engine, ...callers], {
+            requireBudget: sendBudget,
+            ...(callers.length > 0 && {
+              attribute: attribute(engine.length),
+              attribution,
+              context: hook!.tables,
+            }),
+            ...(park && {
+              resultGuard: { header: h, expected: undefined },
+              payload: { entity: "RunResult", field: "data", value: parkData, internal: true },
+            }),
+            reconciled: park
+              ? storage
+                  .header("Claim", key)
+                  .pipe(
                     Effect.map(
-                      (time) =>
-                        hasOwner(actual, owner, time + settings.skewMs, settings.skewMs) &&
-                        due?.generation === recovery.generation,
+                      (actual) =>
+                        Option.isSome(actual) &&
+                        actual.value.state === "parked" &&
+                        actual.value.epoch === epoch &&
+                        actual.value.lastOwner === ownerId,
+                    ),
+                  )
+              : readRun("Claim", key).pipe(
+                  Effect.flatMap(([actual, due]) =>
+                    wallMillis.pipe(
+                      Effect.map(
+                        (time) =>
+                          hasOwner(actual, owner, time + settings.skewMs, settings.skewMs) &&
+                          due?.generation === recovery.generation,
+                      ),
                     ),
                   ),
                 ),
-              ),
-            },
-          )
-          if (!committed) return undefined
+          })
+          if (!committed) {
+            const loss = attribution.loss
+            if (loss === undefined) return undefined
+            // Only the final attempt's loss decides; earlier ones rerun the hook on a fresh snapshot.
+            if ((loss === "caller" || loss === "ambiguous") && !final) return undefined
+            if (loss !== "caller") {
+              const [latest] = yield* snapshot("Claim", id, e.Execution.get(key))
+              if (latest?.revision !== h.revision) return undefined
+            }
+            yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "failed" })
+            yield* signalMetrics("Activate", "hook-failed")
+            const error = new WorkflowActivationFailed({
+              operation: "ActivationHook",
+              target: digest,
+              cause: { _tag: loss === "terminal" ? "CallerItemsRefused" : "CallerConditionsLost" },
+            })
+            const deferred = yield* defer(h, current, error)
+            return deferred ? Option.some<ClaimOutcome>({ _tag: "deferred" }) : undefined
+          }
+          if (disposition) yield* signalMetrics("Activate", `predecessor-${disposition}`)
+          if (park) return Option.some<ClaimOutcome>({ _tag: "parked" })
           const committedAt = yield* Clock.monotonicTimeNanos
           yield* confirmOwner(owner, "Claim")
           if (expired !== undefined) yield* signalMetrics("TakeOver", "claimed")
-          return Option.some({
+          return Option.some<ClaimOutcome>({
+            _tag: "claimed",
             span,
             claim: {
               owner,
@@ -613,11 +1010,18 @@ export function execution(storage: Storage) {
               committed: committedAt,
             },
           })
-        }).pipe(Effect.catchTag("WorkflowOwnershipLost", () => Effect.succeed(Option.none()))),
+        }).pipe(
+          Effect.catchTag("WorkflowOwnershipLost", () =>
+            Effect.succeed(Option.none<ClaimOutcome>()),
+          ),
+        ),
       ).pipe(
         Effect.withParentSpan(span, { captureStackTrace: false }),
         Effect.onExit((exit) =>
-          Exit.isSuccess(exit) && exit.value && Option.isSome(exit.value)
+          Exit.isSuccess(exit) &&
+          exit.value &&
+          Option.isSome(exit.value) &&
+          exit.value.value._tag === "claimed"
             ? Effect.void
             : Scope.close(activationScope, exit),
         ),
@@ -628,8 +1032,14 @@ export function execution(storage: Storage) {
       Effect.provideService(SnapshotBudget, snapshotBudget),
     )
     if (Option.isNone(claimed)) return "stale" as const
-    return yield* activate(claimed.value.claim).pipe(
-      Effect.withParentSpan(claimed.value.span, { captureStackTrace: false }),
+    const outcome = claimed.value
+    if (outcome._tag === "deferred") return "yielded" as const
+    if (outcome._tag === "parked") {
+      yield* run.parked(key)
+      return "advanced" as const
+    }
+    return yield* activate(outcome.claim).pipe(
+      Effect.withParentSpan(outcome.span, { captureStackTrace: false }),
     )
   }, Effect.scoped)
 

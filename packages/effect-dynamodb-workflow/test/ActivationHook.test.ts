@@ -1,0 +1,1067 @@
+import type { AttributeValue, TransactWriteItem } from "@aws-sdk/client-dynamodb"
+import { it } from "@effect/vitest"
+import { Cause, Clock, Deferred, Effect, Fiber, Layer, Option, Schema, Tracer } from "effect"
+import { TestClock } from "effect/testing"
+import { Activity, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
+import {
+  ConsumedCapacity,
+  DynamoClient,
+  DynamoError,
+  DynamoSchema,
+  Entity,
+  Table,
+  type TableConfig,
+} from "effect-dynamodb"
+import { describe, expect } from "vitest"
+import { ActivationHook, DynamoWorkflow, type Options, WorkflowDriver } from "../src/index.js"
+import { config, entity, memory, route } from "./helpers/Memory.js"
+import { recordedSpan, recordingTracer, spanContext } from "./helpers/RecordingTracer.js"
+
+type Item = Record<string, AttributeValue>
+
+const n = (item: Item | undefined, field: string) =>
+  item?.[field]?.N === undefined ? undefined : Number(item[field]!.N)
+
+const AppSchema = DynamoSchema.make({ name: "app", version: 1 })
+const Displaced = Entity.make({
+  entityType: "Displaced",
+  model: Schema.Struct({
+    id: Schema.String,
+    epoch: Schema.Number,
+    owner: Schema.String,
+    disposition: Schema.String,
+  }),
+  primaryKey: {
+    pk: { field: "pk", composite: ["id"] },
+    sk: { field: "sk", composite: ["epoch"] },
+  },
+})
+const Slot = Entity.make({
+  entityType: "Slot",
+  model: Schema.Struct({ id: Schema.String, slot: Schema.String }),
+  primaryKey: { pk: { field: "pk", composite: ["id"] }, sk: { field: "sk", composite: [] } },
+  unique: { slot: ["slot"] },
+})
+const AppTable = Table.make({ schema: AppSchema, entities: { Displaced, Slot } })
+const Undeclared = Entity.make({
+  entityType: "Undeclared",
+  model: Schema.Struct({ id: Schema.String }),
+  primaryKey: { pk: { field: "pk", composite: ["id"] }, sk: { field: "sk", composite: [] } },
+})
+// Registers Undeclared on a table the hook doesn't declare.
+Table.make({
+  schema: DynamoSchema.make({ name: "other", version: 1 }),
+  entities: { Undeclared },
+})
+
+const appDb = DynamoClient.make({ entities: { Displaced, Slot }, tables: { AppTable } })
+
+const Flow = Workflow.make("HookFlow", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+const routes = { routes: { HookFlow: route } }
+const gate = DurableDeferred.make("hook-gate")
+const done = (id: string) =>
+  DurableDeferred.succeed(gate, {
+    token: DurableDeferred.tokenFromExecutionId(gate, { workflow: Flow, executionId: id }),
+    value: undefined,
+  })
+
+/** A store whose activation hook is `onActivation`, with an application table "app" beside it. */
+function hooked(
+  options: Options & { readonly activation: NonNullable<Options["activation"]> },
+  onActivation: (
+    activation: ActivationHook.Activation,
+  ) => Effect.Effect<ActivationHook.Decision, unknown, DynamoClient | TableConfig>,
+  hookOptions:
+    | { readonly tables?: ReadonlyArray<Table.Table> }
+    | ((store: DynamoWorkflow.Backend<never>) => {
+        readonly tables?: ReadonlyArray<Table.Table>
+      }) = {
+    tables: [AppTable],
+  },
+  wrapHook: <A, E, R>(layer: Layer.Layer<A, E, R>) => Layer.Layer<A, E, R> = (layer) => layer,
+) {
+  const env = memory(options)
+  const services = Layer.mergeAll(env.layer, AppTable.layer({ name: "app" }))
+  const hook = wrapHook(
+    ActivationHook.layer(
+      onActivation,
+      typeof hookOptions === "function" ? hookOptions(env.store) : hookOptions,
+    ),
+  ).pipe(Layer.provide(services))
+  const backend = env.store.layer(options).pipe(Layer.provide(hook), Layer.provide(env.layer))
+  return { ...env, backend, services }
+}
+
+/** Runs `assert` on the effect's value. */
+const verify =
+  <A>(assert: (a: A) => void) =>
+  <E, R>(self: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(self, (a) => Effect.sync(() => assert(a)))
+
+type Env = Pick<ReturnType<typeof memory>, "table" | "rows">
+
+const sends = (env: Env) =>
+  env.table.requests
+    .filter(({ command }) => command === "TransactWriteItems")
+    .map(({ input }) => (input.TransactItems ?? []) as TransactWriteItem[])
+
+const runTicket = (env: Env, id: string) =>
+  env.rows("DueWork").find((row) => row.kind?.S === "run" && row.target?.L?.[1]?.S === id)
+
+describe("the activation hook", () => {
+  it.effect(
+    "runs on every claim with the predecessor, and its writes commit with the claim",
+    () => {
+      const seen: ActivationHook.Activation[] = []
+      let executed = 0
+      const env = hooked({ ...config, ...routes, activation: {} }, (activation) =>
+        Effect.gen(function* () {
+          seen.push(activation)
+          const db = yield* appDb
+          const writes = Option.match(activation.predecessor, {
+            onNone: () => [],
+            onSome: (p) => [
+              db.entities.Displaced.create({
+                id: activation.executionId,
+                epoch: p.epoch,
+                owner: p.owner,
+                disposition: p.disposition,
+              }),
+            ],
+          })
+          return ActivationHook.Continue({ writes })
+        }),
+      )
+      const live = Flow.toLayer(() =>
+        Effect.gen(function* () {
+          yield* Activity.make({ name: "a", execute: Effect.sync(() => void executed++) })
+          yield* DurableDeferred.await(gate)
+          return "done"
+        }),
+      ).pipe(Layer.provideMerge(env.backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "replay" }, { discard: true })
+        expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+        const firstOwner = env.run(id).lastOwner?.S
+        expect(seen).toHaveLength(1)
+        expect(seen[0]).toEqual({
+          workflowName: "HookFlow",
+          executionId: id,
+          revision: "1",
+          owner: firstOwner,
+          epoch: 1,
+          reason: "run",
+          cancelling: false,
+          resumeRequested: false,
+          journal: 0,
+          stalls: { deaths: 0, idleYields: 0 },
+          predecessor: Option.none(),
+        })
+        yield* done(id)
+        expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+        expect(env.run(id).terminalKind?.S).toBe("complete")
+        // The hook runs on replay, and the activity before the suspension ran once.
+        expect(seen.map((a) => a.reason)).toEqual(["run", "wake"])
+        expect(executed).toBe(1)
+        expect(seen[1]).toMatchObject({
+          epoch: 2,
+          journal: 1,
+          predecessor: Option.some({
+            owner: firstOwner,
+            epoch: 1,
+            disposition: "suspended",
+            journal: 0,
+          }),
+        })
+        // The accounting row went in the claim transaction, after the engine's two items.
+        const claim = sends(env).find((items) =>
+          items.some(({ Put }) => Put?.Item?.__edd_e__?.S === "Displaced"),
+        )!
+        expect(claim.map((item) => entity(item.Put?.Item) ?? Object.keys(item)[0])).toEqual([
+          "Wf1Execution",
+          "Wf1DueWork",
+          "Displaced",
+        ])
+        const rows = [...env.table.items.values()].filter((item) => entity(item) === "Displaced")
+        expect(rows.map((row) => [n(row, "epoch"), row.owner?.S, row.disposition?.S])).toEqual([
+          [1, firstOwner, "suspended"],
+        ])
+      }).pipe(Effect.provide(live, { local: true }))
+    },
+  )
+  it.effect("parks instead of claiming, and every later claim honours the park", () => {
+    const seen: ActivationHook.Activation[] = []
+    const decisions: ActivationHook.Decision[] = [
+      ActivationHook.Park({ reason: "stalled" }),
+      ActivationHook.Park(),
+      ActivationHook.Continue(),
+    ]
+    let bodies = 0
+    const env = hooked({ ...config, ...routes, activation: {} }, (activation) =>
+      Effect.sync(() => {
+        seen.push(activation)
+        return decisions[seen.length - 1]!
+      }),
+    )
+    const live = Flow.toLayer(() =>
+      Effect.gen(function* () {
+        bodies++
+        yield* DurableDeferred.await(gate)
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "park" }, { discard: true })
+      const hint = env.ticket("run", id)
+      const reads = env.table.requests.length
+      expect(yield* driver.drive(hint)).toBe("advanced")
+      expect(bodies).toBe(0)
+      // The Invocation is never read: no payload load, no replay.
+      expect(
+        env.table.requests
+          .slice(reads)
+          .some(({ input }) => JSON.stringify(input).includes("Wf1Invocation")),
+      ).toBe(false)
+      const h = env.run(id)
+      expect({
+        state: h.state?.S,
+        failedPark: h.failedPark?.BOOL,
+        epoch: n(h, "epoch"),
+        owner: h.owner?.S,
+        lastOwner: h.lastOwner?.S,
+        lastEnd: h.lastEnd?.S,
+        pending: h.pending?.S,
+      }).toEqual({
+        state: "parked",
+        failedPark: true,
+        epoch: 1,
+        owner: undefined,
+        lastOwner: seen[0]!.owner,
+        lastEnd: "parked",
+        pending: "none",
+      })
+      expect(runTicket(env, id)).toBeUndefined()
+      expect(env.rows("RunResult").map((row) => row.kind?.S)).toEqual(["suspended"])
+      const polled = yield* Flow.poll(id)
+      expect(polled).toMatchObject({ _tag: "Some", value: { _tag: "Suspended" } })
+      // The park went in one transaction: header, result, ticket delete.
+      const park = sends(env).at(-1)!
+      expect(
+        park.map((item) => [Object.keys(item)[0], entity(item.Put?.Item ?? item.Delete?.Key)]),
+      ).toEqual([
+        ["Put", "Wf1Execution"],
+        ["Put", "Wf1RunResult"],
+        ["Delete", undefined],
+      ])
+
+      // A deferred completion, a stale hint and a sweep leave it parked.
+      yield* done(id)
+      expect(env.run(id).state?.S).toBe("parked")
+      expect(yield* driver.drive(hint)).toBe("stale")
+      yield* driver.sweep()
+      expect(seen).toHaveLength(1)
+      expect(bodies).toBe(0)
+
+      // An explicit resume consults the hook again, which parks again.
+      yield* Flow.resume(id)
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(seen[1]).toMatchObject({
+        reason: "wake",
+        epoch: 2,
+        predecessor: Option.some({ owner: seen[0]!.owner, epoch: 1, disposition: "parked" }),
+      })
+      expect(env.run(id).state?.S).toBe("parked")
+      expect(bodies).toBe(0)
+
+      // Resumed and continued, the body runs and replays the completion.
+      yield* Flow.resume(id)
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(bodies).toBe(1)
+      expect(env.run(id).terminalKind?.S).toBe("complete")
+    }).pipe(Effect.provide(live, { local: true }))
+  })
+
+  it.effect("honours a park while cancelling, keeping the cancellation pending", () => {
+    const seen: ActivationHook.Activation[] = []
+    let park = true
+    let bodies = 0
+    const env = hooked({ ...config, ...routes, activation: {} }, (activation) =>
+      Effect.sync(() => {
+        seen.push(activation)
+        return park ? ActivationHook.Park() : ActivationHook.Continue()
+      }),
+    )
+    const live = Flow.toLayer(() =>
+      Effect.gen(function* () {
+        bodies++
+        yield* DurableDeferred.await(gate)
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "cancel" }, { discard: true })
+      park = false
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(bodies).toBe(1)
+      park = true
+      yield* Flow.interrupt(id)
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(seen.at(-1)).toMatchObject({ reason: "cleanup", cancelling: true })
+      expect(env.run(id).state?.S).toBe("parked")
+      expect(env.run(id).cancel?.S).toBe("cooperative")
+      expect(bodies).toBe(1)
+      // A second interrupt is a no-op, and an automatic wake leaves it parked.
+      yield* Flow.interrupt(id)
+      yield* done(id)
+      expect(env.run(id).state?.S).toBe("parked")
+      // A resume leads to a cleanup claim, which may continue into compensation.
+      park = false
+      yield* Flow.resume(id)
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(seen.at(-1)).toMatchObject({
+        reason: "cleanup",
+        cancelling: true,
+        predecessor: Option.some({ disposition: "parked" }),
+      })
+      expect(env.run(id).state?.S).toBe("terminal")
+    }).pipe(Effect.provide(live, { local: true }))
+  })
+
+  it.effect("settles a hook park on a hard interrupt without calling the hook", () => {
+    let calls = 0
+    const env = hooked({ ...config, ...routes, activation: {} }, () =>
+      Effect.sync(() => {
+        calls++
+        return ActivationHook.Park()
+      }),
+    )
+    const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "hard" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      yield* WorkflowEngine.WorkflowEngine.use((engine) => engine.interruptUnsafe(Flow, id))
+      expect(yield* driver.drive(env.ticket("settle", id))).toBe("advanced")
+      expect(env.run(id).terminalKind?.S).toBe("interruptedHard")
+      expect(calls).toBe(1)
+    }).pipe(Effect.provide(live, { local: true }))
+  })
+})
+
+/** Drives `id`'s run ticket with `decide` as the hook and returns what is left behind. */
+const deferredBy = (
+  decide: (
+    activation: ActivationHook.Activation,
+  ) => Effect.Effect<unknown, unknown, DynamoClient | TableConfig>,
+  options: Partial<Options> = {},
+  prepare?: (id: string) => Effect.Effect<void, unknown, DynamoClient | TableConfig>,
+  fault?: (env: ReturnType<typeof hooked>, id: string) => void,
+) => {
+  let calls = 0
+  let bodies = 0
+  const env = hooked({ ...config, ...routes, activation: { retryMs: 5000 }, ...options }, (a) =>
+    Effect.suspend(() => {
+      calls++
+      return decide(a) as Effect.Effect<
+        ActivationHook.Decision,
+        unknown,
+        DynamoClient | TableConfig
+      >
+    }),
+  )
+  const live = Flow.toLayer(() =>
+    Effect.sync(() => {
+      bodies++
+      return "done"
+    }),
+  ).pipe(Layer.provideMerge(env.backend))
+  return Effect.gen(function* () {
+    const driver = yield* WorkflowDriver
+    const id = yield* Flow.execute({ id: "deferred" }, { discard: true })
+    if (prepare) yield* prepare(id).pipe(Effect.provide(env.services), Effect.orDie)
+    fault?.(env, id)
+    const before = runTicket(env, id)!
+    const header = env.run(id)
+    const now = yield* Clock.currentTimeMillis
+    const disposition = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+    // Let a hook that never answers reach its timeout.
+    for (let i = 0; i < 400 && disposition.pollUnsafe() === undefined; i++)
+      yield* TestClock.adjust(50)
+    const outcome = yield* Fiber.await(disposition).pipe(
+      Effect.map((exit) => (exit._tag === "Success" ? exit.value : exit.cause)),
+    )
+    const after = runTicket(env, id)
+    return {
+      outcome,
+      calls,
+      bodies,
+      rows: (type: string) => [...env.table.items.values()].filter((item) => entity(item) === type),
+      header: { before: n(header, "revision"), after: n(env.run(id), "revision") },
+      state: env.run(id).state?.S,
+      ticket: {
+        moved: after?.generation?.S !== before.generation?.S,
+        delay: after ? n(after, "due")! - now : undefined,
+        kept: after?.readyReason?.S === before.readyReason?.S,
+      },
+    }
+  }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+}
+
+describe("a hook that fails or is refused defers the ticket and claims nothing", () => {
+  const expectDeferred = (result: Effect.Success<ReturnType<typeof deferredBy>>, delay = 5000) => {
+    expect(result.outcome).toBe("yielded")
+    expect(result.bodies).toBe(0)
+    expect(result.state).toBe("ready")
+    expect(result.header.after).toBe(result.header.before)
+    expect(result.ticket.moved).toBe(true)
+    expect(result.ticket.kept).toBe(true)
+    expect(result.ticket.delay).toBeGreaterThanOrEqual(delay)
+    expect(result.ticket.delay).toBeLessThan(delay + 5000)
+  }
+
+  for (const [problem, decision] of [
+    ["a value that isn't a decision", { _tag: "Nope" }],
+    ["writes that aren't a list", { _tag: "Continue", writes: "no" }],
+    ["a write that isn't a descriptor", ActivationHook.Continue({ writes: [{} as never] })],
+    [
+      "a write on a workflow store entity",
+      ActivationHook.Continue({
+        writes: [
+          DynamoWorkflow.makeStore().table.entities.Layout.put({
+            namespace: "x",
+            version: 1,
+            shards: 1,
+            slices: 1,
+            sliceHash: "x",
+            indexName: "x",
+          }) as never,
+        ],
+      }),
+    ],
+    [
+      "a write on an undeclared table",
+      ActivationHook.Continue({ writes: [Undeclared.put({ id: "x" }) as never] }),
+    ],
+    ["a park reason over 1,024 bytes", ActivationHook.Park({ reason: "é".repeat(513) })],
+  ] as const) {
+    it.effect(`refuses ${problem}`, () =>
+      deferredBy(() => Effect.succeed(decision)).pipe(
+        verify((result) => {
+          expectDeferred(result)
+          expect(result.calls).toBe(1)
+        }),
+      ),
+    )
+  }
+
+  it.effect("accepts a park reason of exactly 1,024 bytes", () =>
+    deferredBy(() => Effect.succeed(ActivationHook.Park({ reason: "é".repeat(512) }))).pipe(
+      verify((result) => {
+        expect(result.outcome).toBe("advanced")
+        expect(result.state).toBe("parked")
+      }),
+    ),
+  )
+
+  it.effect("defers a typed failure", () =>
+    deferredBy(() => Effect.fail("boom")).pipe(verify((result) => expectDeferred(result))),
+  )
+
+  it.effect("defers a defect", () =>
+    deferredBy(() => Effect.die("boom")).pipe(verify((result) => expectDeferred(result))),
+  )
+
+  it.effect("defers a hook that outlives timeoutMs, without holding the invocation", () =>
+    deferredBy(() => Effect.never.pipe(Effect.uninterruptible), {
+      activation: { timeoutMs: 100, retryMs: 5000 },
+    }).pipe(verify((result) => expectDeferred(result))),
+  )
+
+  it.effect(
+    "defers a caller condition that keeps losing, after rerunning the hook each attempt",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* deferredBy(
+          (a) =>
+            Effect.gen(function* () {
+              const db = yield* appDb
+              return ActivationHook.Continue({
+                writes: [
+                  db.entities.Displaced.create({
+                    id: a.executionId,
+                    epoch: 0,
+                    owner: "taken",
+                    disposition: "x",
+                  }),
+                ],
+              })
+            }),
+          { activationSliceMs: 30000, leaseMs: 40000 },
+          (id) =>
+            appDb.pipe(
+              Effect.flatMap((db) =>
+                db.entities.Displaced.put({
+                  id,
+                  epoch: 0,
+                  owner: "first",
+                  disposition: "x",
+                }).asEffect(),
+              ),
+              Effect.asVoid,
+            ),
+        )
+        expectDeferred(result)
+        expect(result.calls).toBe(7)
+      }),
+  )
+})
+
+describe("a write on the workflow store", () => {
+  it.effect("is refused even when the hook declares the store's own table", () => {
+    const tracing = recordingTracer()
+    let calls = 0
+    let storeEntities: DynamoWorkflow.Backend<never>["table"]["entities"]
+    const env = hooked(
+      { ...config, ...routes, activation: {} },
+      (a) =>
+        Effect.sync(() => {
+          calls++
+          return ActivationHook.Continue({
+            writes: [storeEntities.DueWork.delete({ workId: `run.${a.executionId}` }) as never],
+          })
+        }),
+      (store) => {
+        storeEntities = store.table.entities
+        return { tables: [AppTable, store.table] }
+      },
+    )
+    const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "store" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("yielded")
+      expect(calls).toBe(1)
+      const failed = tracing.latest("Workflow.ActivationHook")
+      const exit = failed.status._tag === "Ended" ? failed.status.exit : undefined
+      expect(exit?._tag === "Failure" && Cause.squash(exit.cause)).toMatchObject({
+        _tag: "WorkflowActivationRefused",
+        problem: "store",
+      })
+    }).pipe(Effect.provide(live, { local: true }), Effect.withTracer(tracing.tracer))
+  })
+})
+
+describe("attributing a cancelled claim that carries caller items", () => {
+  const writeSlot = (a: ActivationHook.Activation) =>
+    Effect.gen(function* () {
+      const db = yield* appDb
+      return ActivationHook.Continue({
+        writes: [db.entities.Slot.create({ id: `${a.executionId}-${a.epoch}`, slot: "taken" })],
+      })
+    })
+  const takeSlot = () =>
+    appDb.pipe(
+      Effect.flatMap((db) => db.entities.Slot.put({ id: "holder", slot: "taken" }).asEffect()),
+      Effect.asVoid,
+    )
+  const account = (a: ActivationHook.Activation) =>
+    Effect.gen(function* () {
+      const db = yield* appDb
+      return ActivationHook.Continue({
+        writes: [
+          db.entities.Displaced.create({
+            id: a.executionId,
+            epoch: a.epoch,
+            owner: a.owner,
+            disposition: "x",
+          }),
+        ],
+      })
+    })
+  /** Moves H's revision under the first claim transaction, as a concurrent writer would. */
+  const raceHeader = (env: ReturnType<typeof hooked>, id: string) => {
+    let raced = false
+    env.faults.beforeTransaction = (input) =>
+      Effect.sync(() => {
+        const claim = (input.TransactItems ?? []).some(
+          ({ Put }) => entity(Put?.Item) === "Wf1Execution" && Put?.Item?.state?.S === "running",
+        )
+        if (!claim || raced) return
+        raced = true
+        const h = env.run(id)
+        h.revision = { N: String(n(h, "revision")! + 1) }
+      })
+  }
+
+  it.effect("defers a caller's taken unique value at once when H is unchanged", () =>
+    deferredBy(writeSlot, {}, takeSlot).pipe(
+      verify((result) => {
+        expect(result.outcome).toBe("yielded")
+        expect(result.calls).toBe(1)
+        expect(result.bodies).toBe(0)
+        expect(result.ticket.delay).toBeGreaterThanOrEqual(5000)
+      }),
+    ),
+  )
+
+  it.effect("retries a taken unique value as a claim conflict when H also moved", () =>
+    deferredBy(writeSlot, {}, takeSlot, raceHeader).pipe(
+      verify((result) => {
+        expect(result.outcome).toBe("yielded")
+        expect(result.calls).toBe(2)
+        expect(result.ticket.delay).toBeGreaterThanOrEqual(5000)
+      }),
+    ),
+  )
+
+  it.effect(
+    "retries a lost engine condition with fresh state, committing the caller's items once",
+    () =>
+      deferredBy(account, {}, undefined, raceHeader).pipe(
+        verify((result) => {
+          expect(result.outcome).toBe("advanced")
+          expect(result.calls).toBe(2)
+          expect(result.bodies).toBe(1)
+          expect(result.rows("Displaced")).toHaveLength(1)
+        }),
+      ),
+  )
+
+  it.effect("defers a transaction over DynamoDB's item limit", () =>
+    deferredBy((a) =>
+      Effect.gen(function* () {
+        const db = yield* appDb
+        return ActivationHook.Continue({
+          writes: Array.from({ length: 99 }, (_, epoch) =>
+            db.entities.Displaced.create({
+              id: a.executionId,
+              epoch,
+              owner: a.owner,
+              disposition: "x",
+            }),
+          ),
+        })
+      }),
+    ).pipe(
+      verify((result) => {
+        expect(result.outcome).toBe("yielded")
+        expect(result.calls).toBe(1)
+        expect(result.rows("Displaced")).toHaveLength(0)
+      }),
+    ),
+  )
+
+  it.effect("keeps a throttled claim a storage error", () =>
+    deferredBy(account, {}, undefined, (env) => {
+      env.faults.beforeTransaction = (input) =>
+        (input.TransactItems ?? []).some(({ Put }) => entity(Put?.Item) === "Displaced")
+          ? Effect.fail(
+              new DynamoError({
+                operation: "TransactWriteItems",
+                cause: Object.assign(new Error("Rate exceeded"), { name: "ThrottlingException" }),
+              }),
+            )
+          : Effect.void
+    }).pipe(
+      verify((result) => {
+        expect(String(result.outcome)).toContain("WorkflowStorageError")
+        expect(result.ticket.moved).toBe(false)
+        expect(result.state).toBe("ready")
+      }),
+    ),
+  )
+})
+
+describe("hook time and the activation's budgets", () => {
+  it.effect(
+    "returns WorkflowDeadline with nothing sent when the invocation's budget cuts the hook short",
+    () => {
+      let calls = 0
+      const env = hooked(
+        { ...config, ...routes, activation: { timeoutMs: 400, retryMs: 5000 } },
+        () =>
+          Effect.suspend(() => {
+            calls++
+            return Effect.never
+          }),
+      )
+      const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(env.backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "budget" }, { discard: true })
+        const before = runTicket(env, id)!.generation?.S
+        const writes = sends(env).length
+        // 350 ms left: the hook gets 350 - 100 (reserve) - 175 (minBodyMs) = 75 ms, under its 400 ms timeout.
+        let remaining = 350
+        const fiber = yield* driver
+          .drive(env.ticket("run", id), { remainingMillis: () => remaining })
+          .pipe(Effect.forkScoped)
+        for (let i = 0; i < 20 && fiber.pollUnsafe() === undefined; i++) {
+          yield* TestClock.adjust(10)
+          remaining -= 10
+        }
+        const exit = yield* Fiber.await(fiber)
+        expect(exit._tag === "Failure" && String(exit.cause)).toContain("WorkflowDeadline")
+        expect(calls).toBe(1)
+        expect(sends(env)).toHaveLength(writes)
+        expect(runTicket(env, id)!.generation?.S).toBe(before)
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    },
+  )
+
+  it.effect("doesn't call the hook with no more than minBodyMs of slice left", () => {
+    let calls = 0
+    const env = hooked({ ...config, ...routes, activation: { minBodyMs: 200 } }, () =>
+      Effect.sync(() => {
+        calls++
+        return ActivationHook.Continue()
+      }),
+    )
+    const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "floor" }, { discard: true })
+      const requests = env.table.requests.length
+      const exit = yield* driver
+        .drive(env.ticket("run", id), { remainingMillis: () => 300 })
+        .pipe(Effect.exit)
+      expect(exit._tag === "Failure" && String(exit.cause)).toContain("WorkflowDeadline")
+      expect(calls).toBe(0)
+      expect(env.run(id).state?.S).toBe("ready")
+      // Not even the claim snapshot is read.
+      expect(env.table.requests.slice(requests).map(({ command }) => command)).toEqual([
+        "TransactGetItems",
+      ])
+    }).pipe(Effect.provide(live, { local: true }))
+  })
+
+  it.effect("starts the lease and the body's slice after the hook", () => {
+    const hookMs = 200
+    let bodyStarted = 0
+    const entered = Deferred.makeUnsafe<number>()
+    const env = hooked({ ...config, ...routes, activation: { timeoutMs: 300 } }, () =>
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) => Deferred.succeed(entered, now)),
+        Effect.andThen(Effect.sleep(hookMs)),
+        Effect.as(ActivationHook.Continue()),
+      ),
+    )
+    const live = Flow.toLayer(() =>
+      Effect.gen(function* () {
+        bodyStarted = yield* Clock.currentTimeMillis
+        return yield* Effect.never
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "lease" }, { discard: true })
+      const fiber = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      const start = yield* Deferred.await(entered)
+      yield* TestClock.adjust(hookMs)
+      for (let i = 0; i < 2000 && bodyStarted === 0; i++) yield* Effect.yieldNow
+      expect(bodyStarted).toBe(start + hookMs)
+      expect(n(env.run(id), "leaseUntil")).toBe(start + hookMs + config.leaseMs)
+      // The slice (800 - 100 reserve) runs from the commit, not from the drive.
+      yield* TestClock.adjust(config.activationSliceMs - config.handoffReserveMs - 1)
+      expect(fiber.pollUnsafe()).toBeUndefined()
+      yield* TestClock.adjust(50)
+      expect(yield* Fiber.join(fiber)).toBe("yielded")
+      expect(env.run(id).lastEnd?.S).toBe("timedYield")
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+})
+
+describe("configuring the activation hook", () => {
+  const acquire = (layer: Layer.Layer<WorkflowDriver, unknown>) =>
+    Effect.provide(WorkflowDriver, layer, { local: true }).pipe(Effect.flip)
+
+  it.effect("refuses activation without a hook, under options typed as plain Options", () => {
+    const options: Options = { ...config, ...routes, activation: {} }
+    const env = memory(options)
+    return acquire(env.backend).pipe(
+      verify((error) => {
+        expect(error).toMatchObject({
+          _tag: "WorkflowConfigError",
+          code: "EDD-9187",
+          setting: "activation",
+        })
+      }),
+    )
+  })
+
+  it.effect("refuses a hook not built by ActivationHook.layer", () => {
+    const options = { ...config, ...routes, activation: {} }
+    const env = memory(options)
+    const forged = Layer.succeed(ActivationHook.Hook, {} as ActivationHook.HookService)
+    return acquire(
+      env.store.layer(options).pipe(Layer.provide(forged), Layer.provide(env.layer)),
+    ).pipe(
+      verify((error) => {
+        expect(error).toMatchObject({
+          _tag: "WorkflowConfigError",
+          code: "EDD-9187",
+          setting: "activation",
+        })
+      }),
+    )
+  })
+
+  it.effect("refuses a declared table whose layer is missing when the hook layer is built", () => {
+    const options = { ...config, ...routes, activation: {} }
+    const env = memory(options)
+    const hook = ActivationHook.layer(() => Effect.succeed(ActivationHook.Continue()), {
+      tables: [AppTable],
+    })
+    return acquire(
+      env.store.layer(options).pipe(Layer.provide(hook), Layer.provide(env.layer)),
+    ).pipe(
+      verify((error) => {
+        expect(error).toMatchObject({
+          _tag: "WorkflowConfigError",
+          code: "EDD-9187",
+          setting: "activation.tables",
+        })
+      }),
+    )
+  })
+
+  it.effect("doesn't read a provided hook without activation", () => {
+    const options = { ...config, ...routes }
+    const env = memory(options)
+    const forged = Layer.succeed(ActivationHook.Hook, {} as ActivationHook.HookService)
+    return Effect.provide(
+      WorkflowDriver,
+      env.store.layer(options).pipe(Layer.provide(forged), Layer.provide(env.layer)),
+      { local: true },
+    ).pipe(Effect.asVoid)
+  })
+
+  for (const [activation, setting, slice] of [
+    [{ timeoutMs: 0 }, "activation.timeoutMs", {}],
+    [{ minBodyMs: 1.5 }, "activation.minBodyMs", {}],
+    [{ retryMs: -1 }, "activation.retryMs", {}],
+    [{ timeoutMs: 600, minBodyMs: 100 }, "activation.timeoutMs", {}],
+    [{ minBodyMs: 700 }, "activation.minBodyMs", {}],
+    [{ minBodyMs: 699 }, "activation.minBodyMs", {}],
+    [{}, "activation", { activationSliceMs: 5003, handoffReserveMs: 5000 }],
+  ] as const) {
+    it.effect(`refuses ${JSON.stringify(activation)} with setting ${setting}`, () => {
+      const options = { ...config, ...routes, ...slice, activation }
+      const env = hooked(options, () => Effect.succeed(ActivationHook.Continue()))
+      return acquire(env.backend).pipe(
+        verify((error) => {
+          expect(error).toMatchObject({ _tag: "WorkflowConfigError", code: "EDD-9187", setting })
+        }),
+      )
+    })
+  }
+
+  it.effect("derives valid defaults from the store's own slice", () => {
+    const options = {
+      ...config,
+      ...routes,
+      leaseMs: 20000,
+      activationSliceMs: 10000,
+      handoffReserveMs: 5000,
+      activation: {},
+    }
+    const env = hooked(options, () => Effect.succeed(ActivationHook.Continue()))
+    return Effect.provide(WorkflowDriver, env.backend, { local: true }).pipe(Effect.asVoid)
+  })
+})
+
+describe("a park on an image with a pending explicit resume", () => {
+  it.effect("is overridden once, and the next claim honours it", () => {
+    const options = { ...config, skewMs: 10, ...routes, activation: {} }
+    const seen: ActivationHook.Activation[] = []
+    const started = Array.from({ length: 2 }, () => Deferred.makeUnsafe<void>())
+    let bodies = 0
+    const env = hooked(options, (activation) =>
+      Effect.sync(() => {
+        seen.push(activation)
+        return seen.length === 1 ? ActivationHook.Continue() : ActivationHook.Park()
+      }),
+    )
+    const live = Flow.toLayer(() =>
+      Effect.gen(function* () {
+        yield* Deferred.succeed(started[bodies++]!, undefined)
+        return yield* Effect.never
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "override" }, { discard: true })
+      const first = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      yield* Deferred.await(started[0]!)
+      // A resume arrives while the owner runs; then the owner dies.
+      yield* Flow.resume(id)
+      expect(env.run(id).pending?.S).toBe("explicit")
+      yield* Fiber.interrupt(first)
+      yield* TestClock.adjust(options.leaseMs + options.skewMs)
+      const second = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      yield* Deferred.await(started[1]!)
+      expect(seen[1]).toMatchObject({ reason: "takeover", resumeRequested: true })
+      expect(bodies).toBe(2)
+      expect(env.run(id).pending?.S).toBe("none")
+      yield* Fiber.interrupt(second)
+      yield* TestClock.adjust(options.leaseMs + options.skewMs)
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      expect(seen[2]).toMatchObject({ reason: "takeover", resumeRequested: false })
+      expect(env.run(id).state?.S).toBe("parked")
+      expect(bodies).toBe(2)
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+})
+
+describe("a hook that continues with no items", () => {
+  it.effect("sends exactly the requests a store without a hook sends", () => {
+    const run = (env: Env & Pick<ReturnType<typeof memory>, "ticket" | "backend">) => {
+      const live = Flow.toLayer(() =>
+        Effect.gen(function* () {
+          yield* Activity.make({ name: "a", execute: Effect.void })
+          yield* DurableDeferred.await(gate)
+          return "done"
+        }),
+      ).pipe(Layer.provideMerge(env.backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "same" }, { discard: true })
+        yield* driver.drive(env.ticket("run", id))
+        yield* done(id)
+        yield* driver.drive(env.ticket("run", id))
+        return env.table.requests.map(({ command }) => command)
+      }).pipe(Effect.provide(live, { local: true }))
+    }
+    return Effect.gen(function* () {
+      const plain = yield* run(memory({ ...config, ...routes }))
+      let calls = 0
+      const withHook = yield* run(
+        hooked({ ...config, ...routes, activation: {} }, () =>
+          Effect.sync(() => {
+            calls++
+            return ActivationHook.Continue()
+          }),
+        ),
+      )
+      expect(calls).toBe(2)
+      expect(withHook).toEqual(plain)
+    })
+  })
+})
+
+describe("tracing and capacity", () => {
+  it.effect(
+    "runs the hook on the driver's clock and tracer, not the ones its layer was built with",
+    () => {
+      const tracing = recordingTracer()
+      const built = recordingTracer()
+      const frozen: Clock.Clock = {
+        currentTimeMillisUnsafe: () => 1,
+        currentTimeMillis: Effect.succeed(1),
+        currentTimeNanosUnsafe: () => 1_000_000n,
+        currentTimeNanos: Effect.succeed(1_000_000n),
+        monotonicTimeNanosUnsafe: () => 1_000_000n,
+        monotonicTimeNanos: Effect.succeed(1_000_000n),
+        sleep: () => Effect.void,
+      }
+      const seen: Array<number> = []
+      const env = hooked(
+        { ...config, ...routes, activation: {} },
+        () =>
+          Clock.currentTimeMillis.pipe(
+            Effect.tap((now) => Effect.sync(() => void seen.push(now))),
+            Effect.andThen(Effect.void.pipe(Effect.withSpan("app.hook"))),
+            Effect.as(ActivationHook.Continue()),
+          ),
+        { tables: [AppTable] },
+        (layer) =>
+          layer.pipe(
+            Layer.provide(Layer.succeed(Clock.Clock, frozen)),
+            Layer.provide(Layer.succeed(Tracer.Tracer, built.tracer)),
+          ),
+      )
+      const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(env.backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        yield* TestClock.adjust(5000)
+        const id = yield* Flow.execute({ id: "clock" }, { discard: true })
+        expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+        expect(seen).toEqual([5000])
+        expect(recordedSpan(tracing.latest("app.hook")).parent).toEqual(
+          spanContext(tracing.latest("Workflow.ActivationHook")),
+        )
+      }).pipe(Effect.provide(live, { local: true }), Effect.withTracer(tracing.tracer))
+    },
+  )
+
+  it.effect("traces the hook under the activation and charges its requests to the claim", () => {
+    const tracing = recordingTracer()
+    const reports: ConsumedCapacity.OperationReport[] = []
+    const observe = ConsumedCapacity.layer({
+      onOperation: (report) => Effect.sync(() => void reports.push(report)),
+    })
+    let fail = false
+    const env = hooked({ ...config, ...routes, activation: { retryMs: 5000 } }, (activation) =>
+      Effect.gen(function* () {
+        if (fail) return yield* Effect.fail("boom")
+        // A read of its own, to be charged under the claim.
+        const db = yield* appDb
+        yield* db.entities.Displaced.get({ id: activation.executionId, epoch: 0 }).pipe(
+          Effect.option,
+        )
+        return ActivationHook.Continue()
+      }),
+    )
+    const live = Flow.toLayer(() => DurableDeferred.await(gate).pipe(Effect.as("done"))).pipe(
+      Layer.provideMerge(env.backend),
+    )
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "traced" }, { discard: true })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      const activate = tracing.latest("Workflow.Activate")
+      const hookSpan = tracing.latest("Workflow.ActivationHook")
+      expect(recordedSpan(hookSpan)).toMatchObject({
+        parent: spanContext(activate),
+        attributes: { "workflow.hook.decision": "continue", "workflow.hook.items": 0 },
+      })
+      const claim = reports.find(({ operation }) => operation === "Workflow.Claim")!
+      expect(claim.nested.some(({ operation }) => operation === "Workflow.ActivationHook")).toBe(
+        true,
+      )
+      // The next activation links back with the predecessor's disposition.
+      yield* done(id)
+      fail = true
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("yielded")
+      const second = tracing.latest("Workflow.Activate")
+      expect(Object.fromEntries(second.attributes)).toMatchObject({
+        "workflow.predecessor.disposition": "suspended",
+      })
+      expect(
+        second.links.find(({ attributes }) => attributes["workflow.link"] === "previous")
+          ?.attributes,
+      ).toMatchObject({ "workflow.disposition": "suspended" })
+      const failed = tracing.latest("Workflow.ActivationHook")
+      expect(failed.status).toMatchObject({ _tag: "Ended", exit: { _tag: "Failure" } })
+      expect(Object.fromEntries(failed.attributes)).toMatchObject({
+        "workflow.hook.decision": "failed",
+        "workflow.journal.progressed": false,
+      })
+      const deferring = reports.filter(({ operation }) => operation === "Workflow.Claim").at(-1)!
+      expect(
+        deferring.nested.some(({ operation }) => operation === "Workflow.ActivationDefer"),
+      ).toBe(true)
+    }).pipe(
+      Effect.provide(live, { local: true }),
+      Effect.provide(observe, { local: true }),
+      Effect.withTracer(tracing.tracer),
+    )
+  })
+})

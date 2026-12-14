@@ -1,0 +1,186 @@
+import { it } from "@effect/vitest"
+import { Context, Effect, Layer, Schema } from "effect"
+import { Activity, DurableDeferred, Workflow } from "effect/workflow"
+import { DynamoClient, DynamoSchema, Entity, Table } from "effect-dynamodb"
+import { expect } from "vitest"
+import { ActivationHook, DynamoWorkflow, WorkflowDriver } from "../src/index.js"
+import { describeConnected, fixture } from "./helpers/Connected.js"
+import { clientLayer, type Item, route, timings } from "./helpers/ConnectedClient.js"
+
+const AppSchema = DynamoSchema.make({ name: "hookapp", version: 1 })
+
+class Account extends Schema.Class<Account>("Account")({
+  id: Schema.String,
+  epoch: Schema.Number,
+  owner: Schema.String,
+}) {}
+const Accounts = Entity.make({
+  model: Account,
+  entityType: "Account",
+  primaryKey: {
+    pk: { field: "pk", composite: ["id"] },
+    sk: { field: "sk", composite: ["epoch"] },
+  },
+})
+
+class Seat extends Schema.Class<Seat>("Seat")({ id: Schema.String, seat: Schema.String }) {}
+const Seats = Entity.make({
+  model: Seat,
+  entityType: "Seat",
+  primaryKey: { pk: { field: "pk", composite: ["id"] }, sk: { field: "sk", composite: [] } },
+  unique: { seat: ["seat"] },
+})
+
+const AppTable = Table.make({ schema: AppSchema, entities: { Accounts, Seats } })
+const appDb = DynamoClient.make({ entities: { Accounts, Seats }, tables: { AppTable } })
+
+const Hooked = Workflow.make("HookedJob", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+const gate = DurableDeferred.make("gate")
+
+/** A store with a hook, plus an application table the hook writes on, on DynamoDB Local. */
+const hooked = (
+  onActivation: (
+    activation: ActivationHook.Activation,
+  ) => Effect.Effect<ActivationHook.Decision, unknown, DynamoClient | Table.TableConfig>,
+) =>
+  Effect.gen(function* () {
+    const env = yield* fixture(DynamoWorkflow.makeStore(), {
+      ...timings,
+      routes: { HookedJob: route },
+      activation: { retryMs: 60_000 },
+    })
+    const appName = `wf302-app-${crypto.randomUUID()}`
+    yield* Effect.acquireRelease(
+      env.raw.createTable({
+        TableName: appName,
+        BillingMode: "PAY_PER_REQUEST",
+        ...Table.definition(AppTable),
+      }),
+      () => env.raw.deleteTable({ TableName: appName }).pipe(Effect.orDie),
+    )
+    const app = Layer.merge(clientLayer, AppTable.layer({ name: appName }))
+    const hook = ActivationHook.layer(onActivation, { tables: [AppTable] }).pipe(Layer.provide(app))
+    const appRows = (type: string) =>
+      env.raw
+        .scan({
+          TableName: appName,
+          ConsistentRead: true,
+          FilterExpression: "#e = :e",
+          ExpressionAttributeNames: { "#e": "__edd_e__" },
+          ExpressionAttributeValues: { ":e": { S: type } },
+        })
+        .pipe(Effect.map((page) => (page.Items ?? []) as Item[]))
+    const services = yield* Layer.build(app)
+    return {
+      ...env,
+      backend: () => env.backend().pipe(Layer.provide(hook)),
+      appRows,
+      app: <A, E>(effect: Effect.Effect<A, E, DynamoClient | Table.TableConfig>) =>
+        Effect.provide(effect, Context.merge(services, Context.empty())),
+    }
+  })
+
+describeConnected("The activation hook on DynamoDB Local", () => {
+  it.live("commits the hook's items with the claim, once per committed activation", () =>
+    Effect.gen(function* () {
+      const env = yield* hooked((a) =>
+        appDb.pipe(
+          Effect.map((db) =>
+            ActivationHook.Continue({
+              writes: [
+                db.entities.Accounts.create({ id: a.executionId, epoch: a.epoch, owner: a.owner }),
+              ],
+            }),
+          ),
+        ),
+      )
+      const live = Hooked.toLayer(() =>
+        Effect.gen(function* () {
+          yield* Activity.make({ name: "a", execute: Effect.void })
+          yield* DurableDeferred.await(gate)
+          return "done"
+        }),
+      ).pipe(Layer.provideMerge(env.backend()))
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Hooked.execute({ id: "account" }, { discard: true })
+        expect(yield* driver.drive(yield* env.run(Hooked._tag, id))).toBe("advanced")
+        yield* DurableDeferred.succeed(gate, {
+          token: DurableDeferred.tokenFromExecutionId(gate, { workflow: Hooked, executionId: id }),
+          value: undefined,
+        })
+        expect(yield* driver.drive(yield* env.run(Hooked._tag, id))).toBe("advanced")
+        const accounts = yield* env.appRows("Account")
+        const header = yield* env.header(id)
+        expect(header.state?.S).toBe("terminal")
+        expect(header.terminalKind?.S).toBe("complete")
+        expect(accounts.map((row) => Number(row.epoch?.N)).sort()).toEqual([1, 2])
+        expect(new Set(accounts.map((row) => row.owner?.S)).size).toBe(2)
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    }).pipe(Effect.scoped),
+  )
+
+  it.live("defers on a caller's taken unique value, reading DynamoDB's own reasons", () =>
+    Effect.gen(function* () {
+      let calls = 0
+      const env = yield* hooked((a) =>
+        appDb.pipe(
+          Effect.map((db) => {
+            calls++
+            return ActivationHook.Continue({
+              writes: [db.entities.Seats.create({ id: a.executionId, seat: "front" })],
+            })
+          }),
+        ),
+      )
+      yield* env.app(
+        appDb.pipe(
+          Effect.flatMap((db) => db.entities.Seats.put({ id: "holder", seat: "front" }).asEffect()),
+        ),
+      )
+      const live = Hooked.toLayer(() => Effect.succeed("done")).pipe(
+        Layer.provideMerge(env.backend()),
+      )
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Hooked.execute({ id: "seat" }, { discard: true })
+        const before = yield* env.header(id)
+        const hint = yield* env.run(Hooked._tag, id)
+        expect(yield* driver.drive(hint)).toBe("yielded")
+        expect(calls).toBe(1)
+        const after = yield* env.header(id)
+        expect(after.state?.S).toBe("ready")
+        expect(after.revision?.N).toBe(before.revision?.N)
+        const ticket = (yield* env.rows("DueWork")).find((row) => row.workId?.S === hint.workId)
+        expect(Number(ticket?.due?.N) - Date.now()).toBeGreaterThan(30_000)
+        expect(yield* env.appRows("Seat")).toHaveLength(1)
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    }).pipe(Effect.scoped),
+  )
+
+  it.live("parks an execution, leaving it waiting for an explicit resume", () =>
+    Effect.gen(function* () {
+      const env = yield* hooked(() => Effect.succeed(ActivationHook.Park({ reason: "held" })))
+      const live = Hooked.toLayer(() => Effect.succeed("done")).pipe(
+        Layer.provideMerge(env.backend()),
+      )
+      yield* Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Hooked.execute({ id: "park" }, { discard: true })
+        const hint = yield* env.run(Hooked._tag, id)
+        expect(yield* driver.drive(hint)).toBe("advanced")
+        const header = yield* env.header(id)
+        expect(header.state?.S).toBe("parked")
+        expect(header.lastEnd?.S).toBe("parked")
+        expect(header.owner).toBeUndefined()
+        expect(
+          (yield* env.rows("DueWork")).filter((row) => row.workId?.S === hint.workId),
+        ).toHaveLength(0)
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    }).pipe(Effect.scoped),
+  )
+})

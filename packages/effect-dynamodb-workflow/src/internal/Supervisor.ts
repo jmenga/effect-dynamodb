@@ -88,40 +88,61 @@ export function supervisor(
     const id = target(key)
     yield* checkHealth()
     const began = yield* Clock.monotonicTimeNanos
-    const available = Clock.monotonicTimeNanos.pipe(
-      Effect.map((time) =>
-        Math.min(
-          settings.activationSliceMs - elapsedMs(began, time),
-          options.remainingMillis?.() ?? Infinity,
+    const availableFrom = (start: bigint) =>
+      Clock.monotonicTimeNanos.pipe(
+        Effect.map((time) =>
+          Math.min(
+            settings.activationSliceMs - elapsedMs(start, time),
+            options.remainingMillis?.() ?? Infinity,
+          ),
         ),
-      ),
-    )
+      )
+    const available = availableFrom(began)
     const sliceBudget = available.pipe(Effect.map((left) => left - settings.handoffReserveMs))
-    const requireBudget = Effect.gen(function* () {
-      if ((yield* sliceBudget) <= 0)
-        return yield* new WorkflowDeadline({
-          operation: "Activate",
-          target: yield* digestTarget(id),
-          handoffKnown: false,
-        })
-    })
+    // With a hook, the claim leaves the body at least minBodyMs (#302 §9).
+    const floor = settings.activation ? settings.minBodyMs : 0
+    const budgetAbove = (least: number, strict: boolean) =>
+      Effect.gen(function* () {
+        const left = yield* sliceBudget
+        if (strict ? left <= least : left < least)
+          return yield* new WorkflowDeadline({
+            operation: "Activate",
+            target: yield* digestTarget(id),
+            handoffKnown: false,
+          })
+      })
+    const requireBudget = budgetAbove(floor, true)
+    const sendBudget = settings.activation ? budgetAbove(floor, false) : requireBudget
     yield* requireBudget
-    return yield* execution.claim(
-      ticket,
-      key,
-      (revision) => registrations.require(key.workflowName, revision).pipe(Effect.asVoid),
-      requireBudget,
-      sliceBudget,
-      (claim) => runClaimed(claim, began, available, sliceBudget),
-    )
+    return yield* execution.claim(ticket, key, {
+      registered: (revision) =>
+        registrations.require(key.workflowName, revision).pipe(Effect.asVoid),
+      parkData: (revision, reason) =>
+        Effect.gen(function* () {
+          const registration = yield* registrations.require(key.workflowName, revision)
+          const suspension = new Workflow.Suspended({
+            failed: true,
+            cause: Cause.die({ _tag: "ActivationParked", ...(reason !== undefined && { reason }) }),
+          })
+          const value = yield* registration.result.encode(suspension)
+          return yield* jsonValue(value, "RunResult")
+        }),
+      sendBudget,
+      snapshotBudget: sliceBudget,
+      // With a hook, the body's slice starts at the commit, so neither the
+      // snapshot nor the hook comes out of it (#302 §9).
+      activate: (claim) =>
+        runClaimed(claim, began, settings.activation ? availableFrom(claim.committed) : available),
+      parked: (parkedKey) => results.published(parkedKey),
+    })
   })
 
   const runClaimed = Effect.fnUntraced(function* (
     claim: Claim,
     began: bigint,
     available: Effect.Effect<number>,
-    sliceBudget: Effect.Effect<number>,
   ): Effect.fn.Return<Disposition, DriverError> {
+    const sliceBudget = available.pipe(Effect.map((left) => left - settings.handoffReserveMs))
     const { owner, revision, trace } = claim
     const { key } = owner
     const id = target(key)

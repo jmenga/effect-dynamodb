@@ -26,6 +26,7 @@ export const makeActivationSpan = Effect.fnUntraced(function* (
   reason: ActivationReason,
   ticket: Ticket,
   readyAt: number,
+  disposition?: string,
 ) {
   const signal =
     ticket.kind === "settle" ? ticket.signalTrace : (header.pendingTrace ?? ticket.signalTrace)
@@ -42,7 +43,14 @@ export const makeActivationSpan = Effect.fnUntraced(function* (
     ["signal", signal],
   ] as const) {
     if (hasTraceIds(trace))
-      links.push({ span: Tracer.externalSpan(trace), attributes: { "workflow.link": role } })
+      links.push({
+        span: Tracer.externalSpan(trace),
+        attributes: {
+          "workflow.link": role,
+          ...(role === "previous" &&
+            disposition !== undefined && { "workflow.disposition": disposition }),
+        },
+      })
   }
   return yield* Effect.makeSpanScoped("Workflow.Activate", {
     attributes: {
@@ -52,6 +60,7 @@ export const makeActivationSpan = Effect.fnUntraced(function* (
       "workflow.reason": reason,
       "workflow.epoch": epoch,
       "workflow.delay_ms": Math.max(0, (yield* wallMillis) - readyAt),
+      ...(disposition !== undefined && { "workflow.predecessor.disposition": disposition }),
     },
     links,
     sampled,

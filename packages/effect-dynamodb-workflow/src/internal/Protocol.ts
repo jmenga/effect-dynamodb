@@ -41,6 +41,25 @@ export type Options = {
   readonly retentionMs?: number
   readonly payloadLimits?: PayloadLimits
   readonly dispatcher?: Dispatcher
+  /**
+   * Configures the activation hook (design #302). Setting it puts
+   * `ActivationHook.Hook` in the store layer's requirements, and acquisition
+   * fails when no hook built by `ActivationHook.layer` is provided.
+   */
+  readonly activation?: ActivationOptions
+}
+
+export type ActivationOptions = {
+  /** Upper bound on one hook call. Default min(5,000 ms, ⌊(activationSliceMs - handoffReserveMs - minBodyMs) / 2⌋). */
+  readonly timeoutMs?: number
+  /**
+   * Least time the body must have left after the hook for the claim to be sent,
+   * and the least body time for a deadline handoff to count as a timed yield.
+   * Default min(1,000 ms, ⌊(activationSliceMs - handoffReserveMs) / 4⌋).
+   */
+  readonly minBodyMs?: number
+  /** How far a failed or refused hook call pushes the ticket out. Default 30,000 ms. */
+  readonly retryMs?: number
 }
 
 export const indexName = "workflowDue"
@@ -108,10 +127,39 @@ export const settings = Effect.fnUntraced(function* (options: Options, external 
     routes.set(name, { current: route.current, supported: [...route.supported] })
   }
   // The least body time for a deadline handoff to count as a timed yield (#302 §9).
-  const minBodyMs = Math.min(1000, Math.floor((activationSliceMs - handoffReserveMs) / 4))
+  const usable = activationSliceMs - handoffReserveMs
+  const defaultMinBodyMs = Math.min(1000, Math.floor(usable / 4))
+  let minBodyMs = defaultMinBodyMs
+  let activation: { readonly timeoutMs: number; readonly retryMs: number } | undefined
+  if (options.activation !== undefined) {
+    const given = options.activation
+    if (typeof given !== "object" || given === null) return yield* configError("activation")
+    for (const [setting, value] of Object.entries({
+      timeoutMs: given.timeoutMs,
+      minBodyMs: given.minBodyMs,
+      retryMs: given.retryMs,
+    })) {
+      if (value !== undefined && !integer(value, 1))
+        return yield* configError(`activation.${setting}`)
+    }
+    minBodyMs = given.minBodyMs ?? defaultMinBodyMs
+    if (minBodyMs < 1) return yield* configError("activation")
+    const timeoutMs = given.timeoutMs ?? Math.min(5000, Math.floor((usable - minBodyMs) / 2))
+    if (timeoutMs < 1)
+      return yield* configError(
+        given.minBodyMs === undefined ? "activation" : "activation.minBodyMs",
+      )
+    // Only a value the application sets can fail the sum, and the error names it.
+    if (timeoutMs + minBodyMs >= usable)
+      return yield* configError(
+        given.timeoutMs !== undefined ? "activation.timeoutMs" : "activation.minBodyMs",
+      )
+    activation = { timeoutMs, retryMs: given.retryMs ?? 30000 }
+  }
   return {
     routes,
     minBodyMs,
+    activation,
     leaseMs,
     renewMs,
     skewMs,
