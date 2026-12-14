@@ -937,13 +937,23 @@ describe("attributing a cancelled claim that carries caller items", () => {
     "keeps a spent conflicts budget a retryable storage error when H moves under every claim",
     () =>
       deferredBy(account, long, undefined, raceEvery).pipe(
-        verify((result) => {
+        Effect.flatMap((result) => Effect.map(Metric.snapshot, (metrics) => ({ result, metrics }))),
+        verify(({ result, metrics }) => {
           storageError(result.outcome)
           expect(result.calls).toBe(7)
           expect(result.rows("Displaced")).toHaveLength(0)
           expect(result.ticket.moved).toBe(false)
           expect(result.state).toBe("ready")
+          // The final attempt's re-read finds H moved, so no deferral is attempted.
+          expect(metrics).not.toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                attributes: { operation: "Activate", outcome: "hook-failed" },
+              }),
+            ]),
+          )
         }),
+        Effect.provideService(Metric.MetricRegistry, new Map()),
       ),
   )
 
@@ -1419,6 +1429,7 @@ describe("a resume or cooperative interrupt that arrived while the predecessor r
       yield* TestClock.adjust(config.activationSliceMs - config.handoffReserveMs)
       expect(yield* Fiber.join(first)).toBe("yielded")
       expect(env.run(id).state?.S).toBe("ready")
+      expect(env.run(id).pending?.S).toBe("explicit")
       const second = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
       yield* until(() => seen.length > 1)
       expect(seen[1]).toMatchObject({ reason: "wake", resumeRequested: true })

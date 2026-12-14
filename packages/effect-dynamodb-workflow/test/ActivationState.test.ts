@@ -308,8 +308,10 @@ it.effect(
       const id = yield* Flow.execute({ id: "entries" }, { discard: true })
       expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
       // activity, own deferred, child link, signal receipt, queue offer, clock entry. Its own
-      // completion was pending at Park, so it was requeued, which is a suspension too.
+      // completion was pending at Park, so it was requeued, which is a suspension too. Only an
+      // explicit request outlives the requeue.
       expect(env.run(id).state?.S).toBe("ready")
+      expect(env.run(id).pending?.S).toBe("none")
       expect(lineage(env.run(id))).toMatchObject({
         lastEnd: "suspended",
         journal: 6,
