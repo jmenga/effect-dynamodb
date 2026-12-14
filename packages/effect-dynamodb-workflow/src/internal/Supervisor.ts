@@ -4,11 +4,12 @@ import { ConsumedCapacity } from "effect-dynamodb"
 import { type DriverError, type ExecutionKey, WorkflowDeadline } from "../Errors.js"
 import type { Disposition, DriveOptions } from "../WorkflowDriver.js"
 import type { Ticket } from "./Definitions.js"
-import type { Execution } from "./Execution.js"
+import type { Claim, Execution } from "./Execution.js"
 import {
   Activation,
   abandon,
   ClosingScope,
+  keepParentSpan,
   makeLive,
   markAbandoned,
   monitorMisses,
@@ -94,20 +95,26 @@ export function supervisor(
         })
     })
     yield* requireBudget
-    const claimed = yield* execution
-      .claim(
-        ticket,
-        key,
-        (revision) => registrations.require(key.workflowName, revision).pipe(Effect.asVoid),
-        requireBudget,
-      )
-      .pipe(
-        Effect.provideService(SnapshotBudget, sliceBudget),
-        Effect.catchTag("WorkflowOwnershipLost", () => Effect.succeed(Option.none())),
-      )
-    if (Option.isNone(claimed)) return "stale" as const
-    const { owner, revision } = claimed.value
-    let recovery = claimed.value.recovery
+    return yield* execution.claim(
+      ticket,
+      key,
+      (revision) => registrations.require(key.workflowName, revision).pipe(Effect.asVoid),
+      requireBudget,
+      sliceBudget,
+      (claim) => runClaimed(claim, began, available, sliceBudget),
+    )
+  })
+
+  const runClaimed = Effect.fnUntraced(function* (
+    claim: Claim,
+    began: bigint,
+    available: Effect.Effect<number>,
+    sliceBudget: Effect.Effect<number>,
+  ): Effect.fn.Return<Disposition, DriverError> {
+    const { owner, revision, trace } = claim
+    const { key } = owner
+    const id = target(key)
+    let recovery = claim.recovery
     const ownerSnapshotBudget = Effect.gen(function* () {
       if (!owner.open) return 0
       return Math.min(leaseRemaining(owner, yield* sampleTime, settings.skewMs), yield* sliceBudget)
@@ -120,7 +127,7 @@ export function supervisor(
       return "yielded" as const
     }
     const instance = WorkflowEngine.WorkflowInstance.initial(registration.workflow, key.executionId)
-    const run = makeLive(owner, instance)
+    const run = makeLive(owner, instance, trace)
     const superseded = local.get(id)
     if (superseded) {
       superseded.owner.open = false
@@ -145,7 +152,9 @@ export function supervisor(
             ),
           ),
         ),
-        Effect.updateContext<never, never>((context) => ConsumedCapacity.detachContext(context)),
+        Effect.updateContext<never, never>((context) =>
+          keepParentSpan(context, ConsumedCapacity.detachContext(context)),
+        ),
         Effect.provideService(SnapshotBudget, snapshotBudget),
       )
 

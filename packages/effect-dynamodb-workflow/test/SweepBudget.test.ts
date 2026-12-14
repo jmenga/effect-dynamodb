@@ -1,7 +1,7 @@
 import { it } from "@effect/vitest"
-import { Effect, Layer, Schema } from "effect"
+import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { TestClock } from "effect/testing"
-import { Workflow } from "effect/workflow"
+import { Activity, DurableDeferred, Workflow } from "effect/workflow"
 import { expect } from "vitest"
 import { shardOf } from "../../schema/src/internal/Shards.js"
 import { WorkflowDriver } from "../src/index.js"
@@ -39,6 +39,70 @@ const task = (name: string) =>
     success: Schema.String,
     idempotencyKey: ({ id }) => id,
   })
+
+function countsOf(requests: ReturnType<ReturnType<typeof memory>["table"]["take"]>) {
+  const counts: Record<string, number> = {}
+  for (const { command } of requests) counts[command] = (counts[command] ?? 0) + 1
+  return counts
+}
+
+it.effect("bounds admission, claim, activity and signal requests by operation", () =>
+  Effect.gen(function* () {
+    const job = task("Budget")
+    const done = DurableDeferred.make("done", { success: Schema.String })
+    const claimed = yield* Deferred.make<void>()
+    const startActivity = yield* Deferred.make<void>()
+    const recorded = yield* Deferred.make<void>()
+    const finish = yield* Deferred.make<void>()
+    const env = memory({ ...config, routes: { Budget: route } })
+    const live = job
+      .toLayer(({ id }) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(claimed, undefined)
+          yield* Deferred.await(startActivity)
+          yield* Activity.make({ name: "work", execute: Effect.void })
+          yield* Deferred.succeed(recorded, undefined)
+          yield* Deferred.await(finish)
+          return yield* DurableDeferred.await(done).pipe(Effect.as(id))
+        }),
+      )
+      .pipe(Layer.provideMerge(env.backend))
+    yield* Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      env.table.take()
+      const id = yield* job.execute({ id: "budget" }, { discard: true })
+      const admission = countsOf(env.table.take())
+      const activation = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      yield* Deferred.await(claimed)
+      const claim = countsOf(env.table.take())
+      yield* Deferred.succeed(startActivity, undefined)
+      yield* Deferred.await(recorded)
+      const activity = countsOf(env.table.take())
+      yield* Deferred.succeed(finish, undefined)
+      expect(yield* Fiber.join(activation)).toBe("advanced")
+      env.table.take()
+      yield* job.resume(id)
+      const resume = countsOf(env.table.take())
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      env.table.take()
+      yield* DurableDeferred.succeed(done, {
+        token: DurableDeferred.tokenFromExecutionId(done, { workflow: job, executionId: id }),
+        value: "complete",
+      })
+      const complete = countsOf(env.table.take())
+      yield* job.interrupt(id)
+      const interrupt = countsOf(env.table.take())
+      expect({ admission, claim, activity, resume, complete, interrupt }).toEqual({
+        admission: { TransactGetItems: 1, TransactWriteItems: 1 },
+        claim: { TransactGetItems: 4, GetItem: 1, TransactWriteItems: 1 },
+        activity: { TransactGetItems: 4, TransactWriteItems: 1 },
+        resume: { TransactGetItems: 1, GetItem: 1, TransactWriteItems: 1 },
+        complete: { TransactGetItems: 1, GetItem: 1, TransactWriteItems: 1 },
+        interrupt: { TransactGetItems: 1, GetItem: 1, TransactWriteItems: 1 },
+      })
+    }).pipe(Effect.provide(live, { local: true }))
+  }).pipe(Effect.scoped),
+)
 
 it.effect("bounds default empty, sparse and saturated sweep requests by operation", () =>
   Effect.gen(function* () {

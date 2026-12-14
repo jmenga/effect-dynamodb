@@ -15,6 +15,7 @@ import {
 import { Activity, Workflow, WorkflowEngine } from "effect/workflow"
 import { ConsumedCapacity } from "effect-dynamodb"
 import type { DriverError, WorkflowPayloadTooLarge } from "../Errors.js"
+import type { TraceContext } from "./Definitions.js"
 import type { Execution } from "./Execution.js"
 import { component, tuple } from "./Protocol.js"
 import { QueueClaim } from "./QueueClaim.js"
@@ -57,6 +58,7 @@ export type Stop =
   | { readonly kind: "block"; readonly error: WorkflowPayloadTooLarge }
 
 export type LiveRun = {
+  readonly trace: TraceContext | undefined
   readonly owner: Owner
   readonly instance: Instance
   readonly deferredState: WorkflowEngine.DeferredState
@@ -98,6 +100,10 @@ export const cleanWorkerContext = <R>(context: Context.Context<R>): Context.Cont
     WorkflowEngine.WorkflowInstance,
     Activity.CurrentAttempt,
   )(ConsumedCapacity.detachContext(context)) as Context.Context<R>
+
+// Live driver work keeps its caller's span when it drops inherited write state.
+export const keepParentSpan = <R>(context: Context.Context<R>, detached: Context.Context<R>) =>
+  Context.merge(detached, Context.pick(Tracer.ParentSpan)(context)) as Context.Context<R>
 
 // Only runtime services supplied by the worker cross into a registered handler.
 export const workerRuntimeContext = <R>(context: Context.Context<R>): Context.Context<never> =>
@@ -214,8 +220,9 @@ export function hook<A, R>(
   })
 }
 
-export function makeLive(owner: Owner, instance: Instance): LiveRun {
+export function makeLive(owner: Owner, instance: Instance, trace: LiveRun["trace"]): LiveRun {
   return {
+    trace,
     owner,
     instance,
     deferredState: WorkflowEngine.makeDeferredState(),

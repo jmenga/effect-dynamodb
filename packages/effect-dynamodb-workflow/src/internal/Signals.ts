@@ -24,6 +24,7 @@ import {
   target,
   wallMillis,
 } from "./Storage.js"
+import { currentTrace } from "./Tracing.js"
 import { badWire, clockExit, requireWire } from "./Wire.js"
 
 export function signals(storage: Storage, execution: Execution) {
@@ -76,12 +77,10 @@ export function signals(storage: Storage, execution: Execution) {
           const now = margin === undefined ? yield* wallMillis : margin - settings.skewMs
           const own = source && sameKey(source.key, key) ? source : undefined
           const plan = row
-            ? execution.wake(
-                yield* activeHeader(row, name),
-                now,
-                "automatic",
-                own ? { owner: own, margin: margin!, bodyAdmission } : undefined,
-              )
+            ? execution.wake(yield* activeHeader(row, name), now, "automatic", {
+                ...(own && { owner: own, margin: margin!, bodyAdmission }),
+                signalTrace: yield* currentTrace,
+              })
             : { actions: [execution.missingHeader(key)] }
           const queueGuard = claim
             ? [claimCheck(storage, claim, yield* claimUseMargin(claim, storage, name))]
@@ -252,7 +251,9 @@ export function signals(storage: Storage, execution: Execution) {
           const plan =
             retired || prior
               ? { actions: [storage.hcheck(row)] }
-              : execution.wake(yield* activeHeader(row, name), now, "automatic")
+              : execution.wake(yield* activeHeader(row, name), now, "automatic", {
+                  signalTrace: yield* currentTrace,
+                })
           const completionId = uuid()
           if (prior) yield* requireWire(prior.wire, "DeferredExit")
           const changed = yield* commit(

@@ -8,12 +8,73 @@ import { workId } from "../src/internal/Protocol.js"
 import { describeConnected, fixture, until } from "./helpers/Connected.js"
 import { layout, timings } from "./helpers/ConnectedClient.js"
 import { worker } from "./helpers/Processes.js"
+import type { recordedSpan } from "./helpers/RecordingTracer.js"
 import { Callback, handler, Job, routes } from "./helpers/WorkerWorkflows.js"
 
 const setup = () => fixture(DynamoWorkflow.makeStore(layout), { ...timings, routes })
 const input = (id: string) => ({ id, mode: "apply", value: "original" })
 
 describeConnected("Workflow recovery across OS processes", () => {
+  it.live("links a cold driver takeover to the activation committed by a killed process", () =>
+    Effect.gen(function* () {
+      const env = yield* setup()
+      const starter = yield* worker(env.name, { action: "start", ...input("trace"), trace: true })
+      const id = String((yield* starter.wait("done")).value)
+      const spans = (process: Effect.Success<ReturnType<typeof worker>>) => {
+        const event = process.events.filter(({ name }) => name === "traces").at(-1)
+        return event?.value as ReturnType<typeof recordedSpan>[]
+      }
+      const context = ({ spanId, traceId, sampled }: ReturnType<typeof recordedSpan>) => ({
+        spanId,
+        traceId,
+        sampled,
+      })
+      const origin = spans(starter).find(({ name }) => name === "Job.execute")!
+      yield* starter.kill
+      const first = yield* worker(env.name, {
+        action: "drive",
+        hint: yield* env.run(Job._tag, id),
+        barrier: { at: "after", transition: "claim" },
+        trace: true,
+      })
+      yield* first.wait("barrier")
+      const started = spans(first).find(({ name }) => name === "Workflow.Activate")!
+      expect(started).toMatchObject({
+        parent: context(spans(first).find(({ name }) => name === "Process.drive")!),
+        attributes: { "workflow.reason": "run", "workflow.epoch": 1 },
+        links: [{ ...context(origin), role: "origin", external: true }],
+      })
+      expect(yield* first.kill).toBe("SIGKILL")
+      const stopped = yield* env.header(id)
+      expect(stopped.activationTrace?.M).toEqual({
+        traceId: { S: started.traceId },
+        spanId: { S: started.spanId },
+        sampled: { BOOL: started.sampled },
+      })
+      yield* until(
+        Effect.sync(() => Date.now()),
+        (now) => now > Number(stopped.leaseUntil?.N) + timings.skewMs,
+      )
+      const second = yield* worker(env.name, {
+        action: "drive",
+        hint: yield* env.run(Job._tag, id),
+        trace: true,
+      })
+      expect(first.pid).not.toBe(second.pid)
+      expect((yield* second.wait("done")).value).toBe("advanced")
+      const recovered = spans(second).find(({ name }) => name === "Workflow.Activate")!
+      expect(recovered.traceId).not.toBe(started.traceId)
+      expect(recovered).toMatchObject({
+        parent: context(spans(second).find(({ name }) => name === "Process.drive")!),
+        attributes: { "workflow.reason": "takeover", "workflow.epoch": 2 },
+        links: [
+          { ...context(origin), role: "origin", external: true },
+          { ...context(started), role: "previous", external: true },
+        ],
+      })
+    }).pipe(Effect.scoped),
+  )
+
   it.live.each(["before", "after"] as const)("kills the owner %s RecordActivity", (at) =>
     Effect.gen(function* () {
       const env = yield* setup()

@@ -152,14 +152,29 @@ export const digestTarget = (target: string, domain = "target") =>
 export function operation<A, E, R>(name: string, target: string, effect: Effect.Effect<A, E, R>) {
   return digestTarget(target).pipe(
     Effect.flatMap((digest) =>
-      effect.pipe(
-        ConsumedCapacity.withOperation(`Workflow.${name}`, { target: digest }),
-        Effect.withSpan(
-          `Workflow.${name}`,
-          { attributes: { "workflow.target": digest } },
-          { captureStackTrace: false },
-        ),
-      ),
+      operationSpan(name, digest, operationCapacity(name, digest, effect)),
+    ),
+  )
+}
+
+export function operationCapacity<A, E, R>(
+  name: string,
+  digest: string,
+  effect: Effect.Effect<A, E, R>,
+) {
+  return ConsumedCapacity.withOperation(effect, `Workflow.${name}`, { target: digest })
+}
+
+export function operationSpan<A, E, R>(
+  name: string,
+  digest: string,
+  effect: Effect.Effect<A, E, R>,
+) {
+  return effect.pipe(
+    Effect.withSpan(
+      `Workflow.${name}`,
+      { attributes: { "workflow.target": digest } },
+      { captureStackTrace: false },
     ),
   )
 }
@@ -621,6 +636,8 @@ export const bindStorage: (
       due,
       clockName: options?.clockName,
       revocationEpoch: options?.revocationEpoch,
+      readyReason: options?.readyReason,
+      signalTrace: options?.signalTrace,
       stage: options?.stage,
     }
   }
@@ -732,6 +749,8 @@ type TicketOptions = {
   readonly revision?: string
   readonly clockName?: string
   readonly revocationEpoch?: number
+  readonly readyReason?: Ticket["readyReason"]
+  readonly signalTrace?: Ticket["signalTrace"]
   readonly stage?: Ticket["stage"]
 }
 
