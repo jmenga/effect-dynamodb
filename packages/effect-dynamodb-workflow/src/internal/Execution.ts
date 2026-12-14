@@ -93,6 +93,11 @@ export type ClaimRun = {
   /** Gates a deferral's send, which runs no body, so it needs no `minBodyMs`. */
   readonly deferBudget: Effect.Effect<void, WorkflowDeadline>
   readonly snapshotBudget: Effect.Effect<number>
+  /**
+   * Restarts the drive's own cap at monotonic time `at`: called the moment a claim that runs a body
+   * commits, before its ownership is read back, so the old cap can't interrupt it (#302 §9).
+   */
+  readonly restartAt?: (at: bigint) => void
   readonly activate: (claim: Claim) => Effect.Effect<Disposition, DriverError>
   /** Publishes a hook park to local result listeners. */
   readonly parked: (key: ExecutionKey) => Effect.Effect<void>
@@ -1017,6 +1022,7 @@ export function execution(storage: Storage, hook?: HookInternals) {
           if (disposition) yield* signalMetrics("Activate", `predecessor-${disposition}`)
           if (park) return Option.some<ClaimOutcome>({ _tag: "parked" })
           const committedAt = yield* Clock.monotonicTimeNanos
+          run.restartAt?.(committedAt)
           yield* confirmOwner(owner, "Claim")
           if (expired !== undefined) yield* signalMetrics("TakeOver", "claimed")
           return Option.some<ClaimOutcome>({

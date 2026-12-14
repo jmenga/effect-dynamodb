@@ -135,16 +135,14 @@ export function supervisor(
       sendBudget,
       deferBudget,
       snapshotBudget: sliceBudget,
+      // With a hook, the driver's own cap restarts at the commit, before ownership is read
+      // back; the caller's budget still binds (#302 §9).
+      ...(settings.activation && options.restartAt && { restartAt: options.restartAt }),
       // With a hook, the body's slice starts at the commit, so neither the
       // snapshot nor the hook comes out of it (#302 §9).
       activate: (claim) =>
         settings.activation
-          ? Effect.suspend(() => {
-              // Nor of the driver's own cap, which restarts there too; the caller's budget
-              // still binds.
-              options.restartAt?.(claim.committed)
-              return runClaimed(claim, began, availableFrom(claim.committed))
-            })
+          ? runClaimed(claim, began, availableFrom(claim.committed))
           : runClaimed(claim, began, available),
       parked: (parkedKey) => results.published(parkedKey),
     })

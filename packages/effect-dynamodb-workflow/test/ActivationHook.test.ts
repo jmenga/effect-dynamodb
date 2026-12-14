@@ -1963,3 +1963,58 @@ describe("a predecessor that died", () => {
     },
   )
 })
+
+describe("a claim's deadlines around its commit and its retries", () => {
+  const roomy = {
+    ...config,
+    ...routes,
+    activationSliceMs: 30_000,
+    handoffReserveMs: 5000,
+    leaseMs: 60_000,
+    renewMs: 10_000,
+    activation: { timeoutMs: 5000 },
+  }
+  /** Ticks the test clock until `fiber` ends, at most `ms` of clock time. */
+  const tick = (fiber: Fiber.Fiber<unknown, unknown>, ms: number, step = 25) =>
+    Effect.gen(function* () {
+      for (let i = 0; i < ms / step && fiber.pollUnsafe() === undefined; i++)
+        yield* TestClock.adjust(step)
+    })
+
+  it.effect("doesn't let the drive's first deadline interrupt a committed claim", () => {
+    let bodies = 0
+    const env = hooked(roomy, () => Effect.sleep(4000).pipe(Effect.as(ActivationHook.Continue())))
+    const live = Flow.toLayer(() =>
+      Effect.sync(() => {
+        bodies++
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "late-confirm" }, { discard: true })
+      // The claim's snapshot takes 17 s and the hook 4 s, so the claim commits at 21 s; reading
+      // its ownership back takes 11 s more, past the drive's first 30 s cap.
+      let read = false
+      let confirmed = false
+      env.faults.beforeSnapshot = (input) => {
+        if (!read && input.TransactItems?.length === 2) {
+          read = true
+          return Effect.sleep(17_000)
+        }
+        if (!confirmed && env.run(id).state?.S === "running") {
+          confirmed = true
+          return Effect.sleep(11_000)
+        }
+        return Effect.void
+      }
+      const fiber = yield* driver.drive(env.ticket("run", id)).pipe(Effect.exit, Effect.forkScoped)
+      yield* tick(fiber, 40_000)
+      const result = yield* Fiber.join(fiber)
+      expect(read && confirmed).toBe(true)
+      expect(result).toMatchObject({ _tag: "Success", value: "advanced" })
+      expect(bodies).toBe(1)
+      expect(env.run(id).state?.S).not.toBe("running")
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+})
