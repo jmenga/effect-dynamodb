@@ -1017,7 +1017,7 @@ With `list.cardinality`, the list index is spread across _n_ partitions and `lis
 
 #### Range bounds and Z-order lists
 
-A key value matches a list sort key composite whole. `within` bounds the composites the key doesn't give, any of them, with the bounds an entity accessor's `.within()` takes: `{ eq }`, `{ between: [low, high] }`, `{ gt | gte }` and / or `{ lt | lte }`. Here the issue's orders list, keyed by region, channel, status and the time each was placed:
+A key value matches a list sort key composite whole. `within` bounds the composites the key doesn't give, any of them, with the bounds an entity accessor's `.within()` takes: `{ eq }`, `{ between: [low, high] }`, `{ gt | gte }` and / or `{ lt | lte }`. Take a list of orders keyed by region, channel, status and the time each was placed:
 
 ```typescript region="list-ranges-model" example="guide-aggregate-list-ranges.ts"
 class Order extends Schema.Class<Order>("Order")({
@@ -1092,7 +1092,7 @@ const shipped = yield* db.aggregates.Orders.list(
 
 A bound compares as the key does: in key-text order, so under the default `lowercase` casing case-insensitively; a date by its key text; a number numerically only with `escapeKeys: true`. A `within` key the key also gives, a name that isn't a sort key composite, a bound of the wrong kind, or `prefix: true` alongside `within` or on a Z-order list, fails with a `ValidationError` (`EDD-9093`, `operation: "list"`), nothing sent. Roots come back in list key order (skip-scan: one value's range after another), each assembled from its partition as `list` always does, and `limit`, `filter`, `filterBy` and `reverse` work as without `within`. A call with no defined bound reads exactly as it did before.
 
-**Z-order lists.** When the bounds don't follow one order (a total range, some statuses and a date, in any combination), declare the list's sort key as a Z-order key, as an [entity's Z-order index](/guides/zorder/) declares one: `prefix` composites matched exactly, in front of an address interleaving the `zorder` dimensions. The names are typed from the root model, and each dimension's options from its field's type.
+**Z-order lists.** When the bounds don't follow one order (a total range, some statuses and a date, in any combination), declare the list's sort key as a Z-order key, as an [entity's Z-order index](/effect-dynamodb/guides/zorder/) declares one: `prefix` composites matched exactly, in front of an address interleaving the `zorder` dimensions. The names are typed from the root model, and each dimension's options from its field's type.
 
 ```typescript region="list-zorder-config" example="guide-aggregate-list-ranges.ts"
 const OrderSearch = Aggregate.make(Order, {
@@ -1134,7 +1134,7 @@ const box = yield* db.aggregates.OrderSearch.list(
   },
 )
 
-// A key value on a Z-order list is exact: the region pins the prefix, the status is { eq }.
+// A key value on a Z-order list is exact: a prefix composite is pinned, a dimension is { eq }.
 const voided = yield* db.aggregates.OrderSearch.list({ tenant: "t1", status: "void" })
 ```
 
@@ -1160,7 +1160,7 @@ do {
 } while (cursor !== undefined)
 ```
 
-`explainList` returns the plan a call would run (`QueryExplain`, as an entity query's `.explain()`), with nothing sent, and `onRequest` is called after each request the call sends to the list index, probes included; assembly's partition reads aren't reported. Neither changes what's sent.
+`explainList` returns the plan a call would run (`QueryExplain`, as an entity query's `.explain()`), with nothing sent, and `onRequest` is called with an event for each successful request to the list index whose response the call examines, probes included, in the order it examines them (plan order on the concurrent Z-order paths, which can differ from the order requests were sent); a request sent alongside others and then not used is reported with `discarded: true`, and a failed request has no event. Assembly's partition reads aren't list index requests and have no event, though their capacity is still charged to the list. Neither option changes what's sent.
 
 ```typescript region="list-explain" example="guide-aggregate-list-ranges.ts"
 // The plan a call would run, with nothing sent.

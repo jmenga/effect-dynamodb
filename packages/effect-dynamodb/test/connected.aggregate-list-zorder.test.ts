@@ -226,6 +226,32 @@ for (const escape of ["off", "on"] as Array<Escape>) {
       ),
     )
 
+    it.effect("each prefix value is its own key, whatever characters it holds", () =>
+      run(
+        Effect.gen(function* () {
+          const db = yield* client(w)
+          const base = ORDERS.find((order) => order.office !== undefined)!
+          const offices = ["new york", "50%", "%23", "a", "a#b", "a b", "Zürich", "🚀 launch"]
+          for (const [n, office] of offices.entries()) {
+            yield* db.aggregates.Offices.create({ ...base, id: `cx${n}`, office })
+          }
+          for (const [n, office] of offices.entries()) {
+            const pinned = yield* db.aggregates.Offices.list({
+              tenant: base.tenant,
+              region: base.region,
+              office,
+            })
+            expect(ids(pinned)).toStrictEqual([`cx${n}`])
+            const bounded = yield* db.aggregates.Offices.list(
+              { tenant: base.tenant, region: base.region },
+              { within: { office, total: { gte: 0 } } },
+            )
+            expect(ids(bounded)).toStrictEqual([`cx${n}`])
+          }
+        }),
+      ),
+    )
+
     it.effect("rekey: a quiet table, then a backfill and a root it can't place", () =>
       run(
         Effect.gen(function* () {

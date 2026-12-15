@@ -262,7 +262,7 @@ const program = Effect.gen(function* () {
     },
   )
 
-  // A key value on a Z-order list is exact: the region pins the prefix, the status is { eq }.
+  // A key value on a Z-order list is exact: a prefix composite is pinned, a dimension is { eq }.
   const voided = yield* db.aggregates.OrderSearch.list({ tenant: "t1", status: "void" })
   // #endregion
   const inBox = (o: (typeof orders)[number]) =>

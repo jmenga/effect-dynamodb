@@ -5544,6 +5544,16 @@ removing it, and reports a root none of whose values compose the key as the conf
 `uncomposable`, the aggregate left as it is. An explicit `zorder` on a sharded list is
 `EDD-9104` before the composite-list `EDD-9095`.
 
+The canonical Z-order shapes (CLAUDE.md, §7 of this file) as aggregate writes reach them: an
+aggregate writes its root as a whole-row `Put`, with no per-half gate, write policy or cascade
+override, so shapes 1, 4 and 5 and the partial-payload and cascade cases of 7 and 8 collapse into
+one rule, "the root's values compose the list key, or the root has none" (sparse). What remains is
+pinned in `test/AggregateListZOrder.test.ts`: 7 (every dimension a root field), 7a (one
+two-member literals dimension, one byte), 7a′ / 7b (mixed widths with an empty partition half),
+8 (prefix segments in the list's casing, each value its own key), 8a (a prefix composite of the
+aggregate's own key, recomposed by an update of another field) and 8c (a root lacking a prefix
+composite has no list key, never a truncated one).
+
 ### Assembly (Read Path)
 
 Aggregates compose entity operations for reads — they never query DynamoDB directly:

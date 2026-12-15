@@ -188,6 +188,31 @@ for (const escape of ["off", "on"] as const) {
         ),
       )
 
+      it.effect("8: each prefix value is its own key, whatever characters it holds", () =>
+        withWorld(escape, (db) =>
+          Effect.gen(function* () {
+            const base = ORDERS.find((order) => order.office !== undefined)!
+            const offices = ["new york", "50%", "%23", "a", "a#b", "a b", "Zürich", "🚀 launch"]
+            for (const [n, office] of offices.entries()) {
+              yield* db.aggregates.Offices.create({ ...base, id: `x${n}`, office })
+            }
+            for (const [n, office] of offices.entries()) {
+              const pinned = yield* db.aggregates.Offices.list({
+                tenant: base.tenant,
+                region: base.region,
+                office,
+              })
+              expect(ids(pinned)).toStrictEqual([`x${n}`])
+              const bounded = yield* db.aggregates.Offices.list(
+                { tenant: base.tenant, region: base.region },
+                { within: { office, total: { gte: 0 } } },
+              )
+              expect(ids(bounded)).toStrictEqual([`x${n}`])
+            }
+          }),
+        ),
+      )
+
       it.effect(
         "8a: a prefix of the aggregate's own key is recomposed on an update of another field",
         () =>

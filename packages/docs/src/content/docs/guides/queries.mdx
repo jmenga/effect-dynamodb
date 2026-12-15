@@ -551,7 +551,7 @@ const plan = yield* db.entities.TaskEntity.byProject({ projectId: "proj-alpha" }
 | `shards` | On a sharded index: the pinned value's [layout](/effect-dynamodb/guides/sharding/#per-value-layouts) (`count`, `previous`) and the partitions read. A value at 1 reads one unsharded partition |
 | `fanOut` | A [sharded index's](/effect-dynamodb/guides/sharding/#concurrency-and-inspection) partitions, whether a pin reduced them to one shard, and the requests in flight at once |
 
-`.onRequest(observer)` runs `observer` after every request a terminal sends, probes included, in the terminal's fiber and in the order the observers were added. Each event carries:
+`.onRequest(observer)` runs `observer` for each successful request whose response the terminal examines, probes included, in the terminal's fiber, in the order the terminal examines the responses (plan order on the concurrent `jump` and `precise` paths, which can differ from the order requests were sent or completed), and, for one event, in the order the observers were added. A failed request has no event: its failure fails the terminal. Each event carries:
 
 | Field | Meaning |
 |---|---|
