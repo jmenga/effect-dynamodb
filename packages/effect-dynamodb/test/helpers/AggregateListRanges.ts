@@ -164,14 +164,18 @@ export const world = (escape: Escape) => {
 
 export type World = ReturnType<typeof world>
 
+/** The typed client of a world. */
+export const client = (w: World) =>
+  DynamoClient.make({
+    entities: { Anchors: w.Anchors },
+    aggregates: w.aggregates,
+    tables: { MainTable: w.MainTable },
+  })
+
 /** The typed client of a world, with every sale and name created. */
 export const seeded = (w: World) =>
   Effect.gen(function* () {
-    const db = yield* DynamoClient.make({
-      entities: { Anchors: w.Anchors },
-      aggregates: w.aggregates,
-      tables: { MainTable: w.MainTable },
-    })
+    const db = yield* client(w)
     for (const sale of SALES) {
       yield* db.aggregates.Sales.create(sale)
       yield* db.aggregates.Outlets.create(sale)
@@ -183,8 +187,11 @@ export const seeded = (w: World) =>
   })
 
 /** The table layer a world's client runs on, over `client`. */
-export const tableLayer = <E, R>(w: World, client: Layer.Layer<DynamoClient, E, R>) =>
-  Layer.merge(client, w.MainTable.layer({ name: "list-ranges" }))
+export const tableLayer = <E, R>(
+  w: World,
+  client: Layer.Layer<DynamoClient, E, R>,
+  name = "list-ranges",
+) => Layer.merge(client, w.MainTable.layer({ name }))
 
 /** Key text order of two values, as a composite's key text compares (lowercase casing). */
 export const keyOrder = (a: string, b: string): number => {
