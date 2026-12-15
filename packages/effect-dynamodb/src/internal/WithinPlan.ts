@@ -891,10 +891,10 @@ export const zorderWithinPlan = (
           ? (shape![key] as ReadonlyArray<unknown>).map((value) => keyForm(field, value))
           : keyForm(field, shape![key])
     }
-    // A number DynamoDB can't store has no exact bound to compare (a quantized level clamps it,
-    // a filter can't hold it): the caller's value, refused, never a defect.
+    // An infinite number has no exact bound to compare (a quantized level clamps it, a filter
+    // can't hold it): the caller's value, refused, never a defect. NaN is the dimension's to refuse.
     for (const operand of Object.values(converted).flat()) {
-      if (typeof operand === "number" && !Number.isFinite(operand)) {
+      if (typeof operand === "number" && (operand === Infinity || operand === -Infinity)) {
         throw new ZOrderCurve.ZOrderValueError({
           field,
           value: operand,
