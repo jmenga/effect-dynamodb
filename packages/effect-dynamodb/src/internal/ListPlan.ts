@@ -319,8 +319,9 @@ const listPlanner = (
             ? undefined
             : ctx.rowKeyForm(fromAttributeMap({ [field]: stored }), field)
         if (keyForm == null) {
+          // The stored value stays out of the error, which reaches logs.
           throw new KeyValueError({
-            value: stored,
+            value: undefined,
             reason: `the list index row holds no readable value for "${field}"`,
             message:
               `[EDD-9168] Aggregate "${aggregateName}" list: the list index row of a root item ` +
@@ -359,9 +360,10 @@ const listPlanner = (
 }
 
 /** A row's value missing where a bound needs it: `EDD-9168`, as the composite plan reads it. */
-const unreadable = (aggregateName: string, field: string, stored: unknown): never => {
+const unreadable = (aggregateName: string, field: string): never => {
+  // The stored value stays out of the error, which reaches logs.
   throw new KeyValueError({
-    value: stored,
+    value: undefined,
     reason: `the list index row holds no readable value for "${field}"`,
     message:
       `[EDD-9168] Aggregate "${aggregateName}" list: the list index row of a root item ` +
@@ -483,7 +485,7 @@ const zorderListPlanner = (
             : dimension !== undefined && isDateStorage(dimension.storage)
               ? ctx.instant?.(field, plain[field])
               : ctx.rowKeyForm(plain, field)
-        return value == null ? unreadable(aggregateName, field, stored) : value
+        return value == null ? unreadable(aggregateName, field) : value
       },
     }),
     renameExpr: (expr) => ctx.renameFilter?.(expr) ?? expr,

@@ -690,6 +690,30 @@ for (const escape of ["off", "on"] as const) {
       ),
     )
 
+    it.effect("a root row's unreadable value stays out of the error", () =>
+      withWorld(escape, (db) =>
+        Effect.gen(function* () {
+          const client = yield* DynamoClient
+          yield* client.updateItem({
+            TableName: "list-ranges",
+            Key: { pk: { S: "$lrg#v1#sales#s21" }, sk: { S: "$lrg#v1#salesroot" } },
+            UpdateExpression: "SET #p = :p",
+            ExpressionAttributeNames: { "#p": "placedAt" },
+            ExpressionAttributeValues: { ":p": { M: { secret: { S: "TOP_SECRET" } } } },
+          })
+          const error = yield* Effect.flip(
+            db.aggregates.Sales.list(undefined, {
+              within: { placedAt: { gte: MARCH_10 } },
+              maxSkips: 0,
+            }),
+          )
+          expect(String((error as ValidationError).cause)).toContain("[EDD-9168]")
+          expect(JSON.stringify(error)).not.toContain("TOP_SECRET")
+          expect(((error as ValidationError).cause as { value?: unknown }).value).toBeUndefined()
+        }),
+      ),
+    )
+
     it.effect("a bound takes a stored-form value as a key value does", () =>
       Effect.gen(function* () {
         const w = requestWorld(escape)

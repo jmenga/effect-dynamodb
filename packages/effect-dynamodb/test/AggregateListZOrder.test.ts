@@ -448,6 +448,28 @@ for (const escape of ["off", "on"] as const) {
         ),
       )
 
+      it.effect("a root row's unreadable value fails the call and stays out of the error", () =>
+        withWorld(escape, (db, _take, tableName) =>
+          Effect.gen(function* () {
+            const client = yield* DynamoClient
+            const row = yield* rootRow(tableName, "ranks", ORDERS[0]!.id)
+            yield* client.putItem({
+              TableName: tableName,
+              Item: { ...row!, rank: { M: { secret: { S: "TOP_SECRET" } } } },
+            })
+            const error = yield* Effect.flip(
+              db.aggregates.Ranks.list(
+                { tenant: "t1" },
+                { within: { rank: { gte: 0 } }, zorder: { strategy: "naive" } },
+              ),
+            )
+            refusal(error, "EDD-9168")
+            expect(JSON.stringify(error)).not.toContain("TOP_SECRET")
+            expect(((error as ValidationError).cause as { value?: unknown }).value).toBeUndefined()
+          }),
+        ),
+      )
+
       it.effect("onRequest sees every request a planned call sends, probes included", () =>
         withWorld(escape, (db, take) =>
           Effect.gen(function* () {

@@ -3295,8 +3295,9 @@ const makeAggregate = <TSchema extends Schema.Top>(
       for (const [attr] of texts) {
         const value = readListComposite(row, attr)
         if (value == null) {
+          // The stored value stays out of the error, which reaches logs.
           throw new KeyValueError({
-            value: ownValue(row, attr),
+            value: undefined,
             reason: `the list index row holds no readable value for "${attr}"`,
             message:
               `[EDD-9168] Aggregate "${aggregateName}" list: the list index row of a root item ` +

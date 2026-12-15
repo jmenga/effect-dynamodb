@@ -314,7 +314,10 @@ describe("Aggregate.list with a gap in its key", () => {
           const Players = yield* unreadable.players
           for (const [text, item] of [...unreadable.table.items.entries()]) {
             if (item.id?.S === "p5" && item.gsi1sk !== undefined) {
-              unreadable.table.items.set(text, { ...item, name: { N: "5" } })
+              unreadable.table.items.set(text, {
+                ...item,
+                name: { M: { secret: { S: "TOP_SECRET" } } },
+              })
             }
           }
           return yield* Players.list({ league: "bbl", name: "smith" })
@@ -325,6 +328,9 @@ describe("Aggregate.list with a gap in its key", () => {
         const cause = String((error as { cause?: unknown }).cause)
         expect(cause).toContain("EDD-9168")
         expect(cause).toContain('no readable value for "name"')
+        // The stored value stays out of the error, which reaches logs.
+        expect(JSON.stringify(error)).not.toContain("TOP_SECRET")
+        expect((error as { cause?: { value?: unknown } }).cause?.value).toBeUndefined()
       }
     })
   })
