@@ -249,18 +249,10 @@ import {
   remoteOutboxesOf,
   sharedOutboxKeySpace,
 } from "./internal/ProjectionEngine.js"
-import {
-  canonicalJson,
-  compareUtf8,
-  compositePlanner,
-  type KeyRange,
-  keyJustBelow,
-  type RowCheck,
-  type TupleSpace,
-  zorderPlanner,
-} from "./internal/RangePlanner.js"
+import { canonicalJson, zorderPlanner } from "./internal/RangePlanner.js"
 import * as Rekey from "./internal/Rekey.js"
 import { hideReturnedItems } from "./internal/ReturnedItem.js"
+import * as WithinPlan from "./internal/WithinPlan.js"
 import {
   diagnoseFailure,
   explainDiagnosis,
@@ -273,33 +265,14 @@ import type { CreateTableOptions, RekeyOptions, RekeyReport, Table, TableConfig 
 import { mergeVectorIndexes, definition as tableDefinition, toVectorIndexSpec } from "./Table.js"
 
 /**
- * Upper-bound sentinel used when a `.where()` condition targets a sort key
- * composite that is NOT the last one. The composed operand is then only a
- * prefix of the stored key, so an inclusive upper bound has to be pushed past
- * every key in that composite value's subtree. `￿` is the highest
- * code point representable in a 3-byte UTF-8 sequence, which sorts above every
- * character DynamoDB key composition emits for the following segment.
- */
-const SK_MAX_SENTINEL = KeyComposer.SORT_KEY_MAX
-
-/**
  * A composite value's key text as key composition writes it: serialized,
  * cased and escaped (`KeyComposer.keyValueText`), so it sorts as the
  * cased value does.
  */
-const valueText = (
-  schema: DynamoSchema.DynamoSchema,
-  casing: DynamoSchema.Casing,
-  keyForm: unknown,
-): string => KeyComposer.keyValueText(schema, keyForm, casing)
+const valueText = WithinPlan.valueText
 
 /** A sort key composite's segment as key composition writes it: `<name>_<value>`, cased. */
-export const compositeSegment = (
-  schema: DynamoSchema.DynamoSchema,
-  casing: DynamoSchema.Casing,
-  field: string,
-  keyForm: unknown,
-): string => `${DynamoSchema.applyCasing(field, casing)}_${valueText(schema, casing, keyForm)}`
+export const compositeSegment = WithinPlan.compositeSegment
 
 /** `bound` with each operand mapped — into its key form, say. */
 const mapBound = (
@@ -316,57 +289,11 @@ const mapBound = (
 }
 
 /**
- * Does a composite's value satisfy `bound`, compared as key text (§11)? Key
- * forms. Escaped key text sorts as the cased value, so this is the order the
- * key condition reads in.
- */
-const boundHolds = (
-  schema: DynamoSchema.DynamoSchema,
-  casing: DynamoSchema.Casing,
-  bound: RawSortKeyCondition,
-  keyForm: unknown,
-): boolean => {
-  const text = valueText(schema, casing, keyForm)
-  const against = (operand: unknown) => compareUtf8(text, valueText(schema, casing, operand))
-  if ("eq" in bound) return against(bound.eq) === 0
-  if ("lt" in bound) return against(bound.lt) < 0
-  if ("lte" in bound) return against(bound.lte) <= 0
-  if ("gt" in bound) return against(bound.gt) > 0
-  if ("gte" in bound) return against(bound.gte) >= 0
-  if ("between" in bound) return against(bound.between[0]) >= 0 && against(bound.between[1]) <= 0
-  // A number has no text prefix: `beginsWith` on a numeric composite is `eq`.
-  const operand = bound.beginsWith
-  return KeyComposer.matchesTextPrefix(operand)
-    ? text.startsWith(valueText(schema, casing, operand))
-    : against(operand) === 0
-}
-
-/**
- * @internal Compose a bound on sort key composite `field` into a key condition, the
- * same way `put` composes the stored key: `prefixText` — the key text of
- * every composite before `field`, ending with the delimiter — then
- * `<name>_<value>`. Operands are already in key form.
- *
- * A stored SK is `$schema#v1#entity#<name>_<cased value>#...`; comparing a
- * raw operand against that is meaningless (issue #101 — `gte` matched the
- * whole partition because `"1-009" < "ballkey_…"`, while `begins_with` /
- * `between` matched nothing). So the operand is placed in the *position* of
- * the composite it targets and composed like the key, with `serializeValue`,
- * the `<name>_` prefix, the casing and the escaping.
- *
- * The condition is exact: a composite's key text is escaped
- * (`KeyComposer.keyText`), so it sorts as its value, and the delimiter
- * that follows it sorts below every character it holds — a value's subtree
- * (`v#…`) sorts after `v` itself and before every greater value (`v%20x`,
- * `v0`), whatever characters the values hold (#171).
- *
- * `clampToPrefix` keeps a one-sided bound inside `prefixText`: DynamoDB allows
- * one sort key condition, so once leading composites are pinned the open end
- * is clamped and the condition becomes a `BETWEEN`. A strict `lt` on the last
- * composite then ends at the greatest key text below the bound
- * (`keyJustBelow`), BETWEEN being inclusive.
- *
- * Shared by `.where()` and `.within()` (#171), so the two can't drift.
+ * @internal Compose a bound on an entity's sort key composite `field` into a key
+ * condition, the same way `put` composes the stored key: `prefixText`, then
+ * `<name>_<value>` (#101). Shared by `.where()` and `.within()` (#171), and with
+ * a list's `within` through {@link WithinPlan.composeRangeUnder} (#305), so they
+ * can't drift: this is that composer over an entity's labelled key.
  */
 export const composeRangeUnder = (
   index: {
@@ -380,147 +307,23 @@ export const composeRangeUnder = (
   field: string,
   bound: RawSortKeyCondition,
   options: { readonly clampToPrefix: boolean },
-): Query.SortKeyCondition => {
-  // A missing operand composes the prefix alone, without its delimiter — as
-  // `composeSortKeyPrefix` stops at the first missing composite.
-  const compose = (value: unknown): string =>
-    value === undefined || value === null
-      ? prefixText.slice(0, -1)
-      : `${prefixText}${compositeSegment(index.schema, index.casing, field, value)}`
-
-  /**
-   * `begins_with` operand matching exactly the keys whose composite equals
-   * `value`: it stops on a segment boundary rather than leaking into sibling
-   * values (`status_done` vs `status_done_archived`, #115).
-   */
-  const subtreeBeginsWith = (value: unknown): string =>
-    `${compose(value)}${DynamoSchema.KEY_DELIMITER}`
-
-  /**
-   * A bound sorting strictly above every key whose composite is `value`, and
-   * strictly below the first key of any greater value.
-   *
-   * The delimiter here is UNCONDITIONAL, including on the last composite:
-   * `compose(v)￿` alone would sort below `compose(v + "0")`, which is a
-   * strictly greater value that must stay inside a `gt`. `compose(v)#￿` sits
-   * above `compose(v)` and below every longer value because `#` is lower than
-   * every character a composite's escaped text holds.
-   */
-  const aboveSubtree = (value: unknown): string =>
-    `${compose(value)}${DynamoSchema.KEY_DELIMITER}${SK_MAX_SENTINEL}`
-
-  /** Inclusive upper bound covering the whole subtree of `value`. */
-  const upper = (value: unknown): string => (index.isLast ? compose(value) : aboveSubtree(value))
-
-  // `beginsWith` / `between` / `eq` carry the prefix in BOTH operands, so they
-  // never escape it.
-  if ("beginsWith" in bound) {
-    // A number has no text prefix (`KeyComposer.matchesTextPrefix`):
-    // `beginsWith` on a numeric composite is `eq` — what it amounted to up to
-    // 1.36 for non-negative integers, whose key text was fixed-width.
-    const operand = bound.beginsWith
-    if (!KeyComposer.matchesTextPrefix(operand)) {
-      return composeRangeUnder(index, prefixText, field, { eq: operand }, options)
-    }
-    return { beginsWith: compose(operand) }
-  }
-  if ("eq" in bound) {
-    if (index.isLast) return { eq: compose(bound.eq) }
-    return index.secondary
-      ? KeyComposer.pinCondition(index.schema, compose(bound.eq))
-      : { beginsWith: subtreeBeginsWith(bound.eq) }
-  }
-  if ("between" in bound) {
-    return { between: [compose(bound.between[0]), upper(bound.between[1])] }
-  }
-
-  // One-sided operators are open on the other side, which is exactly right
-  // when nothing is clamped: the open end runs to the edge of the partition.
-  if (!options.clampToPrefix) {
-    if ("lt" in bound) return { lt: compose(bound.lt) }
-    if ("lte" in bound) return { lte: upper(bound.lte) }
-    // `>` is already exclusive of the composed value, so only a non-terminal
-    // target needs the subtree pushed past.
-    if ("gt" in bound) return { gt: index.isLast ? compose(bound.gt) : aboveSubtree(bound.gt) }
-    return { gte: compose(bound.gte) }
-  }
-
-  const prefixMax = `${prefixText}${SK_MAX_SENTINEL}`
-  if ("gte" in bound) return { between: [compose(bound.gte), prefixMax] }
-  if ("gt" in bound) return { between: [aboveSubtree(bound.gt), prefixMax] }
-  if ("lte" in bound) return { between: [prefixText, upper(bound.lte)] }
-  // `lt`. On a non-terminal composite no stored key can equal the composed
-  // bound (trailing composites always follow), so BETWEEN's inclusive high end
-  // is harmless. On the LAST composite the bound IS a storable key: the high
-  // end is the greatest key text below it (`EDD-9046` refused this bound up to
-  // 1.36).
-  const below = compose(bound.lt)
-  return { between: [prefixText, index.isLast ? keyJustBelow(below) : below] }
-}
-
-/**
- * @internal A `.within()` bound on composite `field` — its lower and / or upper end —
- * composed under `prefixText` as {@link composeRangeUnder} composes each,
- * clamped to it: one `BETWEEN` of the lower end's start and the upper end's
- * end, or the one end given. `undefined` when no value satisfies both ends
- * (`{ gt: 3, lte: 3 }`, `{ gte: "b", lt: "a" }`), judged on the ends' key
- * text, which sorts as their values: nothing need be read, and the composed
- * ends could be reversed, which DynamoDB refuses.
- */
-export const composeIntervalUnder = (
-  index: {
-    readonly schema: DynamoSchema.DynamoSchema
-    readonly casing: DynamoSchema.Casing
-    readonly isLast: boolean
-    readonly secondary: boolean
-  },
-  prefixText: string,
-  field: string,
-  lower: RawSortKeyCondition | undefined,
-  upper: RawSortKeyCondition | undefined,
-): Query.SortKeyCondition | undefined => {
-  const under = (bound: RawSortKeyCondition) =>
-    composeRangeUnder(index, prefixText, field, bound, { clampToPrefix: true }) as {
-      readonly between: readonly [string, string]
-    }
-  if (lower === undefined || upper === undefined) {
-    const one = lower ?? upper
-    if (one === undefined) throw new Error("[internal] A .within() range bound has no end.")
-    return under(one)
-  }
-  const operand = (bound: RawSortKeyCondition) =>
-    valueText(index.schema, index.casing, Object.values(bound)[0])
-  const order = compareUtf8(operand(lower), operand(upper))
-  if (order > 0 || (order === 0 && ("gt" in lower || "lt" in upper))) return undefined
-  return { between: [under(lower).between[0], under(upper).between[1]] }
-}
-
-/** A composed sort key condition as a planned key range: only the forms a clamped bound composes. */
-const keyRangeOf = (condition: Query.SortKeyCondition, exact: boolean): KeyRange => {
-  if ("eq" in condition) return { lower: condition.eq, upper: condition.eq, exact }
-  if ("between" in condition) {
-    return { lower: condition.between[0], upper: condition.between[1], exact }
-  }
-  if ("beginsWith" in condition) {
-    return { lower: undefined, upper: undefined, beginsWith: condition.beginsWith, exact }
-  }
-  throw new Error("[internal] .within() composed an unclamped sort key condition.")
-}
+): Query.SortKeyCondition =>
+  WithinPlan.composeRangeUnder(
+    WithinPlan.entityKeyShape(index.schema, index.casing, index.secondary),
+    index.isLast,
+    prefixText,
+    field,
+    bound,
+    options,
+  )
 
 // ---------------------------------------------------------------------------
 // `.within()` on composite sort keys (#171, design §7)
 // ---------------------------------------------------------------------------
 
-/** A `.within()` bound on one composite, normalised; operands in key form. */
-type CompositeBound =
-  | { readonly _tag: "eq"; readonly value: unknown }
-  | {
-      readonly _tag: "range"
-      readonly lower: RawSortKeyCondition | undefined
-      readonly upper: RawSortKeyCondition | undefined
-    }
-
-const BOUND_OPERATORS: ReadonlySet<string> = new Set(["eq", "between", "gt", "gte", "lt", "lte"])
+const BOUND_OPERATORS = WithinPlan.BOUND_OPERATORS
+type FieldCheck = WithinPlan.FieldCheck
+const combineRowChecks = WithinPlan.combineRowChecks
 
 /**
  * How a row check reads a composite's key form from a raw row (§11): its
@@ -577,56 +380,13 @@ const storedKeyForm = (
   }
 }
 
-/** One field's per-row check (§11). */
-interface FieldCheck {
-  readonly field: string
-  readonly attribute: string
-  readonly accepts: (row: Record<string, AttributeValue>) => boolean
-}
-
 /**
- * A composite's per-row check (§11): its key form read from the raw row
- * ({@link storedKeyForm}), and `holds` asked of it; a row without it fails.
- */
-const compositeCheck = (
-  args: Parameters<typeof storedKeyForm>[0],
-  field: string,
-  holds: (keyForm: unknown) => boolean,
-): FieldCheck => {
-  const stored = storedKeyForm(args, field)
-  return {
-    field,
-    attribute: stored.attribute,
-    accepts: (row) => {
-      const keyForm = stored.read(row)
-      return keyForm !== undefined && holds(keyForm)
-    },
-  }
-}
-
-/** Field checks as one row check, every one of them passing; `undefined` for none. */
-const combineRowChecks = (checks: ReadonlyArray<FieldCheck>): RowCheck | undefined =>
-  checks.length === 0
-    ? undefined
-    : {
-        fields: checks.map((check) => check.field),
-        reads: [...new Set(checks.map((check) => check.attribute))],
-        accepts: (row) => checks.every((check) => check.accepts(row)),
-      }
-
-/**
- * Plan `.within(bounds)` on a composite sort key accessor (design §7.1):
- *
- * - eq bounds right after the accessor's pins extend the prefix, like pins;
- * - a range bound on the next composite (or nothing else bounded) is the `key`
- *   plan — one key condition, composed as `.where()` composes it;
- * - otherwise the unbounded composites in between are the skip tuple:
- *   `skip-scan` when the tuple parse is sound (§7.3), else `filter`.
- *
- * Every bound the key condition can't express is checked per row (§11).
- * Misuse from untyped code throws `[EDD-9093]`; a value that doesn't reach
- * key form throws `[EDD-9050]` (the accessor's own encoder). `{}` plans
- * nothing: the query is returned as it is.
+ * Plan `.within(bounds)` on a composite sort key accessor (design §7.1): the
+ * shared core (`internal/WithinPlan.ts`) over the entity's labelled key, with
+ * the accessor's encoder, row reader and fingerprint. Misuse from untyped code
+ * throws `[EDD-9093]`; a value that doesn't reach key form throws
+ * `[EDD-9050]` (the accessor's own encoder). `{}` plans nothing: the query is
+ * returned as it is.
  */
 const planCompositeWithin = <A, E, O extends OffloadState>(args: {
   readonly entityLike: EntityLike
@@ -648,15 +408,6 @@ const planCompositeWithin = <A, E, O extends OffloadState>(args: {
   const n = sk.length
   const p = sk.findIndex((attr) => given(pinnedKeyForm, attr) === undefined)
   const pinnedCount = p === -1 ? n : p
-  const refuse = (why: string): never => {
-    throw new Error(
-      `[EDD-9093] .within() on index "${accessor}" of entity "${entityLike.entityType}": ${why}`,
-    )
-  }
-  if (typeof args.bounds !== "object" || args.bounds === null || Array.isArray(args.bounds)) {
-    return refuse("pass an object of bounds keyed by sort key composite.")
-  }
-  const open = sk.slice(pinnedCount)
   const fields = getSchemaFields(args.encoderSource)
   /** The ref a `${ref}Id` composite is derived from: the item stores the ref, not the id. */
   const refOf = (field: string) =>
@@ -666,271 +417,67 @@ const planCompositeWithin = <A, E, O extends OffloadState>(args: {
     const schema = ownValue(fields, field)
     return schema === undefined ? undefined : keyFormValueKind(schema)
   }
-
-  // -- validate and normalise (EDD-9093) --
-  const bounds = new Map<number, CompositeBound>()
-  for (const [field, raw] of Object.entries(args.bounds)) {
-    if (raw === undefined) continue
-    const i = sk.indexOf(field)
-    if (i === -1) {
-      return refuse(
-        indexDef.pk.composite.includes(field)
-          ? `"${field}" is a partition key composite: give it to the accessor.`
-          : `"${field}" is not a sort key composite of the index. Bound one of: ${open.join(", ")}.`,
-      )
-    }
-    if (i < pinnedCount) {
-      return refuse(
-        `"${field}" is already pinned by the accessor, so it can't also be bounded. Drop it ` +
-          `from the accessor call to bound it here.`,
-      )
-    }
-    if (
-      refOf(field) === undefined &&
-      compositeKeyFormKind(args.encoderSource, field) === "absent"
-    ) {
-      return refuse(
-        `"${field}" is not stored on the item, so its bound can't be checked per row. Give ` +
-          `it to the accessor, or bound it with .where().`,
-      )
-    }
-    const shape = raw as Record<string, unknown>
-    const operators =
-      typeof raw === "object" && raw !== null && !Array.isArray(raw)
-        ? Object.keys(shape).filter((key) => shape[key] !== undefined)
-        : []
-    const between = shape?.between
-    const wellFormed =
-      operators.length > 0 &&
-      operators.every((key) => BOUND_OPERATORS.has(key)) &&
-      (operators.includes("eq") || operators.includes("between") ? operators.length === 1 : true) &&
-      !(operators.includes("gt") && operators.includes("gte")) &&
-      !(operators.includes("lt") && operators.includes("lte")) &&
-      (between === undefined || (Array.isArray(between) && between.length === 2))
-    if (!wellFormed) {
-      return refuse(
-        `the bound on "${field}" is not one of { eq }, { between: [low, high] }, or ` +
-          `{ gt | gte } and / or { lt | lte }.`,
-      )
-    }
-    const expected = kindOf(field)
-    const keyForm = (value: unknown): unknown => {
-      const converted = domainKeyForm(field, value)
-      if (expected !== undefined && keyFormValueKindOf(converted) !== expected) {
-        return refuse(
-          `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), but ` +
-            `the composite's key form is a ${expected}.`,
-        )
-      }
-      return converted
-    }
-    if (operators.includes("eq")) {
-      bounds.set(i, { _tag: "eq", value: keyForm(shape.eq) })
-      continue
-    }
-    const [low, high] = (between as ReadonlyArray<unknown> | undefined) ?? []
-    bounds.set(i, {
-      _tag: "range",
-      lower:
-        between !== undefined
-          ? { gte: keyForm(low) }
-          : "gt" in shape && shape.gt !== undefined
-            ? { gt: keyForm(shape.gt) }
-            : "gte" in shape && shape.gte !== undefined
-              ? { gte: keyForm(shape.gte) }
-              : undefined,
-      upper:
-        between !== undefined
-          ? { lte: keyForm(high) }
-          : "lt" in shape && shape.lt !== undefined
-            ? { lt: keyForm(shape.lt) }
-            : "lte" in shape && shape.lte !== undefined
-              ? { lte: keyForm(shape.lte) }
-              : undefined,
-    })
-  }
-  if (bounds.size === 0) return args.query
-
-  // -- composition --
   const casing = KeyComposer.effectiveCasing(entityLike._schema, indexDef)
-  const segment = (i: number, keyForm: unknown) =>
-    compositeSegment(entityLike._schema, casing, sk[i]!, keyForm)
-  const label = (i: number) => `${DynamoSchema.applyCasing(sk[i]!, casing)}_`
-
-  /**
-   * Bound `i` composed under `prefixText`, clamped to it; `undefined` when no
-   * value satisfies it (`{ gt: 3, lte: 3 }`).
-   */
-  const composeBound = (prefixText: string, i: number): Query.SortKeyCondition | undefined => {
-    const bound = bounds.get(i)!
-    const index = {
-      schema: entityLike._schema,
-      casing,
-      isLast: i === n - 1,
-      secondary: indexDef.index !== undefined,
-    }
-    return bound._tag === "eq"
-      ? composeRangeUnder(index, prefixText, sk[i]!, { eq: bound.value }, { clampToPrefix: true })
-      : composeIntervalUnder(index, prefixText, sk[i]!, bound.lower, bound.upper)
-  }
-
-  /** Does bound `i` hold for a composite value (key form), compared as key text? */
-  const holds = (i: number, keyForm: unknown): boolean => {
-    const bound = bounds.get(i)!
-    if (bound._tag === "eq") {
-      return boundHolds(entityLike._schema, casing, { eq: bound.value }, keyForm)
-    }
-    return (
-      (bound.lower === undefined || boundHolds(entityLike._schema, casing, bound.lower, keyForm)) &&
-      (bound.upper === undefined || boundHolds(entityLike._schema, casing, bound.upper, keyForm))
-    )
-  }
-
-  /**
-   * The key condition under `prefixText` from composite `from`: eq bounds
-   * extend the prefix, then one range bound (or the prefix alone). Returns
-   * the composites left to the row check.
-   */
-  const keyCondition = (
-    prefixText: string,
-    from: number,
-  ): {
-    readonly condition: Query.SortKeyCondition | undefined
-    readonly checked: ReadonlyArray<number>
-  } => {
-    let q = prefixText
-    let i = from
-    while (i < n) {
-      const bound = bounds.get(i)
-      if (bound === undefined) break
-      if (bound._tag === "eq" && i < n - 1) {
-        q = `${q}${segment(i, bound.value)}${DynamoSchema.KEY_DELIMITER}`
-        i++
-        continue
-      }
-      return {
-        condition: composeBound(q, i),
-        checked: [...bounds.keys()].filter((j) => j > i),
-      }
-    }
-    // The eq bounds end at a value with nothing after it bounded. On a secondary
-    // index a row truncated there belongs too (`pinCondition`).
-    return {
-      condition:
-        indexDef.index === undefined
-          ? { beginsWith: q }
-          : KeyComposer.pinCondition(entityLike._schema, q.slice(0, -1)),
-      checked: [...bounds.keys()].filter((j) => j >= i),
-    }
-  }
-
-  /**
-   * Bounds checked on the raw row (§11): each composite's key text is
-   * composed from the stored attribute — `serializeValue`, casing and
-   * escaping, the composer's own path — and compared with the bound's key
-   * text ({@link boundHolds}). Key text sorts as the value, so a row passes
-   * exactly when the key condition would have admitted it, and the skip and
-   * filter plans agree on every row. A ref-derived composite (`${ref}Id`) is
-   * read from the stored ref: the referenced identifier inside its map, which
-   * is the value the key was composed from.
-   */
-  const rowCheckFor = (indices: ReadonlyArray<number>): RowCheck | undefined =>
-    combineRowChecks(
-      [...indices]
-        .sort((a, b) => a - b)
-        .map((i) => compositeCheck(args, sk[i]!, (keyForm) => holds(i, keyForm))),
-    )
-
-  // -- plan choice (§7.1) --
-  const prefix0 = KeyComposer.composeSortKeyBeginsWith(
-    entityLike._schema,
-    entityLike.entityType,
-    1,
-    indexDef,
-    pinnedKeyForm,
-  )
-  let k = pinnedCount
-  let P = prefix0
-  while (k < n - 1 && bounds.get(k)?._tag === "eq") {
-    P = `${P}${segment(k, (bounds.get(k) as { readonly value: unknown }).value)}${DynamoSchema.KEY_DELIMITER}`
-    k++
-  }
-  let t = k
-  while (t < n && !bounds.has(t)) t++
-  const tupled = t < n && t > k
-  const tupleFields = sk.slice(k, t)
-
-  const fingerprint = {
-    index: indexDef.index ?? "primary",
-    entityType: entityLike.entityType,
-    pk: args.pkValue,
-    prefix: prefix0,
-    bounds: [...bounds.entries()]
-      .sort(([a], [b]) => a - b)
-      .map(([i, bound]) =>
-        bound._tag === "eq"
-          ? [sk[i], "eq", segment(i, bound.value)]
-          : [
-              sk[i],
-              bound.lower === undefined ? null : Object.keys(bound.lower)[0],
-              bound.lower === undefined ? null : segment(i, Object.values(bound.lower)[0]),
-              bound.upper === undefined ? null : Object.keys(bound.upper)[0],
-              bound.upper === undefined ? null : segment(i, Object.values(bound.upper)[0]),
-            ],
-      ),
-  }
-
-  const inner = tupled ? keyCondition("", t) : keyCondition(prefix0, pinnedCount)
-  const innerRowCheck = rowCheckFor(inner.checked)
-  // No value satisfies some bound (`{ gt: 3, lte: 3 }`): nothing to read,
-  // whatever the prefix it is composed under.
-  const empty = [...bounds.keys()].some((i) => composeBound(prefix0, i) === undefined)
-  const space: TupleSpace = tupled
-    ? {
-        _tag: "string",
-        prefix: P,
-        labels: tupleFields.map((_, j) => label(k + j)),
-        next: label(t),
-        fields: tupleFields,
-      }
-    : { _tag: "none" }
-  // Any tuple composite parses soundly from the key text: escaped values
-  // hold no delimiter (§7.3). History rows don't parse as tuples.
-  const ineligible =
-    tupled && indexDef.index === undefined && entityLike._liveRows?.() !== undefined
-      ? "history rows on the primary index"
-      : undefined
-
-  return Query.plan(args.query, {
-    planner: compositePlanner({
-      entityType: entityLike.entityType,
-      index: indexDef.index ?? "primary",
+  const index = indexDef.index ?? "primary"
+  const planned = WithinPlan.compositeWithinPlan(
+    {
+      refusalHead: `.within() on index "${accessor}" of entity "${entityLike.entityType}"`,
+      owner: entityLike.entityType,
+      index,
       pkField: indexDef.pk.field,
       pkValue: args.pkValue,
       skField: indexDef.sk.field,
-      fingerprint,
-      space,
-      inner: {
-        _tag: "single",
-        conditionFor: (tuple) => {
-          const { condition } = tupled
-            ? keyCondition(tuple ?? P, t)
-            : keyCondition(prefix0, pinnedCount)
-          // An empty plan reads nothing, so it never asks for its range.
-          if (condition === undefined) throw new Error("[internal] An empty plan has no range.")
-          return keyRangeOf(condition, innerRowCheck === undefined)
-        },
-        rowCheck: innerRowCheck,
-        empty,
+      pkComposites: indexDef.pk.composite,
+      sk,
+      shape: WithinPlan.entityKeyShape(entityLike._schema, casing, indexDef.index !== undefined),
+      partitionComposite: (field) =>
+        `"${field}" is a partition key composite: give it to the accessor.`,
+      pinned: (field) =>
+        `"${field}" is already pinned by the accessor, so it can't also be bounded. Drop it ` +
+        `from the accessor call to bound it here.`,
+      notStored: (field) =>
+        refOf(field) === undefined && compositeKeyFormKind(args.encoderSource, field) === "absent"
+          ? `"${field}" is not stored on the item, so its bound can't be checked per row. Give ` +
+            `it to the accessor, or bound it with .where().`
+          : undefined,
+      keyForm: (field, value, refuse) => {
+        const expected = kindOf(field)
+        const converted = domainKeyForm(field, value)
+        if (expected !== undefined && keyFormValueKindOf(converted) !== expected) {
+          return refuse(
+            `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), but ` +
+              `the composite's key form is a ${expected}.`,
+          )
+        }
+        return converted
       },
-      filterPlan: {
-        prefix: P,
-        rowCheck: rowCheckFor([...bounds.keys()].filter((i) => i >= k)),
-      },
-      ineligible,
-    }),
-    maxSkips: args.options?.maxSkips,
-  })
+      reader: (field) => storedKeyForm(args, field),
+      // Any tuple composite parses soundly from the key text: escaped values hold no delimiter
+      // (§7.3). History rows don't parse as tuples.
+      ineligible: () =>
+        indexDef.index === undefined && entityLike._liveRows?.() !== undefined
+          ? "history rows on the primary index"
+          : undefined,
+      fingerprint: ({ prefix, bounds }) => ({
+        index,
+        entityType: entityLike.entityType,
+        pk: args.pkValue,
+        prefix,
+        bounds,
+      }),
+    },
+    pinnedCount,
+    KeyComposer.composeSortKeyBeginsWith(
+      entityLike._schema,
+      entityLike.entityType,
+      1,
+      indexDef,
+      pinnedKeyForm,
+    ),
+    args.bounds,
+    { maxSkips: args.options?.maxSkips },
+  )
+  return planned === undefined ? args.query : Query.plan(args.query, planned)
 }
 
 /** What a Z-order dimension bound may name: a composite's operators, and `in` (literals). */

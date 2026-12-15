@@ -476,6 +476,16 @@ export interface CompositePlanSpec {
   }
   /** Why skip-scan isn't sound for this tuple (§7.3); the plan is then `filter`. */
   readonly ineligible: string | undefined
+  /**
+   * Above every key under `P` (#305): {@link KEY_MAX} (the default) where a label follows the
+   * delimiter, {@link KEY_TOP} where a value's own text does (an aggregate list's key).
+   */
+  readonly top?: string | undefined
+  /**
+   * A key can equal a skip tuple `T` (#305: an unlabelled key whose last value is empty). Reverse
+   * reads past a finished tuple then end strictly below `T`, which holds such a key.
+   */
+  readonly keyCanEqualTuple?: boolean | undefined
 }
 
 /**
@@ -488,7 +498,7 @@ export const compositePlanner =
     const space = spec.space
     const fingerprint = fnv1a32(canonicalJson({ plan: spec.fingerprint, reverse }))
     const P = spec.filterPlan.prefix
-    const UPPER = `${P}${KEY_MAX}`
+    const UPPER = `${P}${spec.top ?? KEY_MAX}`
     const tupled = space._tag === "string"
     const mode: PlanMode = spec.inner.empty
       ? "empty"
@@ -523,6 +533,16 @@ export const compositePlanner =
     /** Just above every key under `tuple`: its delimiter (`#`) bumped to the next character. */
     const successor = (tuple: string): string =>
       `${tuple.slice(0, -1)}${String.fromCharCode(KEY_DELIMITER.charCodeAt(0) + 1)}`
+
+    /**
+     * The inclusive high end of a reverse read before a finished `tuple`: the tuple itself where no
+     * key can equal it, else strictly below it (its delimiter lowered to the character before,
+     * then {@link KEY_TOP}), since a key equal to the tuple belongs to the tuple, already read.
+     */
+    const below = (tuple: string): string =>
+      spec.keyCanEqualTuple === true
+        ? `${tuple.slice(0, -1)}${String.fromCharCode(KEY_DELIMITER.charCodeAt(0) - 1)}${KEY_TOP}`
+        : tuple
 
     // -- steps --
 
@@ -566,7 +586,11 @@ export const compositePlanner =
     const filterRange = (tuple: KeyValue | undefined): KeyRange => {
       const after = typeof tuple === "string" ? tuple : undefined
       return reverse
-        ? { lower: P, upper: after ?? UPPER, exact: spec.filterPlan.rowCheck === undefined }
+        ? {
+            lower: P,
+            upper: after === undefined ? UPPER : below(after),
+            exact: spec.filterPlan.rowCheck === undefined,
+          }
         : {
             lower: after === undefined ? P : successor(after),
             upper: UPPER,
@@ -590,7 +614,7 @@ export const compositePlanner =
         _tag: "Probe",
         at: { ...from, mode: "skip-scan", skips: from.skips + 1 },
         lower: reverse ? P : tuple === undefined ? P : successor(tuple),
-        upper: reverse ? (tuple ?? UPPER) : UPPER,
+        upper: reverse ? (tuple === undefined ? UPPER : below(tuple)) : UPPER,
       }
     }
 
