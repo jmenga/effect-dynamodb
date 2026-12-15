@@ -31,7 +31,7 @@ export const bindZOrderHalf = (
 ): ZOrderSkPart => {
   const bound: Array<BoundDimension> = []
   for (const declared of half.zorderHalf.dimensions) {
-    const { spec, storage } = resolveDimension(
+    const { spec, storage, fromKeyForm } = resolveDimension(
       entityType,
       indexName,
       declared,
@@ -52,7 +52,7 @@ export const bindZOrderHalf = (
           }`,
       )
     }
-    bound.push(bindDimension(spec, storage))
+    bound.push(bindDimension(spec, storage, fromKeyForm))
   }
   const layout = makeLayout(bound)
   if (layout.bits > MAX_ADDRESS_BITS) {

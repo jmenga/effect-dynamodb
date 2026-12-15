@@ -151,6 +151,7 @@ import {
   toCompositeKeyRecord,
 } from "@effect-dynamodb/schema/internal/CompositeCodec.js"
 import { makeDefaultCrypto } from "@effect-dynamodb/schema/internal/DefaultCrypto.js"
+import { optionalField } from "@effect-dynamodb/schema/internal/EntitySchemas.js"
 import type {
   DefaultOffloadModes,
   EntityKeyType,
@@ -163,7 +164,10 @@ import type {
   ResolvedOffloadModes,
 } from "@effect-dynamodb/schema/internal/EntityTypes.js"
 import { given, ownValue, setOwn } from "@effect-dynamodb/schema/internal/OwnNames.js"
-import { getSchemaFields } from "@effect-dynamodb/schema/internal/SchemaAccessors.js"
+import {
+  getSchemaFields,
+  numericTypeWithStringEncoding,
+} from "@effect-dynamodb/schema/internal/SchemaAccessors.js"
 import type { IndexDefinition } from "@effect-dynamodb/schema/KeyComposer.js"
 import * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
 import * as ShardLayouts from "@effect-dynamodb/schema/ShardLayouts.js"
@@ -178,7 +182,7 @@ import {
   Effect,
   Layer,
   Option,
-  type Schema,
+  Schema,
   SchemaAST,
   type Stream,
 } from "effect"
@@ -501,6 +505,39 @@ const planZOrderWithin = <A, E, O extends OffloadState>(args: {
   }
   const fields = getSchemaFields(args.encoderSource)
   const index = indexDef.index ?? "primary"
+  // A dimension over `Schema.optional` of a number stored as text (#305): its key form is the
+  // stored text, so a bound is put into the key form of the value the field holds, as an aggregate
+  // list's is (`3`, `3n` and `"3"` all bound a `BigIntFromString`), and its levels and row checks
+  // read the stored text as that value. Such a dimension was refused at `Entity.make` up to 1.50.1,
+  // so no other bound moves.
+  const dimensions = indexDef.sk.zorderHalf.layout.dimensions
+  const heldForms = new Map<string, CompositeKeyForm | null>()
+  const heldForm = (field: string): CompositeKeyForm | null => {
+    const known = heldForms.get(field)
+    if (known !== undefined) return known
+    const declared = fields === undefined ? undefined : ownValue(fields, field)
+    const optional = declared === undefined ? undefined : optionalField(declared)
+    const form =
+      optional !== undefined &&
+      optional.union === undefined &&
+      numericTypeWithStringEncoding(optional.inner) &&
+      dimensions.some(
+        (dimension) => dimension.field === field && dimension.fromKeyForm !== undefined,
+      )
+        ? makeCompositeDomainKeyForm(
+            Schema.Struct({ [field]: optional.inner }),
+            (attr, value, reason): never => {
+              const head = `Dimension "${attr}" on index "${accessor}" of entity "${entityLike.entityType}"`
+              if (reason !== undefined) return refuseInexact(head, value, reason)
+              throw new Error(
+                `[EDD-9050] ${head}: ${JSON.stringify(String(value))} is not a value of the field.`,
+              )
+            },
+          )
+        : null
+    heldForms.set(field, form)
+    return form
+  }
   const planned = WithinPlan.zorderWithinPlan(
     {
       refusalHead: `.within() on index "${accessor}" of entity "${entityLike.entityType}"`,
@@ -516,6 +553,8 @@ const planZOrderWithin = <A, E, O extends OffloadState>(args: {
       schema: entityLike._schema,
       casing: KeyComposer.effectiveCasing(entityLike._schema, indexDef),
       keyForm: (field, value, refuse) => {
+        const held = heldForm(field)
+        if (held !== null) return held(field, value)
         const converted = domainKeyForm(field, value)
         const schema = ownValue(fields, field)
         const expected = schema === undefined ? undefined : keyFormValueKind(schema)

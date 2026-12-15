@@ -179,6 +179,44 @@ describe("Entity.make — Z-order sort keys (#171)", () => {
       expect(storagesOf(withZOrder({ value: field }, { zorder: [dimension] }))).toEqual([storage])
     })
 
+    it.each<[string, Schema.Top, "number" | "bigint", unknown]>([
+      ["optional NumberFromString", Schema.optional(Schema.NumberFromString), "number", 5],
+      ["optional BigIntFromString", Schema.optional(Schema.BigIntFromString), "bigint", 5n],
+    ])("a range over %s binds to the number it holds (#305)", (_, field, numeric, five) => {
+      // Up to 1.50.1 refused (EDD-9088): its key form is the stored text, a string.
+      const dimension = layoutOf(
+        withZOrder({ value: field }, { zorder: [{ field: "value", min: 0, max: 9 }] }),
+      ).dimensions[0]!
+      expect(dimension.storage).toEqual({ _tag: "NumericString", numeric })
+      // The stored text an entity composes from is read through the field.
+      expect(dimension.fromKeyForm?.("5")).toStrictEqual(five)
+      expect(dimension.quantize("5")).toBe(5n)
+      expect(dimension.quantize(five)).toBe(5n)
+    })
+
+    it("a range over optionalKey NumberFromString needs no reading: its key form is the number", () => {
+      const dimension = layoutOf(
+        withZOrder(
+          { value: Schema.optionalKey(Schema.NumberFromString) },
+          { zorder: [{ field: "value", min: 0, max: 9 }] },
+        ),
+      ).dimensions[0]!
+      expect(dimension.storage).toEqual({ _tag: "NumericString", numeric: "number" })
+      expect(dimension.fromKeyForm).toBeUndefined()
+    })
+
+    it("a byte width or literals over optional NumberFromString bind as on 1.50.1", () => {
+      const field = Schema.optional(Schema.NumberFromString)
+      expect(
+        storagesOf(withZOrder({ value: field }, { zorder: [{ field: "value", bytes: 2 }] })),
+      ).toEqual([{ _tag: "RawString" }])
+      const literals = layoutOf(
+        withZOrder({ value: field }, { zorder: [{ field: "value", values: ["1", "2"] }] }),
+      ).dimensions[0]!
+      expect(literals.storage).toEqual({ _tag: "Literal" })
+      expect(literals.fromKeyForm).toBeUndefined()
+    })
+
     it("a date-time window over a configured storedAs override reads the override", () => {
       class Listing extends Schema.Class<Listing>("Listing")({
         id: Schema.String,

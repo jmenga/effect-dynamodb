@@ -1140,14 +1140,20 @@ export const zorderWithinPlan = (
         break
       }
       case "NumericString": {
-        // S order isn't numeric order: compared on the key form, per row.
+        // S order isn't numeric order: compared on the key form, per row. A key form holding the
+        // stored text (an entity's `Schema.optional` field) is read as the value it holds.
         const stored = site.reader(field)
+        const held = dimension.fromKeyForm ?? ((value: unknown) => value)
+        const numeric = (end: BoundEnd | undefined): BoundEnd | undefined =>
+          end === undefined ? undefined : { value: held(end.value), strict: end.strict }
+        const lower = numeric(key.lower)
+        const upper = numeric(key.upper)
         dimensionChecks.push({
           field,
           attribute: stored.attribute,
           accepts: (row) => {
             const value = stored.read(row)
-            return value !== undefined && withinEnds(value, key.lower, key.upper, compareNumeric)
+            return value !== undefined && withinEnds(held(value), lower, upper, compareNumeric)
           },
         })
         break

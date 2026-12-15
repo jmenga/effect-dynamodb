@@ -60,6 +60,11 @@ export interface BoundDimension {
   readonly levels: bigint
   /** The level of a key-form value. Throws {@link ZOrderValueError} (`[EDD-9092]`). */
   readonly quantize: (keyFormValue: unknown) => bigint
+  /**
+   * A range's key-form value read as the value its field holds, when the key form is the field's
+   * stored text (an entity's `Schema.optional` of `NumberFromString`, #305). Absent otherwise.
+   */
+  readonly fromKeyForm?: (keyFormValue: unknown) => unknown
 }
 
 /**
@@ -159,7 +164,11 @@ const clampNumber = (raw: number, top: bigint): bigint =>
   raw <= 0 ? 0n : raw >= Number(top) ? top : BigInt(raw)
 
 /** Bind a declaration to a field stored as `storage`. */
-export const bindDimension = (spec: DimensionSpec, storage: DimensionStorage): BoundDimension => {
+export const bindDimension = (
+  spec: DimensionSpec,
+  storage: DimensionStorage,
+  fromKeyForm?: (keyFormValue: unknown) => unknown,
+): BoundDimension => {
   const levels = levelsOf(spec)
   const top = levels - 1n
   const field = spec.field
@@ -170,7 +179,8 @@ export const bindDimension = (spec: DimensionSpec, storage: DimensionStorage): B
         const min = BigInt(Math.trunc(spec.min))
         const max = BigInt(Math.trunc(spec.max))
         const step = BigInt(Math.trunc(spec.step))
-        return (value) => {
+        return (given) => {
+          const value = fromKeyForm === undefined ? given : fromKeyForm(given)
           if (typeof value === "bigint" && spec.kind === "int") {
             // Bigint arithmetic end to end, never mixed with number.
             if (value <= min) return 0n
@@ -221,7 +231,15 @@ export const bindDimension = (spec: DimensionSpec, storage: DimensionStorage): B
       }
     }
   })()
-  return { spec, field, storage, bits: spec.bits, levels, quantize }
+  return {
+    spec,
+    field,
+    storage,
+    bits: spec.bits,
+    levels,
+    quantize,
+    ...(fromKeyForm === undefined ? {} : { fromKeyForm }),
+  }
 }
 
 /** The widest dimension of each kind, in bits (`[EDD-9089]`). */
@@ -634,8 +652,9 @@ const ordinal = (dim: BoundDimension, value: unknown): number | bigint | Uint8Ar
   switch (dim.spec.kind) {
     case "int":
     case "float": {
-      if (typeof value === "bigint") return value
-      if (typeof value === "number" && !Number.isNaN(value)) return value
+      const n = dim.fromKeyForm === undefined ? value : dim.fromKeyForm(value)
+      if (typeof n === "bigint") return n
+      if (typeof n === "number" && !Number.isNaN(n)) return n
       return refuseValue(dim.field, value, "it is not a number")
     }
     case "dateTime": {

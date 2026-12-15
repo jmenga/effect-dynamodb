@@ -92,7 +92,7 @@ Each entry names a model field, and the field's type in the model decides which 
 
 | Field type | Entry | Levels |
 |---|---|---|
-| `number` or `bigint` | `{ field, min, max, step? }` | `(max - min) / step + 1` (`step` defaults to 1). Integer arithmetic when `min`, `max` and `step` are all integers, float otherwise; a `bigint` field takes integer options only |
+| `number` or `bigint`, also one stored as text (`Schema.NumberFromString`, `Schema.BigIntFromString`, optional or not) | `{ field, min, max, step? }` | `(max - min) / step + 1` (`step` defaults to 1). Integer arithmetic when `min`, `max` and `step` are all integers, float otherwise; a `bigint` field takes integer options only. Up to 1.50.1 an entity refused a range over `Schema.optional` of a number stored as text (`EDD-9088`) |
 | a date with a known storage format: a `DynamoModel` date schema (`DateString`, `DateEpochMs`, `DateEpochSeconds`, `DateTimeZoned`, …) or an Effect date schema | `{ field, from, unit, bits }` | `2^bits` of one `unit` each, from `from` |
 | a literal union, or `boolean` | the bare name, or `{ field, values?, bits? }` (a string union also takes a byte width, a number union a range) | one per member, in the schema's order (`false`, `true` for a boolean). `values` reorders them and must list every member |
 | `string` | `{ field, bytes }` | the first `bytes` (1 to 16) UTF-8 bytes |

@@ -244,6 +244,16 @@ export interface DimensionField {
   readonly schema: Schema.Top | undefined
   /** Its date encoding, when it is a date field. */
   readonly encoding: DynamoEncoding | undefined
+  /**
+   * What a range binds to when the field's key form is its stored text rather than the number it
+   * holds (an entity's `Schema.optional` of `NumberFromString` / `BigIntFromString`, #305): the
+   * held value's schema, and how a key-form value is read as it. Other entry kinds bind to
+   * `schema` as before.
+   */
+  readonly held?: {
+    readonly schema: Schema.Top
+    readonly fromKeyForm: (value: unknown) => unknown
+  }
 }
 
 /**
@@ -260,7 +270,11 @@ export const resolveDimension = (
   field: DimensionField,
   /** Who declares the dimension, as messages name it (an aggregate's list names itself, #305). */
   owner = `Entity "${entityType}": index "${indexName}"`,
-): { readonly spec: DimensionSpec; readonly storage: DimensionStorage } => {
+): {
+  readonly spec: DimensionSpec
+  readonly storage: DimensionStorage
+  readonly fromKeyForm?: (value: unknown) => unknown
+} => {
   const refuse = (why: string): never => {
     throw new Error(
       `[EDD-9088] ${owner} dimension "${declared.field}" doesn't fit its field: ${why}`,
@@ -273,6 +287,16 @@ export const resolveDimension = (
   const kind = keyFormValueKind(schema)
   switch (declared.shape) {
     case "range": {
+      if (field.held !== undefined) {
+        const bound = resolveDimension(
+          entityType,
+          indexName,
+          declared,
+          { schema: field.held.schema, encoding: field.encoding },
+          owner,
+        )
+        return { ...bound, fromKeyForm: field.held.fromKeyForm }
+      }
       if (kind !== "number" && kind !== "bigint") {
         return refuse(
           `a range (${describeOptions("range")}) needs a number or bigint field; this field takes ` +

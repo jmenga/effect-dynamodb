@@ -583,7 +583,10 @@ Both makes run the same steps, in this order, each on the output of the one befo
    `rekey` would each see another value. Declared `Schema.optionalKey`, or as a dimension (which
    takes its level from the persisted instant, B27), it loads. A dimension's field resolves
    through `Schema.optional` to the value it holds, so `Schema.optional(Schema.NumberFromString)`
-   binds as the number it decodes to, as `Schema.optionalKey` does.
+   binds as the number it decodes to, as `Schema.optionalKey` does. An entity's range over such a
+   field binds the same way (I11): its key form is the stored text, which the dimension reads
+   through the field (`DimensionField.held`, `BoundDimension.fromKeyForm`), and a `.within()`
+   bound is put into the key form of the number it holds.
 4. **The existing list composite checks** over the derived composite, as for a string list:
    `EDD-9121` (a stamped `updatedAt` / version), `EDD-9128` (both numeric kinds), and `EDD-9177`'s
    "a list key composite" (a `versioned` field among them). This is what keeps a versioned
@@ -1017,6 +1020,13 @@ and on.
 ### 11.2 `effect-dynamodb` unit
 
 - **Pin** (§9): `AggregateListRequests.test.ts` + fixture, before any source change.
+- **Entity ranges over optional numbers stored as text** (I11, `ZOrderOptionalNumbers.test.ts`,
+  scenarios in `test/helpers/ZOrderOptionalNumbers.ts`, connected twin in
+  `connected.zorder.test.ts`): `Schema.optional` of `NumberFromString`, `BigIntFromString` and a
+  codec storing ten times its text, under both settings: sparse when absent, placed by an update,
+  and every bound kind (given as the value or its stored text) answers as the `Schema.optionalKey`
+  twin does, under the same plan; binding in `schema/test/EntityZOrder.test.ts`, types in
+  `Entity.types.test.ts`.
 - **Date list keys** (I10, `AggregateListWithin.test.ts`, scenarios in
   `test/helpers/AggregateListDateKeys.ts`): `DateEpochMs` and `DateEpochSeconds` (at the field,
   under `Schema.optionalKey`, on a `Schema.optional` date, and inside `Schema.optional`, which keys
@@ -1343,8 +1353,6 @@ and runs the new example against DynamoDB Local.
   answer differently by the key condition and by the filter fallback (`maxSkips` changing which
   runs). Rare (a seconds encoding chosen for values with milliseconds); it goes with the B29 fix.
   On a Z-order list such a prefix is refused at load (§6.1); as a dimension it is exact (§6.5).
-- An entity's Z-order dimension over `Schema.optional(Schema.NumberFromString)` is refused at
-  `Entity.make` (`EDD-9088`), as on 1.50.1; a list binds it (§6.1). A separate fix for entities.
 
 ---
 
@@ -1391,7 +1399,7 @@ anything changed; each fix has a regression test that fails without it.
 | I4: a cursor of a value folded from the key resumed the same value given as an `{ eq }` bound | blocking | **Fixed.** The fingerprint names the folded values (§8). |
 | I5: `rekey` wrote a list key over a stamp the root doesn't hold, a new one each run | blocking | **Fixed.** Such a key isn't written; the root stays sparse until a write stores the stamp (§10.2). The string-list case predates the branch and is fixed with it. |
 | I6: a Z-order prefix was composed under the undecorated schema, so an object value wasn't refused (`EDD-9162`) | major | **Fixed.** The binary composer gets the write's own schema. |
-| I7: a Z-order dimension over `Schema.optional` of a transformed number was refused at load | major | **Fixed** for lists (§6.1). The entity twin predates the branch: named limit (§17), separate fix. |
+| I7: a Z-order dimension over `Schema.optional` of a transformed number was refused at load | major | **Fixed** for lists (§6.1), and for entities (I11). |
 | I8: `explainList` reported `adaptive` sizing for a jump plan with `zorder.pageSize` | minor | **Fixed** in the shared explain: such a plan reports `fixed`. Entity requests unchanged. |
 | I9: the issue's three searches had no pinned range counts | minor | **Fixed.** A test pins them (§11.2) and the guide quotes them. |
 | S1: a `__proto__` key in `within` (from JSON) dropped out and the call read unplanned | blocking | **Fixed.** `within` is normalised into a null-prototype map with own names, so it is refused (`EDD-9093`; `EDD-9104` on a sharded list) with nothing sent. |
@@ -1400,4 +1408,5 @@ anything changed; each fix has a regression test that fails without it.
 | S4: a non-finite number bound died in expression compilation | major | **Fixed.** It is a `ValidationError` (`EDD-9092`), nothing sent, on lists and entities alike. |
 | S5: a row check's error held the stored value | major | **Fixed.** The errors carry the field and reason only. |
 | I10: a plain list call (a pin, a value after a gap, `prefix`) over a date keyed through its encoder (an epoch `storedAs`, a `DateTime.Zoned`), and any call over such a date in the list partition key, composed the date's UTC ISO text and found nothing (1.50.1's; left as a named limit by the first round) | major | **Fixed.** Every list call puts a list key date through the field's key encoder (§4.3). Requests change for that case only (§9, B1); a value after a gap keyed as an epoch is compared as the epoch its row stores. |
+| I11: an entity's Z-order range over `Schema.optional(Schema.NumberFromString)` or `BigIntFromString` was refused at `Entity.make` (`EDD-9088`), the list twin of I7 (1.50.1's; left as a named limit by the first round) | major | **Fixed.** A range over such a field binds to the number it holds (§6.1): the stored text its key form holds is read through the field (a codec of its own included, never parsed), for levels and row checks, and a bound takes the key form of the number. A byte width or literals entry over it binds as on 1.50.1, and no other entity request moves (`EntityZOrderPin` / `EntityWithinPin` unchanged). |
 

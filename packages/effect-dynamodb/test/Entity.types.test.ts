@@ -18,6 +18,12 @@ import type * as Query from "../src/Query.js"
 import * as Table from "../src/Table.js"
 import type { ConditionCheckOp } from "../src/Transaction.js"
 import * as Transaction from "../src/Transaction.js"
+import type {
+  OptionalBigInts,
+  OptionalNumbers,
+  OptionalScaled,
+  optionalNumbersClient,
+} from "./helpers/ZOrderOptionalNumbers.js"
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -1687,6 +1693,21 @@ describe("Entity types — Z-order sort keys (#171)", () => {
     // ([EDD-9093], ZOrderEntity.test.ts): the accessor's input has none.
     // @ts-expect-error the partition key composite is required
     db.entities.Listings.byFacets({})
+  })
+
+  it("a range over Schema.optional of a number stored as text is declared and bounded (#305)", () => {
+    // The entities are declared with a range over each field (refused at run time up to 1.50.1).
+    expectTypeOf<(typeof OptionalNumbers.indexes.byN.sk.composite)[0]>().toEqualTypeOf<"n">()
+    expectTypeOf<(typeof OptionalBigInts.indexes.byN.sk.composite)[0]>().toEqualTypeOf<"n">()
+    expectTypeOf<(typeof OptionalScaled.indexes.byN.sk.composite)[0]>().toEqualTypeOf<"n">()
+    const optionalDb = null as unknown as Effect.Success<ReturnType<typeof optionalNumbersClient>>
+    if (optionalDb === null) return
+    optionalDb.entities.OptionalNumbers.byN({ t: "x" }).within({ n: { gte: 3 } })
+    optionalDb.entities.OptionalNumbers.byN({ t: "x" }).within({ n: { between: [3, 7] } })
+    optionalDb.entities.OptionalBigInts.byN({ t: "x" }).within({ n: { gt: 3n } })
+    optionalDb.entities.OptionalScaled.byN({ t: "x" }).within({ n: { eq: 5 } })
+    // @ts-expect-error a bound is a value of the field
+    optionalDb.entities.OptionalNumbers.byN({ t: "x" }).within({ n: { gte: true } })
   })
 
   it("offers no .where() on a Z-order accessor", () => {

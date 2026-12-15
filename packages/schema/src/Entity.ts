@@ -16,7 +16,7 @@
  * dependency graph or type surface.
  */
 
-import { Duration, Option, type Schema, SchemaAST } from "effect"
+import { Duration, Option, Schema, SchemaAST } from "effect"
 import {
   type ConfiguredModel,
   type DynamoEncoding,
@@ -102,7 +102,7 @@ import {
   refuseProtoName,
   setOwn,
 } from "./internal/OwnNames.js"
-import { refuseUnreadable } from "./internal/SchemaAccessors.js"
+import { numericTypeWithStringEncoding, refuseUnreadable } from "./internal/SchemaAccessors.js"
 import {
   refuseReadAsSparseEntry,
   refuseRepeatedIndex,
@@ -1731,11 +1731,16 @@ export const buildEntityDefinition = (config: {
     if (!isZOrderHalf(indexDef.sk)) continue
     initialIndexes[indexName] = {
       ...indexDef,
-      sk: bindZOrderHalf(config.entityType, indexName, indexDef.sk, (field) => ({
-        schema: ownValue(inputFields, field),
-        encoding:
-          ownValue(fieldEncodings, field) ?? optionalFieldEncoding(ownValue(modelFields, field)),
-      })),
+      sk: bindZOrderHalf(config.entityType, indexName, indexDef.sk, (field) => {
+        const declared = ownValue(inputFields, field) as Schema.Top | undefined
+        const held = declared === undefined ? undefined : heldNumber(declared)
+        return {
+          schema: declared,
+          encoding:
+            ownValue(fieldEncodings, field) ?? optionalFieldEncoding(ownValue(modelFields, field)),
+          ...(held === undefined ? {} : { held }),
+        }
+      }),
     }
   }
 
@@ -1945,6 +1950,32 @@ export const buildEntityDefinition = (config: {
  * reads the top-level field schema, so `Schema.optional(DynamoModel.DateString)`
  * has no entry there; a dateTime dimension over it still needs its storage.
  */
+/**
+ * A `Schema.optional` field of a number stored as text (`NumberFromString`, `BigIntFromString`):
+ * the number it holds, for a Z-order range over it (#305). Its key form is the stored text (the
+ * union with `undefined` hides the number from key form), and an entity composes from the item it
+ * stores, so a range reads that text through the field to the value it holds, as an aggregate
+ * list's range binds to it. Up to 1.50.1 such a range was refused (`EDD-9088`). `undefined` for
+ * any other field.
+ */
+const heldNumber = (
+  declared: Schema.Top,
+):
+  | { readonly schema: Schema.Top; readonly fromKeyForm: (value: unknown) => unknown }
+  | undefined => {
+  if (numericTypeWithStringEncoding(declared)) return undefined
+  const optional = optionalField(declared)
+  if (optional === undefined || optional.union !== undefined) return undefined
+  const inner = optional.inner
+  if (!numericTypeWithStringEncoding(inner)) return undefined
+  const decode = Schema.decodeUnknownOption(inner as Schema.Codec<unknown, unknown>)
+  return {
+    schema: inner,
+    fromKeyForm: (value) =>
+      typeof value === "string" ? Option.getOrElse(decode(value), () => value) : value,
+  }
+}
+
 const optionalFieldEncoding = (schema: Schema.Top | undefined): DynamoEncoding | undefined => {
   const inner = schema === undefined ? undefined : optionalField(schema)?.inner
   return inner === undefined ? undefined : (resolveFieldEncoding(inner, undefined) ?? undefined)

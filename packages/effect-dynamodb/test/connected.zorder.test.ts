@@ -29,6 +29,11 @@ import type * as Query from "../src/Query.js"
 import * as Table from "../src/Table.js"
 import { compareBytes } from "./helpers/PartitionMock.js"
 import * as ZListings from "./helpers/ZOrderListings.js"
+import {
+  expectOptionalNumberRanges,
+  optionalNumbersClient,
+  optionalNumbersTable,
+} from "./helpers/ZOrderOptionalNumbers.js"
 
 // ---------------------------------------------------------------------------
 // Skip when DynamoDB Local isn't reachable
@@ -1020,3 +1025,27 @@ describeConnected("#171 Z-order indexes — connected", () => {
     }).pipe(provideZ),
   )
 })
+
+// A Z-order range over `Schema.optional` of a number stored as text (#305 §19, I11), on DynamoDB
+// Local under both key settings: it answers every bound as its `Schema.optionalKey` twin does.
+for (const escape of ["off", "on"] as const) {
+  describeConnected(
+    `Z-order range over an optional number stored as text, escapeKeys ${escape}`,
+    () => {
+      it.effect("answers as the Schema.optionalKey twin", () => {
+        const OptionalTable = optionalNumbersTable(escape)
+        const layer = Layer.merge(
+          ClientLayer,
+          OptionalTable.layer({ name: `zorder-optional-${escape}-${Date.now()}` }),
+        )
+        return Effect.gen(function* () {
+          const db = yield* optionalNumbersClient(OptionalTable)
+          yield* db.tables.MainTable.create()
+          yield* expectOptionalNumberRanges(db, "x").pipe(
+            Effect.ensuring(Effect.ignore(db.tables.MainTable.delete())),
+          )
+        }).pipe(Effect.provide(layer))
+      })
+    },
+  )
+}
