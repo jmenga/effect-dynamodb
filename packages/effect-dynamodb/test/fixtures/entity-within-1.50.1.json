@@ -1,0 +1,561 @@
+{
+  "version": "1.50.1",
+  "cases": {
+    "off": {
+      "explained": [
+        {
+          "index": "gsi1",
+          "plan": "skip-scan",
+          "reason": "skip tuple: status, region",
+          "keyConditions": [
+            {
+              "lower": "$pinw#v1#reading#",
+              "upper": "$pinw#v1#reading#￿",
+              "exact": false
+            }
+          ],
+          "rowChecks": [],
+          "sizing": "natural",
+          "maxSkips": 32
+        },
+        {
+          "index": "gsi1",
+          "plan": "key",
+          "reason": "leading composites bounded",
+          "keyConditions": [
+            {
+              "lower": "$pinw#v1#reading#status_ok#region_e",
+              "upper": "$pinw#v1#reading#status_ok#￿",
+              "exact": true
+            }
+          ],
+          "rowChecks": [],
+          "sizing": "natural"
+        }
+      ],
+      "cursors": [
+        "v2.eyJ2IjoyLCJmIjoiNGE3MzE5YzQiLCJzIjoic2tpcC1zY2FuIiwidCI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzdGF0dXNfb2sjcmVnaW9uX2V1IyJ9LCJrIjp7InBrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI2lkX3IxIn0sInNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nIn0sImdzaTFwayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzaXRlX3MifSwiZ3NpMXNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI3N0YXR1c19vayNyZWdpb25fZXUjZGF5XzIwMjYtMDMtMDEifX19",
+        "v2.eyJ2IjoyLCJmIjoiNGE3MzE5YzQiLCJzIjoic2tpcC1zY2FuIiwidCI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzdGF0dXNfb2sjcmVnaW9uX8Ohc2lhIyJ9LCJrIjp7InBrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI2lkX3I1In0sInNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nIn0sImdzaTFwayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzaXRlX3MifSwiZ3NpMXNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI3N0YXR1c19vayNyZWdpb25fw6FzaWEjZGF5XzIwMjYtMDMtMDkifX19",
+        "v2.eyJ2IjoyLCJmIjoiMjYwMTA5OWIiLCJzIjoia2V5IiwiayI6eyJwayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNpZF9yMSJ9LCJzayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyJ9LCJnc2kxcGsiOnsiUyI6IiRwaW53I3YxI3JlYWRpbmcjc2l0ZV9zIn0sImdzaTFzayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzdGF0dXNfb2sjcmVnaW9uX2V1I2RheV8yMDI2LTAzLTAxIn19fQ"
+      ],
+      "ids": [
+        [
+          "r3",
+          "r1"
+        ],
+        [
+          "r2",
+          "r5"
+        ],
+        [
+          "r1"
+        ]
+      ],
+      "requests": [
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_eu#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_late#region_eu#￿"
+            }
+          },
+          2,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_eu$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_us#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_late#region_us#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_us$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#￿"
+            }
+          },
+          2,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_eu$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_us#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_us#￿"
+            }
+          },
+          2,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_us$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_ásia#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_ásia#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_e"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#￿"
+            }
+          },
+          1,
+          true
+        ]
+      ]
+    },
+    "on": {
+      "explained": [
+        {
+          "index": "gsi1",
+          "plan": "skip-scan",
+          "reason": "skip tuple: status, region",
+          "keyConditions": [
+            {
+              "lower": "$pinw#v1#reading#",
+              "upper": "$pinw#v1#reading#￿",
+              "exact": false
+            }
+          ],
+          "rowChecks": [],
+          "sizing": "natural",
+          "maxSkips": 32
+        },
+        {
+          "index": "gsi1",
+          "plan": "key",
+          "reason": "leading composites bounded",
+          "keyConditions": [
+            {
+              "lower": "$pinw#v1#reading#status_ok#region_e",
+              "upper": "$pinw#v1#reading#status_ok#￿",
+              "exact": true
+            }
+          ],
+          "rowChecks": [],
+          "sizing": "natural"
+        }
+      ],
+      "cursors": [
+        "v2.eyJ2IjoyLCJmIjoiNGE3MzE5YzQiLCJzIjoic2tpcC1zY2FuIiwidCI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzdGF0dXNfb2sjcmVnaW9uX2V1IyJ9LCJrIjp7InBrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI2lkX3IxIn0sInNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nIn0sImdzaTFwayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzaXRlX3MifSwiZ3NpMXNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI3N0YXR1c19vayNyZWdpb25fZXUjZGF5XzIwMjYtMDMtMDEifX19",
+        "v2.eyJ2IjoyLCJmIjoiNGE3MzE5YzQiLCJzIjoic2tpcC1zY2FuIiwidCI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzdGF0dXNfb2sjcmVnaW9uX8Ohc2lhIyJ9LCJrIjp7InBrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI2lkX3I1In0sInNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nIn0sImdzaTFwayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzaXRlX3MifSwiZ3NpMXNrIjp7IlMiOiIkcGludyN2MSNyZWFkaW5nI3N0YXR1c19vayNyZWdpb25fw6FzaWEjZGF5XzIwMjYtMDMtMDkifX19",
+        "v2.eyJ2IjoyLCJmIjoiMjYwMTA5OWIiLCJzIjoia2V5IiwiayI6eyJwayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNpZF9yMSJ9LCJzayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyJ9LCJnc2kxcGsiOnsiUyI6IiRwaW53I3YxI3JlYWRpbmcjc2l0ZV9zIn0sImdzaTFzayI6eyJTIjoiJHBpbncjdjEjcmVhZGluZyNzdGF0dXNfb2sjcmVnaW9uX2V1I2RheV8yMDI2LTAzLTAxIn19fQ"
+      ],
+      "ids": [
+        [
+          "r3",
+          "r1"
+        ],
+        [
+          "r2",
+          "r5"
+        ],
+        [
+          "r1"
+        ]
+      ],
+      "requests": [
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_eu#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_late#region_eu#￿"
+            }
+          },
+          2,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_eu$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_us#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_late#region_us#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_late#region_us$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_eu#￿"
+            }
+          },
+          2,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_eu$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_us#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_us#￿"
+            }
+          },
+          2,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_us$"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_ásia#day_2026-03-01"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#region_ásia#￿"
+            }
+          },
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          {
+            ":et0": {
+              "S": "Reading"
+            },
+            ":pk": {
+              "S": "$pinw#v1#reading#site_s"
+            },
+            ":sk1": {
+              "S": "$pinw#v1#reading#status_ok#region_e"
+            },
+            ":sk2": {
+              "S": "$pinw#v1#reading#status_ok#￿"
+            }
+          },
+          1,
+          true
+        ]
+      ]
+    }
+  }
+}
