@@ -146,7 +146,12 @@ import type { DynamoClient, DynamoClientError, DynamoClientService } from "./Dyn
 import { type EntityGet, fromDefinition as entityFromDefinition } from "./Entity.js"
 import * as AggregateWrite from "./internal/AggregateWrite.js"
 import * as BlobLedger from "./internal/BlobLedger.js"
-import { entityNaming, type RangeBound, type SkOperand } from "./internal/BoundQuery.js"
+import {
+  type DimensionBound,
+  entityNaming,
+  type RangeBound,
+  type SkOperand,
+} from "./internal/BoundQuery.js"
 import * as Capacity from "./internal/Capacity.js"
 import { compositeValues } from "./internal/CompositeValues.js"
 import { decodeKeyCursor, encodeKeyCursor } from "./internal/Cursor.js"
@@ -208,6 +213,7 @@ import {
   rowTokenInUse,
 } from "./internal/TransactableOps.js"
 import { compareBytes } from "./internal/Utf8Order.js"
+import * as WithinPlan from "./internal/WithinPlan.js"
 import {
   type Diagnosis,
   diagnoseFailure,
@@ -320,7 +326,13 @@ import type {
   SchemaFieldsOf,
   SubAggregate,
 } from "@effect-dynamodb/schema/internal/AggregateTypes.js"
-import type { ModelFieldName, ModelFields } from "@effect-dynamodb/schema/internal/EntityTypes.js"
+import type {
+  CaseInsensitive,
+  DimensionEntryField,
+  ModelFieldName,
+  ModelFields,
+  PrefixFieldNames,
+} from "@effect-dynamodb/schema/internal/EntityTypes.js"
 import {
   bindListIndex,
   isZOrderList,
@@ -536,7 +548,28 @@ export type ListOptions<
          * nothing, and the list is read as without it.
          */
         readonly within?: ListWithin<Model, TList> | undefined
-      })
+      } & ListZOrderOption<TList>)
+
+/**
+ * `zorder` (#305): how a Z-order list's box is read, as an entity accessor's `.zorder()` takes it.
+ * Offered on a list whose sort key is Z-order, or not known; not on a composite list.
+ */
+type ListZOrderOption<TList> = [TList] extends [
+  { readonly sk: { readonly composite: ReadonlyArray<string> } },
+]
+  ? [TList] extends [{ readonly sk: { readonly zorder: ReadonlyArray<unknown> } }]
+    ? ZOrderOption
+    : unknown
+  : ZOrderOption
+
+interface ZOrderOption {
+  /**
+   * How a Z-order list's box is read (#305), the options an entity's `.zorder()` takes:
+   * `strategy` (`"auto"`, `"naive"`, `"jump"`, `"precise"`), `maxRanges`, `pageSize`,
+   * `concurrency`. Inert when nothing is bounded.
+   */
+  readonly zorder?: Query.ZOrderOptions | undefined
+}
 
 /** {@link ListWithin} for a list whose sort key composites aren't known: any model field. */
 type WideListWithin<Model> = {
@@ -550,12 +583,30 @@ type WideListWithin<Model> = {
  * also gives is refused when the list runs.
  */
 export type ListWithin<Model, TList> = [TList] extends [
-  { readonly sk: { readonly composite: infer C extends ReadonlyArray<string> } },
+  { readonly sk: infer SK extends { readonly zorder: ReadonlyArray<unknown> } },
 ]
-  ? string extends C[number]
-    ? WideListWithin<Model>
-    : { readonly [F in C[number] & keyof Model]?: RangeBound<SkOperand<Model[F]>> | undefined }
-  : WideListWithin<Model>
+  ? ZOrderListWithin<Model, SK>
+  : [TList] extends [{ readonly sk: { readonly composite: infer C extends ReadonlyArray<string> } }]
+    ? string extends C[number]
+      ? WideListWithin<Model>
+      : { readonly [F in C[number] & keyof Model]?: RangeBound<SkOperand<Model[F]>> | undefined }
+    : WideListWithin<Model>
+
+/** A model field's type, `never` for a name it lacks. */
+type FieldOf<Model, F> = F extends keyof Model ? Model[F] : never
+
+/**
+ * `within` on a Z-order list (#305): an optional bound per dimension in the field's model type
+ * (`in` on a literals dimension), and an optional exact value per prefix composite, as an entity's
+ * Z-order `.within()` takes them.
+ */
+type ZOrderListWithin<Model, SK extends { readonly zorder: ReadonlyArray<unknown> }> = {
+  readonly [D in SK["zorder"][number] as DimensionEntryField<D>]?:
+    | DimensionBound<D, FieldOf<Model, DimensionEntryField<D>>>
+    | undefined
+} & {
+  readonly [F in PrefixFieldNames<SK>[number] & keyof Model]?: CaseInsensitive<Model[F]> | undefined
+}
 
 /** A list call's options as the runtime reads them: `within` whatever the list's type says. */
 type ListCallOptions = ListOptionsBase<any> & { readonly within?: unknown }
@@ -3412,6 +3463,14 @@ const makeAggregate = <TSchema extends Schema.Top>(
       }
     })
 
+  // A Z-order list's range plans, kept across calls (#305), as an entity accessor keeps its own.
+  const listZOrderPlans =
+    config.list !== undefined &&
+    KeyComposer.isZOrderHalf(config.list.sk) &&
+    config.list.sk.zorderHalf.layout !== undefined
+      ? WithinPlan.makeZOrderPlans(config.list.sk.zorderHalf.layout)
+      : undefined
+
   /** What the planned path reads of the aggregate (#305): its key form, row reads and model. */
   const listPlanContext = (pkValue: string): ListPlan.ListPlanContext => ({
     aggregateName,
@@ -3432,6 +3491,40 @@ const makeAggregate = <TSchema extends Schema.Top>(
       return ownValue(keyRecord(keyed), field)
     },
     values: compositeValues(schema),
+    instant: (field, value) => {
+      const list = config.list
+      if (list === undefined || !KeyComposer.isZOrderHalf(list.sk)) return undefined
+      const dimension = list.sk.zorderHalf.layout?.dimensions.find((dim) => dim.field === field)
+      if (dimension === undefined || value == null) return undefined
+      const instant = storedInstant(dimension.storage, value)
+      return instant instanceof Date
+        ? Number.isFinite(instant.getTime())
+          ? DateTime.makeUnsafe(instant)
+          : undefined
+        : DateTime.isDateTime(instant)
+          ? instant
+          : undefined
+    },
+    filterable: (field, storage) => {
+      if (storage._tag === "ZonedIsoString") return false
+      if (storage._tag === "Epoch" || storage._tag === "UtcIsoString") {
+        // Filterable only where every row stores one form: the key's (#241 moved an optional
+        // date's stored form, a group at a time, and kept its key text).
+        const fieldSchema = ownValue(schemaFields, field)
+        if (fieldSchema === undefined) return true
+        const stored = storedDateEncodings(fieldSchema)
+        const keyed = storedDateEncodings(fieldSchema, true)
+        return (
+          stored.length === 1 &&
+          keyed.length === 1 &&
+          JSON.stringify(stored[0]) === JSON.stringify(keyed[0])
+        )
+      }
+      return ownValue(attrEncoders, field) === undefined
+    },
+    renameFilter: (expr) =>
+      nameListFilter(expr, rootStoredFormAt, storedBelowFields(schemaFields)) ?? expr,
+    zorderPlans: listZOrderPlans,
   })
 
   /**
@@ -3443,6 +3536,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
     filter: Record<string, unknown> | undefined,
     options: ListCallOptions | undefined,
     within: Readonly<Record<string, unknown>>,
+    zorder: Query.ZOrderOptions | undefined,
   ) =>
     Effect.gen(function* () {
       const listConfig = config.list!
@@ -3481,6 +3575,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
           reverse: options?.reverse === true,
           cursor: options?.cursor,
           maxSkips: options?.maxSkips as number | undefined,
+          zorder,
           onRequest: options?.onRequest,
         },
       )
@@ -7068,10 +7163,20 @@ const makeAggregate = <TSchema extends Schema.Top>(
 
           // `within` (#305): a call with a defined bound runs a plan over the list index through
           // `Query`'s loop; any other call reads as it always did, below.
-          const route = ListPlan.listRoute(aggregateName, listConfig, options as ListCallOptions)
+          const route = ListPlan.listRoute(
+            aggregateName,
+            listConfig,
+            options as ListCallOptions,
+            (field) => givenEntry(filter ?? {}, field)?.value !== undefined,
+          )
           if (route._tag === "refused") return yield* route.error
           if (route._tag === "planned") {
-            const query = yield* plannedListQuery(filter, options as ListCallOptions, route.within)
+            const query = yield* plannedListQuery(
+              filter,
+              options as ListCallOptions,
+              route.within,
+              route.zorder,
+            )
             const page =
               limit !== undefined
                 ? yield* ListPlan.asListErrors(aggregateName, Query.execute(query))
@@ -7220,10 +7325,17 @@ const makeAggregate = <TSchema extends Schema.Top>(
               ([name]) => name !== "cursor" && name !== "onRequest",
             ),
           ) as ListCallOptions
-          const route = ListPlan.listRoute(aggregateName, listConfig, described)
+          const route = ListPlan.listRoute(
+            aggregateName,
+            listConfig,
+            described,
+            (field) => givenEntry(filter ?? {}, field)?.value !== undefined,
+          )
           if (route._tag === "refused") return yield* route.error
           if (route._tag === "planned") {
-            return yield* Query.explain(yield* plannedListQuery(filter, described, route.within))
+            return yield* Query.explain(
+              yield* plannedListQuery(filter, described, route.within, route.zorder),
+            )
           }
           const plain = yield* plainListCall(filter, described)
           const gapFilter = compileListFilter(

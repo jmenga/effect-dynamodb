@@ -1315,13 +1315,16 @@ const refuseWithin = (what: string): never => {
 const ZORDER_STRATEGIES: ReadonlySet<unknown> = new Set(["auto", "naive", "jump", "precise"])
 
 /**
- * `.zorder(options)`'s options (#171), the ones given: library options that
+ * @internal `.zorder(options)`'s options (#171), the ones given (an aggregate list's `zorder` too, #305): library options that
  * can't be honoured throw `[EDD-9095]`; `pageSize` is DynamoDB's `Limit`,
  * passed on unchecked as `pageSize(n)`'s number is.
  */
-const zorderOptions = (options: Query.ZOrderOptions): Query.ZOrderOptions => {
+export const validateZOrderOptions = (
+  options: Query.ZOrderOptions,
+  head = ".zorder()",
+): Query.ZOrderOptions => {
   const refuse = (what: string): never => {
-    throw new Error(`[EDD-9095] .zorder() ${what}`)
+    throw new Error(`[EDD-9095] ${head} ${what}`)
   }
   if (typeof options !== "object" || options === null || Array.isArray(options)) {
     return refuse("takes an object of options: { strategy, pageSize, maxRanges, concurrency }.")
@@ -1426,7 +1429,7 @@ export class BoundQueryImpl<Model, SkRemaining, A> {
       )
     }
     return new BoundQueryImpl(
-      Query.plan(this._query, { zorder: zorderOptions(options) }),
+      Query.plan(this._query, { zorder: validateZOrderOptions(options) }),
       this._config,
       this._applied,
     )

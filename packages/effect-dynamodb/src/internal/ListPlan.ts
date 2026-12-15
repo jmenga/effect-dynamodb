@@ -12,34 +12,44 @@ import type { AttributeValue } from "@aws-sdk/client-dynamodb"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
 import { KeyValueError } from "@effect-dynamodb/schema/internal/NumericKey.js"
-import type * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
+import type * as ZOrderCurve from "@effect-dynamodb/schema/internal/ZOrderCurve.js"
+import * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
 import { Effect } from "effect"
 import { fromAttributeMap } from "../Marshaller.js"
 import * as Query from "../Query.js"
+import { validateZOrderOptions } from "./BoundQuery.js"
 import { isRefusedValue } from "./Capacity.js"
 import { decode as decodeCursor } from "./Cursor.js"
 import type { Expr } from "./Expr.js"
 import { canonicalJson, displayKeyCondition } from "./RangePlanner.js"
 import * as WithinPlan from "./WithinPlan.js"
 
-/** The list config a plan reads (`Aggregate.make`'s `list`). */
+/** The list config a plan reads (`Aggregate.make`'s `list`, normalised): a Z-order list's `sk` is bound. */
 export interface ListShape {
   readonly index: string
   readonly name: string
   readonly pk: { readonly field: string; readonly composite: ReadonlyArray<string> }
-  readonly sk: { readonly field: string; readonly composite: ReadonlyArray<string> }
+  readonly sk: KeyComposer.KeyPart | KeyComposer.ZOrderSkPart
   readonly cardinality?: number | undefined
 }
+
+/** The sort key fields a Z-order list's key can give: its prefix composites, then its dimensions. */
+const zorderFields = (sk: KeyComposer.ZOrderSkPart): ReadonlyArray<string> => [
+  ...sk.zorderHalf.prefix.map((part) => part.field),
+  ...sk.zorderHalf.dimensions.map((dimension) => dimension.field),
+]
 
 /** A `ValidationError` of a list call: the aggregate's name, `operation: "list"`. */
 export const listRefusal = (aggregateName: string, cause: unknown): ValidationError =>
   new ValidationError({ entityType: aggregateName, operation: "list", cause })
 
 /**
- * What a planned call refuses before anything else (§4.1, C2 to C4), in that order: a `maxSkips` that
- * isn't a probe budget (`EDD-9095`), a plan on a sharded list (`EDD-9104`), `within` that isn't an
- * object of bounds or comes with `prefix: true` (`EDD-9093`). `undefined` when none applies.
- * Returns the `within` keys that are defined, which decide the route: none is the plain read.
+ * What a list call refuses before anything else (§4.1, C2 to C4), in that order: a `maxSkips` that
+ * isn't a probe budget, `zorder` options that are invalid or given on a list that isn't Z-order
+ * (`EDD-9095`), a plan on a sharded list (`EDD-9104`), `within` that isn't an object of bounds,
+ * `prefix: true` with it or on a Z-order list (`EDD-9093`). Then the route (R1 to R3): the plain
+ * read when `within` has no defined key and, on a Z-order list, the key gives no sort key value;
+ * otherwise the plan, with the `within` keys that are defined.
  */
 export const listRoute = (
   aggregateName: string,
@@ -49,12 +59,19 @@ export const listRoute = (
         readonly maxSkips?: unknown
         readonly within?: unknown
         readonly prefix?: boolean | undefined
+        readonly zorder?: unknown
       }
     | undefined,
+  /** Does the call's key give a value for `field`? */
+  givesValue: (field: string) => boolean = () => false,
 ):
   | { readonly _tag: "refused"; readonly error: ValidationError }
   | { readonly _tag: "plain" }
-  | { readonly _tag: "planned"; readonly within: Readonly<Record<string, unknown>> } => {
+  | {
+      readonly _tag: "planned"
+      readonly within: Readonly<Record<string, unknown>>
+      readonly zorder: Query.ZOrderOptions | undefined
+    } => {
   const refused = (cause: string) =>
     ({ _tag: "refused", error: listRefusal(aggregateName, cause) }) as const
   const maxSkips = options?.maxSkips
@@ -64,8 +81,36 @@ export const listRoute = (
         "probe budget: give a non-negative integer (0 never skips). Nothing was sent.",
     )
   }
+  const zorderList = KeyComposer.isZOrderHalf(list.sk)
+  let zorder: Query.ZOrderOptions | undefined
+  if (options?.zorder !== undefined) {
+    try {
+      zorder = validateZOrderOptions(options.zorder as Query.ZOrderOptions, "zorder")
+    } catch (error) {
+      return refused(
+        `${(error as Error).message.replace("[EDD-9095] ", `[EDD-9095] Aggregate "${aggregateName}" list: `)} Nothing was sent.`,
+      )
+    }
+    if (!zorderList) {
+      return refused(
+        `[EDD-9095] Aggregate "${aggregateName}" list: zorder applies only to a list whose sort ` +
+          `key is Z-order, and list "${list.name}"'s sort key is composite. Nothing was sent.`,
+      )
+    }
+  }
+  if (zorderList && options?.prefix === true) {
+    return refused(
+      `[EDD-9093] Aggregate "${aggregateName}" list: prefix: true has no meaning on a Z-order ` +
+        "list, whose sort key is binary: give whole values in the key, or bound them with within. " +
+        "Nothing was sent.",
+    )
+  }
   const within = options?.within
-  if (within === undefined) return { _tag: "plain" }
+  const keyGivesSortValue =
+    KeyComposer.isZOrderHalf(list.sk) && zorderFields(list.sk).some((field) => givesValue(field))
+  if (within === undefined) {
+    return keyGivesSortValue ? { _tag: "planned", within: {}, zorder } : { _tag: "plain" }
+  }
   if (typeof within !== "object" || within === null || Array.isArray(within)) {
     return refused(
       `[EDD-9093] Aggregate "${aggregateName}" list: within is not an object of bounds keyed by ` +
@@ -76,7 +121,7 @@ export const listRoute = (
   for (const [field, bound] of Object.entries(within)) {
     if (bound !== undefined) defined[field] = bound
   }
-  if (Object.keys(defined).length === 0) return { _tag: "plain" }
+  if (Object.keys(defined).length === 0 && !keyGivesSortValue) return { _tag: "plain" }
   if (list.cardinality !== undefined && list.cardinality > 0) {
     return refused(
       `[EDD-9104] Aggregate "${aggregateName}" has a sharded list (list.cardinality = ` +
@@ -92,7 +137,7 @@ export const listRoute = (
         "Nothing was sent.",
     )
   }
-  return { _tag: "planned", within: defined }
+  return { _tag: "planned", within: defined, zorder }
 }
 
 /**
@@ -129,6 +174,22 @@ export interface ListPlanContext {
   readonly rowKeyForm: (row: Record<string, unknown>, field: string) => unknown
   /** What a composite's key text can hold (`compositeValues` of the root model). */
   readonly values: (field: string) => KeyComposer.CompositeValues
+  /**
+   * A Z-order list's date dimension (#305 §6.2): a bound's value, or a root row's, as its instant,
+   * read from a domain value or either stored form; `undefined` when it holds none.
+   */
+  readonly instant?: ((field: string, value: unknown) => unknown) | undefined
+  /**
+   * Whether a Z-order dimension's exact bound can be a `FilterExpression` on the root's stored
+   * attribute (#305 §6.5): every row stores it in the form the bound's operands take.
+   */
+  readonly filterable?:
+    | ((field: string, storage: ZOrderCurve.DimensionStorage) => boolean)
+    | undefined
+  /** Names a Z-order dimension filter as the root rows store it (`nameListFilter`). */
+  readonly renameFilter?: ((expr: Expr) => Expr) | undefined
+  /** The aggregate's Z-order range plans, kept across calls. */
+  readonly zorderPlans?: WithinPlan.ZOrderPlans | undefined
 }
 
 /** Can a composite's key text hold the delimiter, with `escapeKeys` off (§5.2)? */
@@ -287,6 +348,160 @@ const listPlanner = (
   })
 }
 
+/** A row's value missing where a bound needs it: `EDD-9168`, as the composite plan reads it. */
+const unreadable = (aggregateName: string, field: string, stored: unknown): never => {
+  throw new KeyValueError({
+    value: stored,
+    reason: `the list index row holds no readable value for "${field}"`,
+    message:
+      `[EDD-9168] Aggregate "${aggregateName}" list: the list index row of a root item ` +
+      `holds no readable value for "${field}", a list sort key composite bounded by ` +
+      `within, so it has no key text to compare. Project "${field}" onto the list ` +
+      "index. Nothing was returned.",
+  })
+}
+
+const isDateStorage = (storage: ZOrderCurve.DimensionStorage): boolean =>
+  storage._tag === "Epoch" || storage._tag === "UtcIsoString" || storage._tag === "ZonedIsoString"
+
+/**
+ * The plan of a call on a Z-order list (§4.2, §5.3): the key's sort key values are a prefix
+ * composite's pin or a dimension's `{ eq }`, beside `within`'s bounds, planned by the core an
+ * entity's Z-order accessor uses (`WithinPlan.zorderWithinPlan`) over the list's binary key.
+ */
+const zorderListPlanner = (
+  ctx: ListPlanContext,
+  given: (field: string) => unknown,
+  within: Readonly<Record<string, unknown>>,
+  maxSkips: number | undefined,
+) => {
+  const { aggregateName, list, schema } = ctx
+  if (!KeyComposer.isZOrderHalf(list.sk)) {
+    throw new Error("[internal] A Z-order list plan reached a composite sort key.")
+  }
+  const half = list.sk
+  const head = `within on list "${list.name}" of aggregate "${aggregateName}"`
+  const refuse = (why: string): never => {
+    throw new Error(`[EDD-9093] ${head}: ${why}`)
+  }
+  const prefixFields = new Set(half.zorderHalf.prefix.map((part) => part.field))
+  const dimensions = new Map(
+    (half.zorderHalf.layout?.dimensions ?? []).map((dimension) => [dimension.field, dimension]),
+  )
+  const bounds: Record<string, unknown> = { ...within }
+  for (const field of zorderFields(half)) {
+    const value = given(field)
+    if (value === undefined) continue
+    if (Object.hasOwn(within, field)) {
+      refuse(
+        `"${field}" is given in the key, so it can't also be bounded. Drop it from the key to ` +
+          "bound it here.",
+      )
+    }
+    bounds[field] = prefixFields.has(field) ? value : { eq: value }
+  }
+  const casing = KeyComposer.effectiveCasing(schema, {
+    index: list.index,
+    pk: { field: list.pk.field, composite: list.pk.composite },
+    sk: half,
+  } as KeyComposer.IndexDefinition)
+  const site: WithinPlan.ZOrderSite = {
+    refusalHead: head,
+    owner: aggregateName,
+    index: list.index,
+    pkField: list.pk.field,
+    pkValue: ctx.pkValue,
+    skField: half.field,
+    pkComposites: list.pk.composite,
+    partitionComposite: (field) =>
+      `"${field}" is a partition key composite of the list: give it in the key.`,
+    half,
+    schema,
+    casing,
+    keyForm: (field, value, refuseBound) => {
+      if (value === undefined || value === null) {
+        return refuseBound(`a bound on "${field}" has no value.`)
+      }
+      const dimension = dimensions.get(field)
+      if (dimension !== undefined && isDateStorage(dimension.storage)) {
+        const instant = ctx.instant?.(field, value)
+        if (instant === undefined) {
+          return refuseBound(
+            `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), which ` +
+              "is not a date.",
+          )
+        }
+        return instant
+      }
+      const keyForm = ctx.keyInput(field, value)
+      if (keyForm === undefined) return refuseBound(`a bound on "${field}" has no value.`)
+      const kind = dimension?.spec.kind
+      const fits =
+        kind === "int" || kind === "float"
+          ? typeof keyForm === "number" || typeof keyForm === "bigint"
+          : kind === "string"
+            ? typeof keyForm === "string"
+            : !Array.isArray(keyForm) && Object.getPrototypeOf(keyForm) !== Object.prototype
+      if (!fits) {
+        return refuseBound(
+          `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), which ` +
+            `isn't a value of the ${kind ?? "prefix composite"}${kind === undefined ? "" : " dimension"}.`,
+        )
+      }
+      if (dimension === undefined) {
+        try {
+          WithinPlan.valueText(schema, casing, keyForm)
+        } catch (error) {
+          if (isRefusedValue(error)) throw error
+          return refuseBound(
+            `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), ` +
+              "which composes no key text for the composite.",
+          )
+        }
+      }
+      return keyForm
+    },
+    reader: (field) => ({
+      attribute: field,
+      read: (row: Record<string, AttributeValue>) => {
+        const stored = row[field]
+        const dimension = dimensions.get(field)
+        const plain = stored === undefined ? undefined : fromAttributeMap({ [field]: stored })
+        const value =
+          plain === undefined
+            ? undefined
+            : dimension !== undefined && isDateStorage(dimension.storage)
+              ? ctx.instant?.(field, plain[field])
+              : ctx.rowKeyForm(plain, field)
+        return value == null ? unreadable(aggregateName, field, stored) : value
+      },
+    }),
+    renameExpr: (expr) => ctx.renameFilter?.(expr) ?? expr,
+    filterable: (field, storage) => ctx.filterable?.(field, storage) ?? false,
+    isoOperand: (_keyForm, ms) => new Date(ms).toISOString(),
+    fingerprint: ({ prefix, box, layout, bounds: planned }) => ({
+      kind: "list-zorder",
+      aggregate: aggregateName,
+      list: list.name,
+      index: list.index,
+      pkField: list.pk.field,
+      skField: half.field,
+      pk: ctx.pkValue,
+      casing,
+      escapeKeys: schema.escapeKeys === true,
+      prefix,
+      box,
+      layout,
+      bounds: planned,
+    }),
+    plans:
+      ctx.zorderPlans ??
+      ((box, maxRanges, refineFactor) =>
+        WithinPlan.makeZOrderPlans(half.zorderHalf.layout!)(box, maxRanges, refineFactor)),
+  }
+  return WithinPlan.zorderWithinPlan(site, bounds, { maxSkips })
+}
+
 /** What a planned call reads with, beside its plan (§7.1). */
 export interface ListQueryOptions {
   readonly tableName: string
@@ -300,6 +515,8 @@ export interface ListQueryOptions {
   readonly reverse: boolean
   readonly cursor: string | undefined
   readonly maxSkips: number | undefined
+  /** A Z-order list's `zorder` options, validated by the route. */
+  readonly zorder?: Query.ZOrderOptions | undefined
   readonly onRequest: ((event: Query.QueryRequestEvent) => Effect.Effect<void>) | undefined
 }
 
@@ -317,7 +534,9 @@ export const planListQuery = (
 ): Effect.Effect<Query.Query<Record<string, unknown>>, ValidationError> =>
   Effect.suspend(() => {
     try {
-      const planned = listPlanner(ctx, given, within, options.maxSkips)
+      const planned = KeyComposer.isZOrderHalf(ctx.list.sk)
+        ? zorderListPlanner(ctx, given, within, options.maxSkips)
+        : listPlanner(ctx, given, within, options.maxSkips)
       let query = Query.make<Record<string, unknown>>({
         tableName: options.tableName,
         indexName: ctx.list.index,
@@ -340,6 +559,7 @@ export const planListQuery = (
       if (options.reverse) query = Query.reverse(query)
       if (options.cursor !== undefined) query = Query.startFrom(query, options.cursor)
       if (options.onRequest !== undefined) query = Query.onRequest(query, options.onRequest)
+      if (options.zorder !== undefined) query = Query.plan(query, { zorder: options.zorder })
       // Every planned call bounds something; `undefined` only when no bound is defined, which the
       // route sends to the plain read.
       if (planned !== undefined) query = Query.plan(query, planned)
