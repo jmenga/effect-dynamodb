@@ -573,6 +573,13 @@ Both makes run the same steps, in this order, each on the output of the one befo
    (the code `Entity.make` gives an entry it can't resolve against a field), naming the entry,
    instead of making every root silently sparse. String lists keep 1.50.1's
    checks: tightening them could refuse at load a definition that loads today (row B23).
+   A **prefix** composite that is a `Schema.optional` epoch-seconds date is refused the same way
+   (`[EDD-9088]`): its key text holds milliseconds (B29) while its row holds whole seconds, so the
+   prefix a write composes is one no read of the row composes again, and a bound, a row check and
+   `rekey` would each see another value. Declared `Schema.optionalKey`, or as a dimension (which
+   takes its level from the persisted instant, B27), it loads. A dimension's field resolves
+   through `Schema.optional` to the value it holds, so `Schema.optional(Schema.NumberFromString)`
+   binds as the number it decodes to, as `Schema.optionalKey` does.
 4. **The existing list composite checks** over the derived composite, as for a string list:
    `EDD-9121` (a stamped `updatedAt` / version), `EDD-9128` (both numeric kinds), and `EDD-9177`'s
    "a list key composite" (a `versioned` field among them). This is what keeps a versioned
@@ -685,7 +692,9 @@ before then hold ISO text, both possibly in one partition. So, for a list:
   and `storedDateEncodings(field, true)` agree; they differ exactly for the `Schema.optional` dates
   above); a non-date field always qualifies. Then the bound is a `FilterExpression` on the root
   attribute, its operands the bound's exact endpoints in the stored form `create` writes
-  (`rootStoredValue`; epoch seconds rounded as `storedEnds` rounds them), its path named through
+  (`rootStoredValue`; epoch seconds rounded as `storedEnds` rounds them, and quantized from the
+  rounded ends; an epoch-seconds date that isn't filterable is quantized from the exact bound,
+  since a row holding ISO text keeps its milliseconds), its path named through
   the root's naming (`compileListFilter`'s `entityNaming(undefined, rootStoredFormAt, …)`).
 - Otherwise (a date that can be stored two ways, `NumericString`, `ZonedIsoString`, a literals
   selection too large for `IN`, hashed prefix values): a row check through `reader(field)`, which
@@ -827,6 +836,9 @@ exactly, not the quantized box:
 - both kinds: `{ kind: "list", aggregate, list: list.name, index, pkField, skField, pk: pkValue,
   casing, escapeKeys, prefix: P0, pins }`, with `pins` the ordered `[field, key text]` of the key's
   pinned and folded values;
+- composite list: `folded`, the names of the values folded from the key (§4.2), so a value given
+  in the key after a gap and the same value given as `within: { f: { eq } }` are two searches (a
+  folded value has the exact row check B4 gives it; a bound doesn't);
 - composite list: `sk`, the ordered sort key composite names (so a declaration that swaps an
   unbounded composite for another, leaving `P0` and the bounds alike, is refused), and `bounds`,
   each `[field, op, key text]` per end (operators keep strictness);
@@ -839,7 +851,9 @@ exactly, not the quantized box:
 It excludes `maxSkips`, `zorder` options, `pageSize`, `limit`, `filter`, `filterBy`: as on a
 query, changing those between pages resumes; changing the bounds, the key, the direction, the key
 text settings or the declaration is refused. A cursor still resumes only the list that returned it;
-a tampered one can only move inside the recomputed plan.
+a tampered one can only move inside the recomputed plan, and its position `k` may name only the
+table and list key attributes: any other name is `[EDD-9094]` with nothing sent, never an
+`ExclusiveStartKey` DynamoDB refuses.
 
 Entities' fingerprints keep the quantized box, so an entity cursor still resumes across a bound
 change inside one level; that is unchanged here (row B25).
@@ -924,6 +938,14 @@ shapes it changes in three ways, and removes nothing:
    rewrite unit only increments `indexKeysRewritten`. Rewrite units now carry the gap and report it
    through `Rekey.guardGap` like a move (CLAUDE.md: any path sending less than the whole-row or
    version guard counts its gap). This fixes the existing string-list rewrite too (row B26).
+
+An in-place rewrite composes a Z-order list's date dimensions from the root **as read** (the
+attribute it holds, ISO text with its milliseconds included), not from the value re-encoded, so
+the key places the instant the row persists (B27), and a second run rewrites nothing. A list key
+over a stamp (`createdAt` / `updatedAt`) the root doesn't hold (a root written before
+`timestamps`) is not written: the stamp `rekey` makes up isn't stored by an in-place rewrite,
+so the key would place a value no row holds and move on every run. The root stays out of the list,
+as the sparse rule leaves it, until a write stores the stamp and its key together.
 
 A root whose stored values no dimension can place (a literal no longer listed) is reported as a
 conflict `uncomposable` naming the root's key and the list, and the aggregate is left as it is (its
@@ -1089,10 +1111,14 @@ and on.
   `KeyFormInvariant.test.ts` (add `internal/ListPlan.ts` and `internal/WithinPlan.ts` to
   `SOURCES` if they compose keys from a record).
 
-- **Range counts** (P2c): the example's data (§14: three regions, `channel` two members, `status`
-  four members, March 2026 on the 16-bit daily dimension) pins, through `explainList`, the plan
-  and the number of ranges per region for each of the three queries, and each call's probes, index
-  reads and assembly reads counted separately; the guide quotes the same numbers.
+- **Range counts** (P2c): the issue's declaration (`prefix: ["region"]`, `channel`, `status`, a
+  16-bit daily dimension from 2020) over the example's orders (§14: three regions, March 2026)
+  pins, through `explainList` and `onRequest`, the plan and the number of ranges for each of the
+  three searches, and each call's probes, index reads and assembly reads counted separately
+  (`AggregateListZOrder.test.ts`, "the guide's range counts", both key settings): one range; 8
+  ranges; a skip-scan of 4 probes and 24 ranges. The recording table refuses tied page cuts, so the
+  test seeds the first 24 orders (no ties); the counts depend on the regions present and the plan,
+  not on how many roots share a range. The guide quotes the same numbers.
 
 ### 11.3 Connected (DynamoDB Local; gate 4)
 
@@ -1289,6 +1315,21 @@ and runs the new example against DynamoDB Local.
 - One list per aggregate (Q1).
 - A sharded list can't be planned and can't be Z-order (O1, B10).
 - Adopting a new list shape is a maintenance-window migration (B11).
+- `maxSkips`, `zorder.maxRanges` and `zorder.concurrency` have no ceiling, as on an entity's
+  `.within()` and `.zorder()`: they are the caller's settings, like `limit` and `pageSize`, and
+  a ceiling here would make one search behave differently on a list and on an entity. An
+  application that takes them from a request bounds them itself (the guide says so).
+- A `Schema.optional` epoch-seconds date in a **composite** list key whose value has
+  milliseconds: the key text holds them and the row doesn't (B29), so an exact bound on it can
+  answer differently by the key condition and by the filter fallback (`maxSkips` changing which
+  runs). Rare (a seconds encoding chosen for values with milliseconds); it goes with the B29 fix.
+  On a Z-order list such a prefix is refused at load (§6.1); as a dimension it is exact (§6.5).
+- A plain list pin (no `within`) on a date stored as an epoch (`storedAs`) composes the ISO key
+  text, as on 1.50.1, so it misses the root; a planned call (`within`, or a folded value) puts the
+  value through the field's key encoder and finds it. Changing the plain call changes 1.50.1's
+  requests (B1); a separate fix.
+- An entity's Z-order dimension over `Schema.optional(Schema.NumberFromString)` is refused at
+  `Entity.make` (`EDD-9088`), as on 1.50.1; a list binds it (§6.1). A separate fix for entities.
 
 ---
 
@@ -1318,4 +1359,29 @@ B19–B30 carry the changes). The parts declined, one line each:
   them, since the recording table refuses tied page cuts by design.
 - Finding 18 (release branch): the target branch and the version bump are left to the release step,
   as the coordinator instructed (B30).
+
+---
+
+## 19. Implementation review notes
+
+Two adversarial reviews of the implementation (correctness and security) came back after the
+build. Every finding was checked against the code and reproduced on the recording table before
+anything changed; each fix has a regression test that fails without it.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| I1: a date stored as an epoch (`storedAs`) in a list key, bounded or folded, composed ISO key text and found nothing (composite and Z-order prefix) | blocking | **Fixed.** A planned call puts a date key value through the field's key encoder, as the write and the row check do. The plain pin's miss is 1.50.1's and stays (B1, §17). |
+| I2: `rekey` backfilled a date dimension from the value re-encoded (whole seconds) where the row holds ISO text with milliseconds, and bounds were rounded to seconds | blocking | **Fixed.** An in-place rewrite composes date dimensions from the row as read (§10.2), and an unfilterable epoch-seconds dimension is quantized from the exact bound (§6.5). |
+| I3: `maxSkips` changed results for a `Schema.optional` epoch-seconds date with milliseconds | blocking | **Z-order prefix: fixed** by refusing that prefix at load (`EDD-9088`, §6.1, B23). **Composite list: named limit** (§17): it is B29's key-text drift, which the B29 fix resolves. |
+| I4: a cursor of a value folded from the key resumed the same value given as an `{ eq }` bound | blocking | **Fixed.** The fingerprint names the folded values (§8). |
+| I5: `rekey` wrote a list key over a stamp the root doesn't hold, a new one each run | blocking | **Fixed.** Such a key isn't written; the root stays sparse until a write stores the stamp (§10.2). The string-list case predates the branch and is fixed with it. |
+| I6: a Z-order prefix was composed under the undecorated schema, so an object value wasn't refused (`EDD-9162`) | major | **Fixed.** The binary composer gets the write's own schema. |
+| I7: a Z-order dimension over `Schema.optional` of a transformed number was refused at load | major | **Fixed** for lists (§6.1). The entity twin predates the branch: named limit (§17), separate fix. |
+| I8: `explainList` reported `adaptive` sizing for a jump plan with `zorder.pageSize` | minor | **Fixed** in the shared explain: such a plan reports `fixed`. Entity requests unchanged. |
+| I9: the issue's three searches had no pinned range counts | minor | **Fixed.** A test pins them (§11.2) and the guide quotes them. |
+| S1: a `__proto__` key in `within` (from JSON) dropped out and the call read unplanned | blocking | **Fixed.** `within` is normalised into a null-prototype map with own names, so it is refused (`EDD-9093`; `EDD-9104` on a sharded list) with nothing sent. |
+| S2: `maxSkips`, `maxRanges` and `concurrency` have no ceiling | blocking | **Named limit** (§17): entity parity, caller-controlled like `limit`; a ceiling would change entity behaviour. The guide tells applications to bound them. |
+| S3: a cursor's position could carry any attribute into `ExclusiveStartKey` | major | **Fixed.** A position naming anything but the table and list key attributes is `EDD-9094` with nothing sent (§8). |
+| S4: a non-finite number bound died in expression compilation | major | **Fixed.** It is a `ValidationError` (`EDD-9092`), nothing sent, on lists and entities alike. |
+| S5: a row check's error held the stored value | major | **Fixed.** The errors carry the field and reason only. |
 
