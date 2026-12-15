@@ -49,6 +49,7 @@ import {
   underCaptured,
 } from "./internal/TransactableOps.js"
 import {
+  type AppendWriteOp,
   buildTransactWriteItems,
   type ConditionCheckOp,
   ConditionCheckTypeId,
@@ -466,8 +467,22 @@ type TransactWriteError =
   | TransactionOverflow
   | RefNotFound
 
+/** @internal For a workflow budget refusal before the client sends the request. */
+export const markNotSent = Capacity.markNotSent
+
+/** @internal The workflow's claim or park can carry stream appends alongside its own items. */
+export const transactWriteAppends = (
+  operations: ReadonlyArray<AppendWriteOp | TransactWriteUpdateOp>,
+): Effect.Effect<void, TransactWriteError | BlobStoreError, DynamoClient | TableConfig> =>
+  Capacity.operation(
+    "Transaction.transactWrite",
+    undefined,
+    BlobLedger.root(transactWriteCore(operations, true)),
+  )
+
 const transactWriteCore = (
-  operations: ReadonlyArray<TransactWriteOp | TransactWriteUpdateOp>,
+  operations: ReadonlyArray<AppendWriteOp | TransactWriteUpdateOp>,
+  streams = false,
 ): Effect.Effect<void, TransactWriteError | BlobStoreError, DynamoClient | TableConfig> =>
   Effect.gen(function* () {
     if (operations.length === 0) return
@@ -478,7 +493,10 @@ const transactWriteCore = (
       // Every op is checked and composed before anything is read; then the
       // planned ops are planned, every attempt, so a lost race is planned
       // again from fresh reads.
-      const prepared = yield* prepareTransactWriteOps(operations, "transactWrite", { plan: true })
+      const prepared = yield* prepareTransactWriteOps(operations, "transactWrite", {
+        plan: true,
+        streams,
+      })
       const plans = yield* planTransactWriteOps(prepared)
       const built = yield* buildTransactWriteItems(operations, "transactWrite", {
         prepared,
@@ -503,7 +521,11 @@ const transactWriteCore = (
                 `TransactWriteItems supports a maximum of ${diagnosis.limit} items; ` +
                   `${operations.length} operation(s) expanded to ${diagnosis.count} items ` +
                   "(uniqueness sentinels, version snapshots and the existence checks of updates " +
-                  "that set nothing each occupy one)",
+                  "that set nothing each occupy one" +
+                  (built.streams.length > 0
+                    ? ", as do the checks, events and snapshots of nested appends"
+                    : "") +
+                  ")",
                 original,
                 "TooManyItems",
               ),

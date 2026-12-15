@@ -2693,7 +2693,8 @@ export interface EventStream<
    *   append's context, which must provide it; a bound stream's op resolves
    *   it from its own captured context — but never uses its captured client.
    *   Every table must be reachable through the outer client.
-   * - `Transaction.transactWrite` does not accept it.
+   * - An activation hook can also return it in `writes` to commit with a
+   *   claim or park. Public `Transaction.transactWrite` still refuses it.
    */
   appendOp(
     streamId: StreamIdInput<TStreamIdFields>,
@@ -5199,6 +5200,8 @@ export const makeStream = <
   ): StreamAppendOp<BlobStoreError> => ({
     [StreamAppendTypeId]: StreamAppendTypeId,
     streamName: config.streamName,
+    _tableTag: config.table.Tag,
+    ...(firstUseCheck === undefined ? {} : { _check: firstUseCheck }),
     // The codec check runs as for every other operation of the stream.
     _build: checked((source: string) =>
       buildNestedAppend(streamId, events, expectedVersion, options, source),
@@ -7296,13 +7299,13 @@ export const bind = <
       readSnapshot: (streamId, options) => provide(stream.readSnapshot(streamId, options)),
       append: (streamId, events, expectedVersion, options) =>
         provide(stream.append(streamId, events, expectedVersion, options)),
-      // Built in the captured context (#166): only its TableConfig and
-      // Compression are used — the outer append sends the items.
+      // Binding already checked the captured services. The outer client sends the items.
       appendOp: (streamId, events, expectedVersion, options) => {
         const op = stream.appendOp(streamId, events, expectedVersion, options)
         const bound: StreamAppendOp<any> = {
           [StreamAppendTypeId]: StreamAppendTypeId,
           streamName: op.streamName,
+          _tableTag: op._tableTag,
           _build: (source) => provide(op._build(source)),
         }
         return bound

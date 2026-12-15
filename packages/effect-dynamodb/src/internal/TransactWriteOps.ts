@@ -7,9 +7,8 @@
  * or unique-constrained entity reads the item it replaces (#133), so the
  * builder needs `DynamoClient` as well as `TableConfig`.
  *
- * Keeping one builder is what lets `EventStore.append({ additionalItems })` and
- * `Transaction.transactWrite` accept exactly the same op union: they cannot
- * drift, and support added here (e.g. `EntityUpdate`) lands for both at once.
+ * The workflow's claim and park use both options together, planning updates
+ * as `transactWrite` does and expanding stream appends as `additionalItems` does.
  */
 
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb"
@@ -112,7 +111,7 @@ export type TransactWriteOp =
   | ConditionCheckOp
 
 // ---------------------------------------------------------------------------
-// StreamAppendOp — another stream's append, carried in an EventStore append
+// StreamAppendOp — a stream append carried in a larger transaction
 // ---------------------------------------------------------------------------
 
 /** @internal */
@@ -144,18 +143,21 @@ export interface BuiltStreamAppend {
 }
 
 /**
- * An append of one event stream, carried as a transact item of ANOTHER
- * stream's append (`EventStream.append`'s `additionalItems`, or a
- * `commandHandler`'s): it commits if and only if that append does. Built by
- * `EventStream.appendOp` (or the bound stream's).
+ * An append built by `EventStream.appendOp` (or the bound stream's).
+ * It commits with another stream's append (through `additionalItems` on
+ * `EventStream.append` or `commandHandler`) or with an activation hook's writes.
  *
- * Accepted only there — `Transaction.transactWrite` refuses it (its type does
- * not admit it, and at runtime it fails with `ValidationError`).
+ * Public `Transaction.transactWrite` refuses it by type and at runtime
+ * with `ValidationError`.
  */
 export interface StreamAppendOp<E = never> {
   readonly [StreamAppendTypeId]: StreamAppendTypeId
   /** The inner stream's name. */
   readonly streamName: string
+  /** @internal The hook checks even a bound op against its declared tables. */
+  readonly _tableTag: { readonly key: string }
+  /** @internal First-use check for services the unbound stream needs. */
+  readonly _check?: Effect.Effect<void>
   /**
    * @internal Build the nested append's items. `source` names the op in a
    * diagnosed rejection (`"operation 0"`). `E` is the inner stream's own
@@ -179,12 +181,12 @@ export const isStreamAppendOp = (op: unknown): op is StreamAppendOp<any> =>
 /**
  * The ops an `EventStore` append's `additionalItems` accept: every
  * {@link TransactWriteOp}, plus another stream's append ({@link StreamAppendOp}).
- * Accepted by `EventStream.append` and `commandHandler`, nowhere else.
+ * The workflow's internal `transactWriteAppends` also accepts these ops.
  */
 export type AppendWriteOp = TransactWriteOp | StreamAppendOp<any>
 
 /**
- * An `update` — accepted by `Transaction.transactWrite` alone.
+ * An `update` requires the transaction planner.
  *
  * Kept out of {@link TransactWriteOp} because compiling an update reads, in
  * {@link planTransactWriteOps}. `transactWrite` runs that pre-pass;
@@ -431,7 +433,6 @@ export const prepareTransactWriteOps = (
 
     for (let opIndex = 0; opIndex < operations.length; opIndex++) {
       const op = operations[opIndex]!
-      // Another stream's append (#166): only an EventStore append carries it.
       if (isStreamAppendOp(op)) {
         if (options?.streams !== true) {
           return yield* new ValidationError({
@@ -440,7 +441,7 @@ export const prepareTransactWriteOps = (
             cause:
               `${operation}: operation ${opIndex} is a stream append op (appendOp of stream ` +
               `"${op.streamName}"): a stream append op rides only in an EventStore append's ` +
-              "additionalItems. Nothing was sent.",
+              "additionalItems or an activation hook's writes. Nothing was sent.",
           })
         }
         // Built by its own stream, reading nothing: its refusals (no events, an
@@ -680,8 +681,8 @@ export const planTransactWriteOps = (
  * and its item is marshalled after. A caller that builds the items again (a
  * re-plan after a lost race) hits the ledger's memo for unchanged content.
  *
- * A {@link StreamAppendOp} is accepted only with `{ streams: true }` — an
- * `EventStore` append's `additionalItems` — and is refused with
+ * A {@link StreamAppendOp} is accepted only with `{ streams: true }` for
+ * `additionalItems` or an activation hook's writes, and is refused with
  * `ValidationError` otherwise. Its items are built by the inner stream
  * (provenance `kind: "stream"`), recorded in `streams`, and left out of
  * `conditioned`.
