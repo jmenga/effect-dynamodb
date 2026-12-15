@@ -189,3 +189,23 @@ describe("a Z-order prefix date", () => {
     }
   })
 })
+
+describe("a Z-order list over a timestamp the model doesn't declare", () => {
+  for (const timestamps of [true, { created: DynamoModel.DateString }]) {
+    it(`loads as a dimension and as a prefix (timestamps: ${timestamps === true ? "true" : "ISO"})`, () => {
+      const dimension = make(
+        {
+          field: "gsi1sk",
+          zorder: [{ field: "createdAt", from: "2026-01-01", unit: "days", bits: 12 }],
+        },
+        { timestamps },
+      )
+      expect(dimension.listIndex.sk).toStrictEqual({ field: "gsi1sk", type: "B" })
+      const prefix = make(
+        { field: "gsi1sk", prefix: ["createdAt"], zorder: [{ field: "total", min: 0, max: 100 }] },
+        { timestamps },
+      )
+      expect(prefix.listIndex.sk).toStrictEqual({ field: "gsi1sk", type: "B" })
+    })
+  }
+})

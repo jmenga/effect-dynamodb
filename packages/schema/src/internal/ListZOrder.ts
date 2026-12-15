@@ -112,6 +112,9 @@ export const bindListIndex = (
 ): IndexDefinition | undefined => {
   if (list === undefined || !isZOrderHalf(list.sk)) return undefined
   const owner = listOwner(aggregate, list)
+  // A timestamp the aggregate stamps is one by its resolved name, whatever its encoding: the
+  // default (ISO text) resolves to no encoding at all.
+  const stamped = (field: string) => field === stamps.createdAt || field === stamps.updatedAt
   const stampEncoding = (field: string) =>
     field === stamps.createdAt
       ? stamps.createdAtEncoding
@@ -120,8 +123,7 @@ export const bindListIndex = (
         : null
   for (const field of list.sk.composite) {
     const declared = rootFields === undefined ? undefined : ownValue(rootFields, field)
-    const stored =
-      (declared !== undefined && !edgeNames.has(field)) || stampEncoding(field) !== null
+    const stored = (declared !== undefined && !edgeNames.has(field)) || stamped(field)
     if (!stored) {
       throw new Error(
         `[EDD-9088] ${owner}: "${field}" is ${
@@ -148,8 +150,12 @@ export const bindListIndex = (
           undefined,
       }
     }
-    // A stamp the model doesn't declare: a date in the encoding the aggregate stamps it in.
-    return { schema: Schema.DateTimeUtc, encoding: stampEncoding(field) ?? undefined }
+    // A stamp the model doesn't declare: a date in the encoding the aggregate stamps it in, ISO
+    // text by default.
+    return {
+      schema: Schema.DateTimeUtc,
+      encoding: stampEncoding(field) ?? { storage: "string", domain: "DateTime.Utc" },
+    }
   }
   const half = list.sk
   // A prefix date whose stored form drops what its key text holds (`Schema.optional` of an

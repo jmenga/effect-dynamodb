@@ -1139,3 +1139,50 @@ describe("the guide's range counts (design P2c)", () => {
     )
   }
 })
+
+const ms = (n: number) => DateTime.makeUnsafe(Date.UTC(2026, 0, 1) + n)
+const sinceNewYear = (field: string) => ({
+  field,
+  from: "2026-01-01",
+  unit: "milliseconds",
+  bits: 32,
+})
+const listOver = (sk: object) => ({
+  index: "gsi1",
+  name: "timed",
+  pk: { field: "gsi1pk", composite: ["t"] },
+  sk: { field: "gsi1sk", ...sk },
+})
+
+describe("a Z-order list over a timestamp the model doesn't declare", () => {
+  for (const escape of ["off", "on"] as const) {
+    for (const [shape, sk] of [
+      [
+        "dimension",
+        { zorder: [{ field: "createdAt", from: "1970-01-01", unit: "milliseconds", bits: 48 }] },
+      ],
+      ["prefix", { prefix: ["createdAt"], zorder: [{ field: "n", min: 0, max: 100 }] }],
+    ] as const) {
+      it.effect(`${escape}, ${shape}: a timestamp the model doesn't declare`, () =>
+        Effect.gen(function* () {
+          const m = mini(
+            escape,
+            Schema.Struct({ id: Schema.String, t: Schema.String, n: Schema.Number }),
+            listOver(sk),
+            { timestamps: true },
+          )
+          yield* Effect.gen(function* () {
+            const Minis = (yield* m.client).aggregates.Minis
+            yield* Minis.create({ id: "one", t: "x", n: 5 })
+            expect(ids(yield* Minis.list({ t: "x" }))).toStrictEqual(["one"])
+            const within =
+              shape === "dimension"
+                ? { createdAt: { gte: DateTime.makeUnsafe(0) } }
+                : { n: { gte: 5 } }
+            expect(ids(yield* Minis.list({ t: "x" }, { within }))).toStrictEqual(["one"])
+          }).pipe(Effect.provide(m.layer))
+        }),
+      )
+    }
+  }
+})
