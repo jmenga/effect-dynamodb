@@ -852,8 +852,8 @@ It excludes `maxSkips`, `zorder` options, `pageSize`, `limit`, `filter`, `filter
 query, changing those between pages resumes; changing the bounds, the key, the direction, the key
 text settings or the declaration is refused. A cursor still resumes only the list that returned it;
 a tampered one can only move inside the recomputed plan, and its position `k` may name only the
-table and list key attributes: any other name is `[EDD-9094]` with nothing sent, never an
-`ExclusiveStartKey` DynamoDB refuses.
+table and list key attributes: any other name is `[EDD-9094]` with nothing sent. A position
+missing one of them, or holding one of the wrong type, is still sent, and DynamoDB refuses it.
 
 Entities' fingerprints keep the quantized box, so an entity cursor still resumes across a bound
 change inside one level; that is unchanged here (row B25).
@@ -1199,11 +1199,11 @@ Registry):
 | Code | New site | Meaning, unchanged |
 |---|---|---|
 | `EDD-9086`, `EDD-9087` | `Aggregate.make` (both), `list.sk` (`normalizeZOrderSk`), and `cardinality` beside a Z-order `sk` | Malformed Z-order sort key (here: one where it can't be); invalid entry or prefix options |
-| `EDD-9088`, `EDD-9089` | `Aggregate.make` (both), `internal/ZOrderBinding.ts`; a Z-order entry naming a value the root doesn't store | An entry doesn't fit its field; bit budget |
+| `EDD-9088`, `EDD-9089` | `Aggregate.make` (both), `internal/ZOrderBinding.ts`; a Z-order entry naming a value the root doesn't store; a prefix date its row stores as whole epoch seconds behind millisecond key text (§6.1) | An entry doesn't fit its field; bit budget |
 | `EDD-9091` | `Table.ts`, a list's `B` sort key attribute | One attribute declared with two types |
-| `EDD-9092` | `Aggregate.ts` writes (`create`, an `update` that sends the root) and `list` bounds: an unlisted literal or listed-string value (numbers and dates clamp) | A value a dimension can't place |
+| `EDD-9092` | `Aggregate.ts` writes (`create`, an `update` that sends the root) and `list` bounds: an unlisted literal or listed-string value (numbers and dates clamp); an infinite number bound, on a list and on an entity's `.within()` | A value a dimension can't place |
 | `EDD-9093` | `Aggregate.list` / `explainList` (`operation: "list"`) | Misuse reachable from untyped code (the `within` cases of §4.2, `prefix: true` with a plan) |
-| `EDD-9094` | `Aggregate.list` planned calls | A cursor that doesn't belong to the call |
+| `EDD-9094` | `Aggregate.list` planned calls, a position naming an attribute that isn't a key included | A cursor that doesn't belong to the call |
 | `EDD-9095` | `Aggregate.list` / `explainList` | Invalid library option (`maxSkips`, `zorder`, `zorder` on a non-Z-order list) |
 | `EDD-9104` | `Aggregate.list` / `explainList` on a `cardinality` list (a defined `within`, an explicit `zorder`) | A plan on a sharded index |
 | `EDD-9168` | `Aggregate.list` row checks | A list index row with no readable value for a composite the call compares |

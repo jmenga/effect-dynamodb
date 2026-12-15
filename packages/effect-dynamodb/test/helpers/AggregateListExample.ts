@@ -1,8 +1,8 @@
 /**
- * The aggregates guide's Z-order list example (#305 design P2c, §11.2 "Range counts"): the issue's
- * declaration (a region prefix, then channel, status and a 16-bit daily dimension from 2020) over
- * the example's 36 orders in March 2026, as `examples/guide-aggregate-list-ranges.ts` declares and
- * seeds them, so the range counts the guide quotes are pinned here.
+ * The range counts the aggregates guide quotes (#305 design P2c, §11.2 "Range counts"): the
+ * issue's declaration (a region prefix, then channel, status and a 16-bit daily dimension from
+ * 2020) over the 36 orders in March 2026 that `examples/guide-aggregate-list-ranges.ts` seeds. The
+ * example's own Z-order list declares other dimensions; the orders are the same.
  */
 
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
