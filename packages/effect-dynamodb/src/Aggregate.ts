@@ -3545,7 +3545,15 @@ const makeAggregate = <TSchema extends Schema.Top>(
     Effect.gen(function* () {
       const listConfig = config.list!
       const tableConfig: TableConfig = yield* config.table.Tag
-      const cursorRefusal = ListPlan.plannedCursorRefusal(aggregateName, options?.cursor)
+      const keyFields = Array.from(
+        new Set([
+          tablePrimary?.pk ?? config.pk.field,
+          tablePrimary?.sk ?? "sk",
+          listConfig.pk.field,
+          listConfig.sk.field,
+        ]),
+      )
+      const cursorRefusal = ListPlan.plannedCursorRefusal(aggregateName, options?.cursor, keyFields)
       if (cursorRefusal !== undefined) return yield* cursorRefusal
       const userFilter = yield* listFilterExpr(options?.filter, aggregateName, schema)
       const listPkComposites = yield* composeOrFail("list", () =>
@@ -3564,14 +3572,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
         within,
         {
           tableName: tableConfig.name,
-          keyFields: Array.from(
-            new Set([
-              tablePrimary?.pk ?? config.pk.field,
-              tablePrimary?.sk ?? "sk",
-              listConfig.pk.field,
-              listConfig.sk.field,
-            ]),
-          ),
+          keyFields,
           filter: nameListFilter(userFilter, rootStoredFormAt, storedBelowFields(schemaFields)),
           filterBy: options?.filterBy,
           limit: options?.limit,

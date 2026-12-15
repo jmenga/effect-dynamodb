@@ -9,6 +9,7 @@ import { describe, expect, it } from "@effect/vitest"
 import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
 import { DateTime, Effect, Layer, Option } from "effect"
 import { DynamoClient } from "../src/DynamoClient.js"
+import { decode as decodeCursor, encodeV2 } from "../src/internal/Cursor.js"
 import type { QueryRequestEvent } from "../src/Query.js"
 import * as Table from "../src/Table.js"
 import {
@@ -659,6 +660,25 @@ for (const escape of ["off", "on"] as const) {
               expect(error).toBeInstanceOf(ValidationError)
               expect(String((error as ValidationError).cause)).toContain("[EDD-9094]")
             }
+            expect(take()).toStrictEqual([])
+          }),
+        ),
+      )
+
+      it.effect("a cursor whose position names an attribute that isn't a key", () =>
+        withWorld(escape, (db, take) =>
+          Effect.gen(function* () {
+            const options = { within: { placedAt: { gte: MARCH_10 } }, limit: 2 }
+            const first = yield* db.aggregates.Sales.list(undefined, options)
+            const decoded = decodeCursor(Option.getOrThrow(first.cursor))!
+            expect(decoded.k).toBeDefined()
+            const injected = encodeV2({ ...decoded, k: { ...decoded.k, injected: { S: "x" } } })
+            take()
+            const error = yield* Effect.flip(
+              db.aggregates.Sales.list(undefined, { ...options, cursor: injected }),
+            )
+            expect(error).toBeInstanceOf(ValidationError)
+            expect(String((error as ValidationError).cause)).toContain("[EDD-9094]")
             expect(take()).toStrictEqual([])
           }),
         ),

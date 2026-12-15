@@ -19,6 +19,7 @@ import { DateTime, Effect, Layer, Option, Schema } from "effect"
 import * as Aggregate from "../src/Aggregate.js"
 import { DynamoClient } from "../src/DynamoClient.js"
 import * as Entity from "../src/Entity.js"
+import { decode as decodeCursor, encodeV2 } from "../src/internal/Cursor.js"
 import type { QueryRequestEvent } from "../src/Query.js"
 import * as Table from "../src/Table.js"
 import {
@@ -515,6 +516,17 @@ for (const escape of ["off", "on"] as const) {
             }).pipe(Effect.flip)
             refusal(error, "EDD-9094")
             expect(indexRequests(take()).length).toBe(1)
+            // A position naming an attribute that isn't a key is refused, nothing sent.
+            const decoded = decodeCursor(cursor)!
+            const injected = encodeV2({ ...decoded, k: { ...decoded.k, injected: { S: "x" } } })
+            refusal(
+              yield* db.aggregates.Orders.list(key, {
+                within: { total: { gte: 300 } },
+                cursor: injected,
+              }).pipe(Effect.flip),
+              "EDD-9094",
+            )
+            expect(take()).toStrictEqual([])
             // Strategy and page size are not the search: changing them resumes.
             const resumed = yield* db.aggregates.Orders.list(key, {
               within: { total: { gte: 300 } },

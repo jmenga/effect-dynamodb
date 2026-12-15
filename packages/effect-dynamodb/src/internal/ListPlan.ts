@@ -153,13 +153,20 @@ export const listRoute = (
 /**
  * A planned call's cursor, checked before the query is built (§7.1): only a cursor a planned call
  * returned resumes one, and each carries a fingerprint. An empty string, a plain list's cursor or
- * any other text is refused (`EDD-9094`), nothing sent.
+ * any other text is refused (`EDD-9094`), nothing sent, and so is a position naming an attribute
+ * that isn't one of the list's key attributes (`keyFields`): DynamoDB would be sent it as the
+ * start key.
  */
 export const plannedCursorRefusal = (
   aggregateName: string,
   cursor: string | undefined,
-): ValidationError | undefined =>
-  cursor === undefined || (cursor !== "" && decodeCursor(cursor)?.f !== undefined)
+  keyFields: ReadonlyArray<string>,
+): ValidationError | undefined => {
+  if (cursor === undefined) return undefined
+  const decoded = cursor === "" ? undefined : decodeCursor(cursor)
+  const position = decoded?.k
+  return decoded?.f !== undefined &&
+    (position === undefined || Object.keys(position).every((name) => keyFields.includes(name)))
     ? undefined
     : listRefusal(
         aggregateName,
@@ -167,6 +174,7 @@ export const plannedCursorRefusal = (
           "within. A cursor is opaque: pass back the text of a previous result's cursor, unchanged, " +
           "to the same call. Nothing was sent.",
       )
+}
 
 /** What the planned path reads of the aggregate: its own key form, row reads and model. */
 export interface ListPlanContext {
