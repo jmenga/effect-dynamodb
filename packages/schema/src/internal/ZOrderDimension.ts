@@ -258,11 +258,12 @@ export const resolveDimension = (
   indexName: string,
   declared: DeclaredDimension,
   field: DimensionField,
+  /** Who declares the dimension, as messages name it (an aggregate's list names itself, #305). */
+  owner = `Entity "${entityType}": index "${indexName}"`,
 ): { readonly spec: DimensionSpec; readonly storage: DimensionStorage } => {
   const refuse = (why: string): never => {
     throw new Error(
-      `[EDD-9088] Entity "${entityType}": index "${indexName}" dimension "${declared.field}" ` +
-        `doesn't fit its field: ${why}`,
+      `[EDD-9088] ${owner} dimension "${declared.field}" doesn't fit its field: ${why}`,
     )
   }
   const schema = field.schema

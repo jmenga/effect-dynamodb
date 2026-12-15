@@ -10,7 +10,11 @@
  */
 
 import type { AttributeValue, TransactWriteItem } from "@aws-sdk/client-dynamodb"
-import { TypeId as SchemaAggregateTypeId } from "@effect-dynamodb/schema/Aggregate.js"
+import {
+  type ListCollectionConfig,
+  type ListEntriesGuard,
+  TypeId as SchemaAggregateTypeId,
+} from "@effect-dynamodb/schema/Aggregate.js"
 import { Compression } from "@effect-dynamodb/schema/Compression.js"
 import type {
   DynamoEncoding,
@@ -111,6 +115,10 @@ import {
   jarValuesWritten,
   zoneEntriesWritten,
 } from "@effect-dynamodb/schema/internal/StoredForm.js"
+import {
+  type DimensionStorage,
+  ZOrderValueError,
+} from "@effect-dynamodb/schema/internal/ZOrderCurve.js"
 import { givenZoneReading } from "@effect-dynamodb/schema/internal/ZoneKeyText.js"
 import * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
 import {
@@ -199,6 +207,7 @@ import {
   rowTokened,
   rowTokenInUse,
 } from "./internal/TransactableOps.js"
+import { compareBytes } from "./internal/Utf8Order.js"
 import {
   type Diagnosis,
   diagnoseFailure,
@@ -311,7 +320,13 @@ import type {
   SchemaFieldsOf,
   SubAggregate,
 } from "@effect-dynamodb/schema/internal/AggregateTypes.js"
-import type { ModelFieldName } from "@effect-dynamodb/schema/internal/EntityTypes.js"
+import type { ModelFieldName, ModelFields } from "@effect-dynamodb/schema/internal/EntityTypes.js"
+import {
+  bindListIndex,
+  isZOrderList,
+  type NormalizedListConfig,
+  normalizeListConfig,
+} from "@effect-dynamodb/schema/internal/ListZOrder.js"
 
 // ---------------------------------------------------------------------------
 // TypeId
@@ -840,12 +855,15 @@ export interface Aggregate<
   /** Whether assembly reads use strongly consistent reads. */
   readonly consistentRead: boolean
 
-  /** List GSI config — used for listing/paginating aggregates. Undefined when not configured. */
+  /**
+   * List GSI config — used for listing/paginating aggregates. Undefined when not configured.
+   * `sk.type` is `"B"` for a Z-order list (#305); absent, the sort key attribute is a string.
+   */
   readonly listIndex:
     | {
         readonly index: string
         readonly pk: { readonly field: string }
-        readonly sk: { readonly field: string }
+        readonly sk: { readonly field: string; readonly type?: "B" }
       }
     | undefined
 
@@ -1138,18 +1156,9 @@ interface CollectionConfig<F extends string = string> {
   }
 }
 
-interface ListCollectionConfig<F extends string = string> extends CollectionConfig<F> {
-  /** The list index is always a GSI — it has its own partition key. */
-  readonly index: string
-  readonly sk: {
-    readonly field: string
-    readonly composite: ReadonlyArray<F>
-  }
-  readonly pk: {
-    readonly field: string
-    readonly composite: ReadonlyArray<F>
-  }
-  readonly cardinality?: number
+/** {@link AggregateConfig} as `make` holds it: its list normalised (#305, `normalizeListConfig`). */
+type RuntimeAggregateConfig<TSchema extends Schema.Top> = Omit<AggregateConfig<TSchema>, "list"> & {
+  readonly list?: NormalizedListConfig
 }
 
 interface AggregateConfig<
@@ -1164,7 +1173,7 @@ interface AggregateConfig<
   readonly schema: DynamoSchemaModule.DynamoSchema
   readonly pk: { readonly field: string; readonly composite: TPK }
   readonly collection: CollectionConfig<ModelFieldName<_TSchema>>
-  readonly list?: ListCollectionConfig<ModelFieldName<_TSchema>>
+  readonly list?: ListCollectionConfig<ModelFieldName<_TSchema>, ModelFields<_TSchema>>
   /**
    * Use strongly consistent reads when assembling this aggregate (`get`, `list`). Defaults to
    * `false`, matching DynamoDB and `Entity`. Whatever this says, `update`'s read and the read
@@ -1274,14 +1283,14 @@ export function make<
   const TVersioned extends AggregateVersioned | undefined = undefined,
   // Last, so a call naming the earlier ones keeps compiling; its default is the constraint, never
   // `undefined`, so the editor completes inside `list` from the model's fields (#305).
-  const TList extends ListCollectionConfig<ModelFieldName<TSchema>> | undefined =
-    | ListCollectionConfig<ModelFieldName<TSchema>>
-    | undefined,
+  const TList extends
+    | ListCollectionConfig<ModelFieldName<TSchema>, ModelFields<TSchema>>
+    | undefined = ListCollectionConfig<ModelFieldName<TSchema>, ModelFields<TSchema>> | undefined,
 >(
   schema: TSchema,
   config: AggregateConfig<TSchema, TEdges, TPK> & {
     readonly edges: AggregateEdgesGuard<TSchema, TEdges>
-    readonly list?: TList
+    readonly list?: TList & ListEntriesGuard<TList, ModelFields<TSchema>>
     readonly timestamps?: TTimestamps
     readonly versioned?: TVersioned
   },
@@ -1338,7 +1347,13 @@ export function make<TSchema extends Schema.Top>(
   // stores a name is decided there: the aggregate holding it walks into it (#239).
   refuseAggregateProtoName(config.root.entityType, schema, config.edges)
   // Top-level form
-  return makeAggregate(schema, config as AggregateConfig<TSchema>)
+  // A Z-order list's sort key normalised first (#305): every check and composer reads its derived
+  // composites (prefix composites, then dimensions).
+  const list = normalizeListConfig(config.root.entityType, config.list)
+  return makeAggregate(schema, {
+    ...(config as AggregateConfig<TSchema>),
+    ...(list === undefined ? {} : { list }),
+  } as RuntimeAggregateConfig<TSchema>)
 }
 
 // ---------------------------------------------------------------------------
@@ -2563,7 +2578,7 @@ type RuntimeAggregate<TSchema extends Schema.Top> = Aggregate<
 
 const makeAggregate = <TSchema extends Schema.Top>(
   schema: TSchema,
-  config: AggregateConfig<TSchema>,
+  config: RuntimeAggregateConfig<TSchema>,
 ): RuntimeAggregate<TSchema> => {
   const aggregateName = config.root.entityType
   const groupKeys: GroupKeys = {
@@ -2622,6 +2637,18 @@ const makeAggregate = <TSchema extends Schema.Top>(
   const resolveStampsOver = (fields: Record<string, Schema.Top> | undefined) =>
     resolveAggregateStamps(config.timestamps, fields, `Aggregate "${aggregateName}"`)
   const timestampFields = resolveStampsOver(schemaFields)
+  // A Z-order list bound to what its root row stores (#305 §6.1): `EDD-9088` / `EDD-9089` here,
+  // after the list's composite checks below read its derived composites. Built once; every writer,
+  // reader and `rekey` reads this one half.
+  const listIndexDef = bindListIndex(
+    aggregateName,
+    config.list,
+    schemaFields,
+    new Set(Object.keys(config.edges)),
+    timestampFields,
+  )
+  if (listIndexDef !== undefined)
+    config = { ...config, list: { ...config.list!, sk: listIndexDef.sk } }
   refuseAggregateKeyOverMovingValue(
     aggregateName,
     config.timestamps,
@@ -3022,6 +3049,16 @@ const makeAggregate = <TSchema extends Schema.Top>(
   /** Compose keys and marshal rows: a value it can't place is a `ValidationError`, not a defect. */
   const composeOrFail = <A>(operation: string, compose: () => A) =>
     marshalOrFail(aggregateName, `aggregate.${operation}`, compose)
+
+  /** Fails as {@link composeOrFail} does when a built root's Z-order list key has no level (#305). */
+  const refuseUnplaceable = (built: ReadonlyArray<BuiltGroup>, operation: string) => {
+    const unplaceable = built.find((group) => group.unplaceable !== undefined)?.unplaceable
+    return unplaceable === undefined
+      ? Effect.void
+      : composeOrFail(operation, () => {
+          throw unplaceable
+        })
+  }
 
   /** The partition key `record` composes. Throws what {@link composeOrFail} turns into its failure. */
   const collectionPkOf = (
@@ -4161,14 +4198,23 @@ const makeAggregate = <TSchema extends Schema.Top>(
     ...(config.list === undefined ? [] : [config.list.pk.field, config.list.sk.field]),
   ]
 
-  /** Index key attributes of `composed` whose text the row stored as `stored` doesn't hold. */
+  /**
+   * Index key attributes of `composed` whose value the row stored as `stored` doesn't hold: text
+   * compared as text, a Z-order list's binary key by its bytes (#305 §10.2), a value of the other
+   * type stale.
+   */
   const staleIndexFields = (
     composed: Record<string, AttributeValue>,
     stored: Record<string, unknown>,
   ): ReadonlyArray<string> =>
     indexFields.filter((field) => {
-      const text = (composed[field] as { S?: string } | undefined)?.S
-      return text !== undefined && text !== ownValue(stored, field)
+      const value = composed[field] as { S?: string; B?: Uint8Array } | undefined
+      if (value?.S !== undefined) return value.S !== ownValue(stored, field)
+      if (value?.B !== undefined) {
+        const held = ownValue(stored, field)
+        return !(held instanceof Uint8Array && compareBytes(value.B, held) === 0)
+      }
+      return false
     })
 
   /**
@@ -5210,6 +5256,9 @@ const makeAggregate = <TSchema extends Schema.Top>(
           : (versionRead.token ?? (yield* freshIncarnationToken))
       const nextVersion = versionRead === undefined ? undefined : versionRead.version + 1
       const rootSent = sentRows.some((row) => row.sk === rootSortKey && row.item.node === rootNode)
+      // A Z-order list key no level holds (#305 §6.2) refuses only an update that sends the root:
+      // one that doesn't leaves the stored list key as it is.
+      if (rootSent) yield* refuseUnplaceable(newDynamo, "update")
       /** A row as built, a versioned root's carrying its next version and token. */
       const builtOf = (row: SentRow): Record<string, AttributeValue> => {
         const built = newDynamo[row.g]!.items[row.i]!
@@ -5858,7 +5907,13 @@ const makeAggregate = <TSchema extends Schema.Top>(
         }
         const left: Rekey.RekeyTally =
           unplaced.length > 0 ? { skipped: { unrecognizedKey: unplaced.length } } : {}
-        const tally = (rows: number): Rekey.RekeyTally => ({ ...done(rows), ...left })
+        // Roots holding a list key their values no longer compose (#305 §10.2): left, counted.
+        let listKeysLeft = 0
+        const tally = (rows: number): Rekey.RekeyTally => ({
+          ...done(rows),
+          ...left,
+          ...(listKeysLeft > 0 && { listKeysLeft }),
+        })
         // A row at its current key that this run put there (another aggregate holding it moved it)
         // was counted where it moved: not again here as unchanged.
         const counted = rows.filter(
@@ -5889,7 +5944,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
           "update",
         )
         const rekeyedAt = yield* DateTime.now
-        const built = (yield* composeOrFail("rekey", () =>
+        const builtGroups = yield* composeOrFail("rekey", () =>
           buildDynamoItems(
             packedGroups,
             config,
@@ -5898,13 +5953,52 @@ const makeAggregate = <TSchema extends Schema.Top>(
             keyRecord,
             stampFor(rekeyedAt, keptCreated, keptUpdated),
           ),
-        )).flatMap((group) => group.items)
+        )
+        const built = builtGroups.flatMap((group) => group.items)
         const storedAt = new Map(
           stored.map((item) => [
             positionOf(item[config.pk.field]?.S ?? "", item.sk?.S ?? ""),
             item,
           ]),
         )
+        // A root whose values a Z-order list can't place (#305 §10.2, a literal no longer listed):
+        // the aggregate is left as it is, its other rows included, and the run goes on.
+        const unplaceable = builtGroups.find(
+          (group) => group.unplaceable !== undefined,
+        )?.unplaceable
+        if (unplaceable !== undefined && config.list !== undefined) {
+          return {
+            ...left,
+            ...leftAsIs([
+              {
+                member: aggregateName,
+                kind: "aggregate" as const,
+                reason: "uncomposable" as const,
+                key: { [config.pk.field]: pkValue, sk: rootSortKey },
+                target: undefined,
+                message:
+                  `Its root's values compose no key of list "${config.list.name}": ` +
+                  `${unplaceable.message} The aggregate is left as it is. List the value in the ` +
+                  "declaration, or change the root's value, and run rekey again.",
+              },
+            ]),
+          }
+        }
+        // A list key the root holds that its values no longer compose is left, and counted.
+        const rootStored = storedAt.get(positionOf(pkValue, rootSortKey))
+        const rootBuilt = built.find(
+          (item) => item.sk?.S === rootSortKey && item.__edd_e__?.S === config.root.entityType,
+        )
+        if (
+          config.list !== undefined &&
+          rootStored !== undefined &&
+          rootBuilt !== undefined &&
+          [config.list.pk.field, config.list.sk.field].some(
+            (field) => rootStored[field] !== undefined && rootBuilt[field] === undefined,
+          )
+        ) {
+          listKeysLeft = 1
+        }
         // Rekey's backstop (#179, design §11.10): a row holding a blob pointer never moves, nor is
         // it deleted as a copy of a row at its current key. Its objects are named from its key
         // text, so moved it would name objects no write of its new key made. Offloading requires
@@ -6010,7 +6104,12 @@ const makeAggregate = <TSchema extends Schema.Top>(
           readonly gap?: "stamp" | "strongest" | undefined
         }
         const moves: Array<Move> = []
-        const rewrites: Array<ReadonlyArray<TransactWriteItem>> = []
+        // In-place index key rewrites, each with the gap its guard leaves (#305 §10.2, B26).
+        const rewrites: Array<{
+          readonly at: { readonly pk: string; readonly sk: string }
+          readonly gap: "stamp" | "strongest" | undefined
+          readonly items: ReadonlyArray<TransactWriteItem>
+        }> = []
         const unguarded: Array<Pick<Move, "from" | "to">> = []
         for (const [r, row] of rows.entries()) {
           if (copies.has(r)) {
@@ -6061,6 +6160,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
           const stale = staleIndexFields(item, row.atCurrent)
           if (stale.length === 0) continue
           const guard = guardOf(row.current, r)
+          const rewriteGap = gapAt.get(positionOf(row.current.pk, row.current.sk))
           if (guard === undefined) {
             unguarded.push({ from: row.current, to: row.current })
             continue
@@ -6072,18 +6172,22 @@ const makeAggregate = <TSchema extends Schema.Top>(
             values[`:x${i}`] = item[field]!
             return `#x${i} = :x${i}`
           })
-          rewrites.push([
-            {
-              Update: {
-                TableName: tableConfig.name,
-                Key: keyOf(row.current),
-                UpdateExpression: `SET ${sets.join(", ")}`,
-                ConditionExpression: guard.ConditionExpression,
-                ExpressionAttributeNames: names,
-                ExpressionAttributeValues: values,
+          rewrites.push({
+            at: row.current,
+            gap: rewriteGap,
+            items: [
+              {
+                Update: {
+                  TableName: tableConfig.name,
+                  Key: keyOf(row.current),
+                  UpdateExpression: `SET ${sets.join(", ")}`,
+                  ConditionExpression: guard.ConditionExpression,
+                  ExpressionAttributeNames: names,
+                  ExpressionAttributeValues: values,
+                },
               },
-            },
-          ])
+            ],
+          })
         }
         // Nothing of it has moved (`unprovableHere`): an unguarded row leaves the aggregate as is.
         if (unguarded.length > 0) {
@@ -6117,8 +6221,13 @@ const makeAggregate = <TSchema extends Schema.Top>(
               readonly from: Move["from"]
               readonly to: Move["to"]
             }
-          | { readonly kind: "rewrite"; readonly items: ReadonlyArray<TransactWriteItem> }
-        > = rewrites.map((items) => ({ kind: "rewrite" as const, items }))
+          | {
+              readonly kind: "rewrite"
+              readonly items: ReadonlyArray<TransactWriteItem>
+              readonly gap: "stamp" | "strongest" | undefined
+              readonly at: { readonly pk: string; readonly sk: string }
+            }
+        > = rewrites.map((rewrite) => ({ kind: "rewrite" as const, ...rewrite }))
         let pending = moves
         let lost = false
         while (!lost && (pending.length > 0 || units.length > 0)) {
@@ -6175,7 +6284,20 @@ const makeAggregate = <TSchema extends Schema.Top>(
                     target: { [config.pk.field]: unit.to.pk, sk: unit.to.sk },
                   }),
                 )
-              } else rewrittenRows++
+              } else {
+                rewrittenRows++
+                // A rewrite under a guard that can miss a write counts its gap, as a move does.
+                const at = { [config.pk.field]: unit.at.pk, sk: unit.at.sk }
+                gaps = Rekey.mergeTallies(
+                  gaps,
+                  Rekey.guardGap(ctx, unit.gap, {
+                    member: aggregateName,
+                    kind: "aggregate",
+                    key: at,
+                    target: at,
+                  }),
+                )
+              }
             }
           }
         }
@@ -6641,7 +6763,10 @@ const makeAggregate = <TSchema extends Schema.Top>(
         ? {
             index: config.list.index,
             pk: { field: config.list.pk.field },
-            sk: { field: config.list.sk.field },
+            sk: {
+              field: config.list.sk.field,
+              ...(listIndexDef === undefined ? {} : { type: "B" as const }),
+            },
           }
         : undefined,
       inputSchema: derivedSchemas.inputSchema as unknown as Schema.Codec<unknown>,
@@ -6754,6 +6879,8 @@ const makeAggregate = <TSchema extends Schema.Top>(
               own,
             ),
           )
+          // A Z-order list key no level holds (#305 §6.2): `create` sends the root, so it refuses.
+          yield* refuseUnplaceable(dynamoGroups, "create")
           yield* refuseOtherKindKeys(groups, "aggregate.create")
           yield* refuseGivenOverRows(packedGroups, dynamoGroups)
           yield* refuseNotReadBack(
@@ -11071,7 +11198,7 @@ const stampForms = (to: DynamoEncoding, from: DynamoEncoding) => {
  */
 const buildDynamoItems = (
   groups: ReadonlyArray<TransactionGroup>,
-  config: AggregateConfig<any>,
+  config: RuntimeAggregateConfig<any>,
   pkValue: string,
   /**
    * The root's value, the collection sort key's composites read from. Undefined: the caller wants
@@ -11096,6 +11223,9 @@ const buildDynamoItems = (
   groups.map((group) => {
     // The key attributes the library writes on each row (#241, `EDD-9159` judges a value given there).
     const written: Array<ReadonlyArray<string>> = []
+    // A Z-order list key the root's values can't place (#305): left off the row, and refused by a
+    // write that sends the root.
+    let unplaceable: ZOrderValueError | undefined
     const items = group.items.map((item) => {
       const attrs: Record<string, unknown> = { ...item.attributes }
       const schema = own?.schema ?? config.schema
@@ -11226,24 +11356,49 @@ const buildDynamoItems = (
               listPkComposites,
             )
           }
-          const listSkComposites = KeyComposer.extractKeyComposites(
-            schema,
-            AGGREGATE_KEY.listSort,
-            config.list.sk.composite,
-            listKeyValues,
-          )
-          attrs[config.list.sk.field] = composeCollectionKey(
-            config.schema,
-            config.list.name,
-            listSkComposites,
-          )
+          if (isZOrderList(config.list)) {
+            // A Z-order list (#305 §6.2): the binary key, composed from the key form a string list
+            // composes from, except a date dimension, whose level is the instant the row persists
+            // (the stored attribute, or the stamp this write stores). A value no level holds is
+            // recorded, not thrown: only a write that sends the root refuses it (`EDD-9092`).
+            try {
+              attrs[config.list.sk.field] = composeListZOrderSk(
+                config.schema,
+                config.list,
+                listKeyValues,
+                (field) => ownValue(stamped, field) ?? ownValue(item.attributes, field),
+              )
+            } catch (error) {
+              if (!(error instanceof ZOrderValueError)) throw error
+              unplaceable = error
+              delete attrs[config.list.pk.field]
+              return toAttributeMap({ ...attrs, ...stamped })
+            }
+          } else {
+            const listSkComposites = KeyComposer.extractKeyComposites(
+              schema,
+              AGGREGATE_KEY.listSort,
+              config.list.sk.composite,
+              listKeyValues,
+            )
+            attrs[config.list.sk.field] = composeCollectionKey(
+              config.schema,
+              config.list.name,
+              listSkComposites,
+            )
+          }
           library.push(config.list.pk.field, config.list.sk.field)
         }
       }
 
       return toAttributeMap({ ...attrs, ...stamped })
     })
-    return { group: group.name, items, written }
+    return {
+      group: group.name,
+      items,
+      written,
+      ...(unplaceable === undefined ? {} : { unplaceable }),
+    }
   })
 
 /** A group's rows as a write builds them, with the key attributes the library writes on each. */
@@ -11251,7 +11406,72 @@ interface BuiltGroup {
   readonly group: string
   readonly items: ReadonlyArray<Record<string, AttributeValue>>
   readonly written: ReadonlyArray<ReadonlyArray<string>>
+  /** A Z-order list key the root's values can't place (`EDD-9092`, #305): the root has none. */
+  readonly unplaceable?: ZOrderValueError
 }
+
+/** A date dimension's stored value as an instant: either form a root row can hold (#305 §6.2). */
+const storedInstant = (storage: DimensionStorage, stored: unknown): unknown => {
+  if (DateTime.isDateTime(stored) || stored instanceof Date) return stored
+  const n = typeof stored === "bigint" ? Number(stored) : stored
+  const ms =
+    typeof n === "number"
+      ? storage._tag === "Epoch" && storage.unit === "epochSeconds"
+        ? n * 1000
+        : n
+      : typeof n === "string"
+        ? storage._tag === "ZonedIsoString"
+          ? Option.match(DateTime.makeZonedFromString(n), {
+              onNone: () => Number.NaN,
+              onSome: (zoned) => DateTime.toEpochMillis(zoned),
+            })
+          : Date.parse(n)
+        : Number.NaN
+  return Number.isFinite(ms) ? DateTime.makeUnsafe(ms) : stored
+}
+
+/**
+ * A Z-order list's binary sort key (#305 §6.2): prefix composites and every dimension but a date
+ * from `keyValues` (the key form a string list composes from), a date dimension from the instant
+ * `stored(field)` holds (the attribute the root row persists), so a write, a read's exact check and
+ * `rekey` place a root at one level. Throws `ZOrderValueError` (`EDD-9092`) for a value no level
+ * holds.
+ */
+const composeListZOrderSk = (
+  schema: DynamoSchemaModule.DynamoSchema,
+  list: NormalizedListConfig & { readonly sk: KeyComposer.ZOrderSkPart },
+  keyValues: Record<string, unknown>,
+  stored: (field: string) => unknown,
+): Uint8Array => {
+  const layout = list.sk.zorderHalf.layout!
+  const values: Record<string, unknown> = {}
+  for (const part of list.sk.zorderHalf.prefix)
+    setOwn(values, part.field, ownValue(keyValues, part.field))
+  for (const dim of layout.dimensions) {
+    const tag = dim.storage._tag
+    setOwn(
+      values,
+      dim.field,
+      tag === "Epoch" || tag === "UtcIsoString" || tag === "ZonedIsoString"
+        ? storedInstant(dim.storage, stored(dim.field) ?? ownValue(keyValues, dim.field))
+        : ownValue(keyValues, dim.field),
+    )
+  }
+  return KeyComposer.composeZOrderSk(
+    schema,
+    listIndexDefinition(list),
+    values,
+    AGGREGATE_KEY.listSort,
+  )
+}
+
+/** A list config as the index definition the composers read (#305): the schema's casing. */
+const listIndexDefinition = (list: NormalizedListConfig): KeyComposer.IndexDefinition => ({
+  index: list.index,
+  type: "isolated",
+  pk: { field: list.pk.field, composite: [...list.pk.composite] },
+  sk: list.sk,
+})
 
 // ---------------------------------------------------------------------------
 // Internal: Write transaction groups to DynamoDB
@@ -11476,7 +11696,7 @@ const nameListFilter = (
  */
 const plainSortKeyCondition = (
   schema: DynamoSchemaModule.DynamoSchema,
-  listConfig: ListCollectionConfig,
+  listConfig: NormalizedListConfig,
   options: Pick<ListPartitionOptions, "skValues" | "skComplete" | "skPrefix">,
 ): Query.SortKeyCondition | undefined => {
   if (options.skValues.length === 0) return undefined
@@ -11588,7 +11808,7 @@ const listKeyFromItem = (
 const queryListPartition = (
   client: DynamoClientService,
   tableConfig: TableConfig,
-  listConfig: ListCollectionConfig,
+  listConfig: NormalizedListConfig,
   schema: DynamoSchemaModule.DynamoSchema,
   options: ListPartitionOptions,
   aggregateName: string,

@@ -661,7 +661,7 @@ export const normalizeGsiConfig = (config: GsiConfig): IndexDefinition => {
     type: config.type ?? "isolated",
     pk: { field: config.pk.field, composite: [...config.pk.composite] },
     sk: isZOrder
-      ? normalizeZOrderHalf(config, sk)
+      ? normalizeZOrderSk(config.name, sk, config.type === "clustered")
       : { field: sk.field, composite: [...sk.composite!] },
     ...(config.casing !== undefined && { casing: config.casing }),
     ...(config.indexPolicy !== undefined && { indexPolicy: config.indexPolicy }),
@@ -673,23 +673,25 @@ const zorderMalformed = (index: string, why: string): Error =>
   new Error(`[EDD-9086] Index "${index}" declares a malformed Z-order sort key: ${why}`)
 
 /**
- * Normalise a declared Z-order sort key: the prefix as `{ field, hash }`, the
+ * @internal Normalise a declared Z-order sort key: the prefix as `{ field, hash }`, the
  * dimensions as declared, and the derived `composite`. Unbound — `Entity.make`
- * resolves each dimension's storage from the model and lays the address out.
+ * (or `Aggregate.make`, for a Z-order list, #305) resolves each dimension's
+ * storage from the model and lays the address out.
  * Raises the structural `[EDD-9086]` cases visible without the model, and
  * `[EDD-9087]` for a `hash` outside 1..8 or a dimension's options (checked
- * without the model; `Entity.make` checks them against the field).
+ * without the model; the make checks them against the field). `index` names
+ * the half in messages (`Index "<index>"`).
  */
-const normalizeZOrderHalf = (
-  config: GsiConfig,
+export const normalizeZOrderSk = (
+  index: string,
   sk: {
     readonly field: string
-    readonly composite?: ReadonlyArray<string>
+    readonly composite?: ReadonlyArray<string> | undefined
     readonly zorder?: unknown
     readonly prefix?: unknown
   },
+  clustered = false,
 ): ZOrderSkPart => {
-  const index = config.name
   if (sk.composite !== undefined) {
     throw zorderMalformed(
       index,
@@ -705,7 +707,7 @@ const normalizeZOrderHalf = (
       'zorder must be a non-empty array of dimension entries (e.g. { field: "price", min: 0, max: 100 }).',
     )
   }
-  if (config.type === "clustered") {
+  if (clustered) {
     throw zorderMalformed(
       index,
       'type "clustered" orders a collection\'s keys; a Z-order key carries no entity type to cluster on.',
@@ -1774,6 +1776,8 @@ export const composeZOrderSk = (
   schema: DynamoSchema.DynamoSchema,
   index: IndexDefinition,
   record: Record<string, unknown>,
+  /** The definition `[EDD-9162]` names as the key's owner; the index itself when left out. */
+  site: unknown = index,
 ): Uint8Array => {
   if (!isZOrderHalf(index.sk)) {
     throw new Error(
@@ -1794,7 +1798,7 @@ export const composeZOrderSk = (
       throw new Error(`Missing composite attribute "${part.field}" in record`)
     }
     return prefixSegment(
-      keyText(schema, siteCompositeText(schema, value, part.field, index, "sk"), casing),
+      keyText(schema, siteCompositeText(schema, value, part.field, site, "sk"), casing),
       part.hash,
     )
   })

@@ -114,7 +114,8 @@ interface AggregateLike {
     | {
         readonly index: string
         readonly pk: { readonly field: string }
-        readonly sk: { readonly field: string }
+        /** `type: "B"`: a Z-order list's binary sort key (#305); absent, a string. */
+        readonly sk: { readonly field: string; readonly type?: "B" | undefined }
       }
     | undefined
 }
@@ -707,7 +708,7 @@ export const resolveKeyAttributeTypes = (
     if (agg.listIndex) {
       const owner = `aggregate "${aggregateKey}" (list index)`
       add(agg.listIndex.pk.field, "S", owner)
-      add(agg.listIndex.sk.field, "S", owner)
+      add(agg.listIndex.sk.field, agg.listIndex.sk.type ?? "S", owner)
     }
   }
   for (const [indexName, entry] of mergeVectorIndexes(entities)) {
@@ -1207,6 +1208,8 @@ export interface RekeyMemberReport {
   readonly unchanged: number
   readonly moved: RekeyCounts
   readonly indexKeysRewritten: number
+  /** {@link RekeyReport.listKeysLeft}'s share; present only when not zero. */
+  readonly listKeysLeft?: number
   readonly zonesRewritten: number
   readonly sentinelsMoved: number
   readonly conflicts: number
@@ -1243,6 +1246,13 @@ export interface RekeyReport {
    * held 1.36 text, rewritten in place (`UpdateItem`).
    */
   readonly indexKeysRewritten: number
+  /**
+   * Aggregate roots holding a list key attribute their values no longer compose (#305): a list
+   * whose shape changed on the same attributes, leaving the root out of it. Left as they are, never
+   * removed: nothing proves the library wrote the attribute. Present only when not zero (a dry
+   * run: roots that would be left). Adopt a new list shape on fresh attributes instead.
+   */
+  readonly listKeysLeft?: number
   /**
    * Rows of an entity (items, snapshots, tombstones, time-series events) holding a named zone or a
    * zoned date's text that isn't what a write of its value stores now, rewritten (a dry run: rows

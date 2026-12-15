@@ -112,14 +112,7 @@ import {
   writtenKey,
   writtenKeyAttributes,
 } from "./internal/SharedKeyAttribute.js"
-import {
-  type BoundDimension,
-  bindDimension,
-  MAX_ADDRESS_BITS,
-  MAX_DIMENSION_BITS,
-  makeLayout,
-} from "./internal/ZOrderCurve.js"
-import { type DimensionField, resolveDimension } from "./internal/ZOrderDimension.js"
+import { bindZOrderHalf } from "./internal/ZOrderBinding.js"
 import type {
   GsiConfig,
   IndexDefinition,
@@ -545,7 +538,8 @@ export type EntityIndexesGuard<
   ShardedPkFieldsGuard<TIndexes, TPrimaryKey> &
   VersionCompositesGuard<TIndexes, TVersioned>
 
-type ZOrderHalfGuard<SK, TFields> = (SK extends { readonly zorder: infer Z }
+/** @internal A Z-order sort key half's entries over `TFields` (see {@link ZOrderEntriesGuard}). */
+export type ZOrderHalfGuard<SK, TFields> = (SK extends { readonly zorder: infer Z }
   ? {
       readonly zorder: {
         readonly [I in keyof Z]: Z[I] extends string
@@ -2022,55 +2016,6 @@ export const zorderInCollection = (entityType: string, indexName: string): Error
       `can't belong to a collection — a collection's members share sort-key text, and a ` +
       `Z-order key is a binary address. Query it through its own accessor.`,
   )
-
-/**
- * Bind a normalised Z-order sort key to an entity's fields: resolve each
- * declared dimension against its field (`[EDD-9087]`, `[EDD-9088]`), check the
- * bit budget (`[EDD-9089]`) and lay the address out.
- */
-const bindZOrderHalf = (
-  entityType: string,
-  indexName: string,
-  half: ZOrderSkPart,
-  fieldOf: (field: string) => DimensionField,
-): ZOrderSkPart => {
-  const bound: Array<BoundDimension> = []
-  for (const declared of half.zorderHalf.dimensions) {
-    const { spec, storage } = resolveDimension(
-      entityType,
-      indexName,
-      declared,
-      fieldOf(declared.field),
-    )
-    const limit = MAX_DIMENSION_BITS[spec.kind]
-    if (spec.bits > limit) {
-      throw new Error(
-        `[EDD-9089] Entity "${entityType}": index "${indexName}" dimension ` +
-          `"${spec.field}" needs ${spec.bits} bits; a ${dimensionLabel(spec.kind)} dimension ` +
-          `takes at most ${limit}. ${
-            spec.kind === "int" || spec.kind === "float"
-              ? "Widen its step or narrow its range."
-              : spec.kind === "string"
-                ? "Lower its bytes."
-                : "Lower its bits."
-          }`,
-      )
-    }
-    bound.push(bindDimension(spec, storage))
-  }
-  const layout = makeLayout(bound)
-  if (layout.bits > MAX_ADDRESS_BITS) {
-    throw new Error(
-      `[EDD-9089] Entity "${entityType}": index "${indexName}" interleaves ${layout.bits} bits; ` +
-        `a Z-order address takes at most ${MAX_ADDRESS_BITS} (${MAX_ADDRESS_BITS / 8} bytes). ` +
-        `Coarsen a dimension's step or drop a dimension.`,
-    )
-  }
-  return { ...half, zorderHalf: { ...half.zorderHalf, layout } }
-}
-
-const dimensionLabel = (kind: BoundDimension["spec"]["kind"]): string =>
-  kind === "int" || kind === "float" ? "range" : kind === "dateTime" ? "date-time" : kind
 
 // ---------------------------------------------------------------------------
 // Pure decode helper used by the definition's `_decodeRecord` is AWS-coupled

@@ -18,6 +18,7 @@
 
 import type { Schema } from "effect"
 import type * as DynamoSchemaModule from "./DynamoSchema.js"
+import type { ZOrderHalfGuard } from "./Entity.js"
 import type { DiscriminatorConfig } from "./internal/AggregateCursor.js"
 import type { AggregateEdge } from "./internal/AggregateEdges.js"
 import {
@@ -31,6 +32,7 @@ import {
   refuseAggregateProtoName,
   refuseAggregateVersioning,
   refuseManySortKeysOverMovingValue,
+  resolveAggregateStamps,
   unwrapModel,
 } from "./internal/AggregateSchemas.js"
 import type {
@@ -44,9 +46,15 @@ import type {
   SubAggregate,
 } from "./internal/AggregateTypes.js"
 import type { TimestampsConfig } from "./internal/EntityConfig.js"
-import type { ModelFieldName } from "./internal/EntityTypes.js"
+import type { ModelFieldName, ModelFields } from "./internal/EntityTypes.js"
+import {
+  bindListIndex,
+  type NormalizedListConfig,
+  normalizeListConfig,
+} from "./internal/ListZOrder.js"
 import { refuseUnreadable } from "./internal/SchemaAccessors.js"
 import { refuseAggregateKeyInTableKey } from "./internal/SharedKeyAttribute.js"
+import type { ZOrderKeyPart } from "./KeyComposer.js"
 
 export type { Cursor, DiscriminatorConfig, UpdateContext } from "./internal/AggregateCursor.js"
 export {
@@ -122,13 +130,44 @@ interface CollectionConfig<F extends string = string> {
   }
 }
 
-interface ListCollectionConfig<F extends string = string> extends CollectionConfig<F> {
+/**
+ * A list's sort key (#305): composites in order (`composite`), or a Z-order key (`prefix` +
+ * `zorder`, a binary `B` attribute) typed from the root model's fields as `Entity.make` types one.
+ */
+export type ListSortKey<F extends string = string, TFields = globalThis.Record<F, unknown>> =
+  | {
+      readonly field: string
+      readonly composite: ReadonlyArray<F>
+      readonly zorder?: never
+      readonly prefix?: never
+    }
+  | ZOrderKeyPart<TFields>
+
+/** An aggregate's list: `F` the root model's field names, `TFields` its fields (name → type). */
+export interface ListCollectionConfig<
+  F extends string = string,
+  TFields = globalThis.Record<F, unknown>,
+> {
+  readonly index: string
+  readonly name: string
   readonly pk: {
     readonly field: string
     readonly composite: ReadonlyArray<F>
   }
+  readonly sk: ListSortKey<F, TFields>
   readonly cardinality?: number
 }
+
+/**
+ * @internal On a Z-order list's sort key, every key of a `zorder` entry its field's entries don't
+ * take, and of a `{ field, hash }` prefix part but those two, typed `never` (as on an entity).
+ */
+export type ListEntriesGuard<TList, TFields> = TList extends { readonly sk: infer SK }
+  ? { readonly sk: ZOrderHalfGuard<SK, TFields> }
+  : unknown
+
+/** The list config as declared, or `undefined` when the aggregate has none. */
+export type ListOf<TList> = undefined extends TList ? undefined : TList
 
 interface AggregateConfig<
   _TSchema extends Schema.Top,
@@ -142,7 +181,7 @@ interface AggregateConfig<
   readonly schema: DynamoSchemaModule.DynamoSchema
   readonly pk: { readonly field: string; readonly composite: TPK }
   readonly collection: CollectionConfig<ModelFieldName<_TSchema>>
-  readonly list?: ListCollectionConfig<ModelFieldName<_TSchema>>
+  readonly list?: ListCollectionConfig<ModelFieldName<_TSchema>, ModelFields<_TSchema>>
   readonly context?: ReadonlyArray<ModelFieldName<_TSchema>>
   /**
    * Auto-managed `created` / `updated` attributes on every row the aggregate
@@ -204,12 +243,15 @@ export interface AggregateDefinition<TSchema extends Schema.Top, TInput = unknow
     readonly index: string
     readonly sk: { readonly field: string }
   }
-  /** List GSI config — undefined when not configured */
+  /**
+   * List GSI config — undefined when not configured. `sk.type` is `"B"` for a Z-order list (#305),
+   * whose sort key attribute is binary; absent, it is a string.
+   */
   readonly listIndex:
     | {
         readonly index: string
         readonly pk: { readonly field: string }
-        readonly sk: { readonly field: string }
+        readonly sk: { readonly field: string; readonly type?: "B" }
       }
     | undefined
   /** Derived input schema for `create()`. */
@@ -246,10 +288,16 @@ export function make<
   const TPK extends ReadonlyArray<ModelFieldName<TSchema>>,
   const TTimestamps extends TimestampsConfig | undefined = undefined,
   const TVersioned extends AggregateVersioned | undefined = undefined,
+  // Last, so a call naming the earlier ones keeps compiling; its default is the constraint, never
+  // `undefined`, so the editor completes inside `list` from the model's fields (#305).
+  const TList extends
+    | ListCollectionConfig<ModelFieldName<TSchema>, ModelFields<TSchema>>
+    | undefined = ListCollectionConfig<ModelFieldName<TSchema>, ModelFields<TSchema>> | undefined,
 >(
   schema: TSchema,
   config: AggregateConfig<TSchema, TEdges, TPK> & {
     readonly edges: AggregateEdgesGuard<TSchema, TEdges>
+    readonly list?: TList & ListEntriesGuard<TList, ModelFields<TSchema>>
     readonly timestamps?: TTimestamps
     readonly versioned?: TVersioned
   },
@@ -292,8 +340,20 @@ export function make<TSchema extends Schema.Top>(
   // A sub-aggregate's rows are written where an aggregate places it, so whether every write
   // stores a name is decided there: the aggregate holding it walks into it (#239).
   refuseAggregateProtoName(config.root.entityType, schema, config.edges)
-  return makeAggregateDefinition(schema, config as AggregateConfig<TSchema>)
+  // A Z-order list's sort key normalised first (#305): every check below reads its derived
+  // composites (prefix composites, then dimensions).
+  const list = normalizeListConfig(config.root.entityType, config.list)
+  return makeAggregateDefinition(schema, {
+    ...(config as AggregateConfig<TSchema>),
+    ...(list === undefined ? {} : { list }),
+  } as NormalizedAggregateConfig<TSchema>)
 }
+
+/** {@link AggregateConfig} with its list normalised ({@link normalizeListConfig}). */
+type NormalizedAggregateConfig<TSchema extends Schema.Top> = Omit<
+  AggregateConfig<TSchema>,
+  "list"
+> & { readonly list?: NormalizedListConfig }
 
 const makeSubAggregate = <TSchema extends Schema.Top>(
   schema: TSchema,
@@ -315,7 +375,7 @@ const makeSubAggregate = <TSchema extends Schema.Top>(
 
 const makeAggregateDefinition = <TSchema extends Schema.Top>(
   schema: TSchema,
-  config: AggregateConfig<TSchema>,
+  config: NormalizedAggregateConfig<TSchema>,
 ): AggregateDefinition<TSchema> => {
   refuseAggregateKeyInTableKey(
     config.root.entityType,
@@ -351,6 +411,17 @@ const makeAggregateDefinition = <TSchema extends Schema.Top>(
     config,
     config.edges,
   )
+  const listIndex = bindListIndex(
+    config.root.entityType,
+    config.list,
+    getSchemaFields(schema),
+    new Set(Object.keys(config.edges)),
+    resolveAggregateStamps(
+      config.timestamps,
+      getSchemaFields(schema),
+      `Aggregate "${config.root.entityType}"`,
+    ),
+  )
   const versionField = aggregateVersionField(config.versioned)
   const derivedSchemas = deriveAggregateSchemas(
     schema,
@@ -374,7 +445,10 @@ const makeAggregateDefinition = <TSchema extends Schema.Top>(
       ? {
           index: config.list.index,
           pk: { field: config.list.pk.field },
-          sk: { field: config.list.sk.field },
+          sk: {
+            field: config.list.sk.field,
+            ...(listIndex === undefined ? {} : { type: "B" as const }),
+          },
         }
       : undefined,
     inputSchema: derivedSchemas.inputSchema as unknown as Schema.Codec<unknown>,

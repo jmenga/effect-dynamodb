@@ -223,6 +223,8 @@ export interface RekeyTally {
   readonly unchanged?: number | undefined
   readonly moved?: Partial<Record<RekeyRowKind, number>> | undefined
   readonly indexKeysRewritten?: number | undefined
+  /** Aggregate roots holding a list key their values no longer compose, left (#305). */
+  readonly listKeysLeft?: number | undefined
   readonly zonesRewritten?: number | undefined
   readonly sentinelsMoved?: number | undefined
   readonly indexKeys?: Partial<RekeyIndexKeys> | undefined
@@ -445,6 +447,7 @@ interface MutableMember {
   unchanged: number
   moved: MutableCounts
   indexKeysRewritten: number
+  listKeysLeft: number
   zonesRewritten: number
   sentinelsMoved: number
   indexKeys: MutableIndexKeys
@@ -501,6 +504,7 @@ class Totals {
   unchanged = 0
   moved = zeroCounts()
   indexKeysRewritten = 0
+  listKeysLeft = 0
   zonesRewritten = 0
   sentinelsMoved = 0
   indexKeys = zeroIndexKeys()
@@ -529,6 +533,7 @@ class Totals {
       unchanged: 0,
       moved: zeroCounts(),
       indexKeysRewritten: 0,
+      listKeysLeft: 0,
       zonesRewritten: 0,
       sentinelsMoved: 0,
       indexKeys: zeroIndexKeys(),
@@ -552,6 +557,9 @@ class Totals {
     const rewritten = tally.indexKeysRewritten ?? 0
     this.indexKeysRewritten += rewritten
     if (into !== undefined) into.indexKeysRewritten += rewritten
+    const left = tally.listKeysLeft ?? 0
+    this.listKeysLeft += left
+    if (into !== undefined) into.listKeysLeft += left
     const zones = tally.zonesRewritten ?? 0
     this.zonesRewritten += zones
     if (into !== undefined) into.zonesRewritten += zones
@@ -611,6 +619,7 @@ class Totals {
         unchanged: m.unchanged,
         moved: { ...m.moved },
         indexKeysRewritten: m.indexKeysRewritten,
+        ...(m.listKeysLeft > 0 && { listKeysLeft: m.listKeysLeft }),
         zonesRewritten: m.zonesRewritten,
         sentinelsMoved: m.sentinelsMoved,
         indexKeys: { ...m.indexKeys },
@@ -625,6 +634,7 @@ class Totals {
       unchanged: this.unchanged,
       moved: { ...this.moved } as RekeyCounts,
       indexKeysRewritten: this.indexKeysRewritten,
+      ...(this.listKeysLeft > 0 && { listKeysLeft: this.listKeysLeft }),
       zonesRewritten: this.zonesRewritten,
       sentinelsMoved: this.sentinelsMoved,
       indexKeys: { ...this.indexKeys },
@@ -2021,6 +2031,7 @@ export const mergeTallies = (...tallies: ReadonlyArray<RekeyTally>): RekeyTally 
   const guardGapRows: Array<RekeyGuardGapRow> = []
   let unchanged = 0
   let indexKeysRewritten = 0
+  let listKeysLeft = 0
   let zonesRewritten = 0
   let sentinelsMoved = 0
   let worked = false
@@ -2028,6 +2039,7 @@ export const mergeTallies = (...tallies: ReadonlyArray<RekeyTally>): RekeyTally 
     worked ||= tally.worked === true
     unchanged += tally.unchanged ?? 0
     indexKeysRewritten += tally.indexKeysRewritten ?? 0
+    listKeysLeft += tally.listKeysLeft ?? 0
     zonesRewritten += tally.zonesRewritten ?? 0
     sentinelsMoved += tally.sentinelsMoved ?? 0
     for (const count of INDEX_KEY_COUNTS) {
@@ -2055,6 +2067,7 @@ export const mergeTallies = (...tallies: ReadonlyArray<RekeyTally>): RekeyTally 
     ...(unchanged > 0 && { unchanged }),
     ...(Object.keys(moved).length > 0 && { moved }),
     ...(indexKeysRewritten > 0 && { indexKeysRewritten }),
+    ...(listKeysLeft > 0 && { listKeysLeft }),
     ...(zonesRewritten > 0 && { zonesRewritten }),
     ...(sentinelsMoved > 0 && { sentinelsMoved }),
     ...(Object.keys(indexKeys).length > 0 && { indexKeys }),
