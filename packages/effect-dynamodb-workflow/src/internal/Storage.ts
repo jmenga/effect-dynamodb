@@ -624,9 +624,14 @@ export const bindStorage: (
     )
   }
 
-  function scheck(owner: Owner, margin: number, bodyAdmission = false) {
+  function scheck(
+    owner: Owner,
+    margin: number,
+    bodyAdmission = false,
+  ): Transaction.ConditionCheckOp {
     return Transaction.check(
-      entities.Execution.get(owner.key),
+      // A check exposes its key to the caller. Keep the live owner private.
+      entities.Execution.get({ ...owner.key }),
       Expression.condition({
         eq: { state: "running", owner: owner.owner, epoch: owner.epoch },
         gt: { leaseUntil: margin },
@@ -706,6 +711,8 @@ export const bindStorage: (
     hcheck,
     hreplace,
     scheck,
+    fence: (owner) => Effect.map(sampleTime, ({ wall }) => scheck(owner, wall + settings.skewMs)),
+    tableContext: Context.pick(table.Tag)(context),
     tmove,
     tdelete,
     ticket,
@@ -749,7 +756,13 @@ export type Storage = {
     margin?: number,
     extra?: HeaderGuard,
   ) => Write
-  readonly scheck: (owner: Owner, margin: number, bodyAdmission?: boolean) => Write
+  readonly scheck: (
+    owner: Owner,
+    margin: number,
+    bodyAdmission?: boolean,
+  ) => Transaction.ConditionCheckOp
+  readonly fence: (owner: Owner) => Effect.Effect<Transaction.ConditionCheckOp>
+  readonly tableContext: Context.Context<TableConfig>
   readonly tmove: (seen: Ticket, next: Ticket, now?: number) => Write
   readonly tdelete: (seen: Ticket, now?: number) => Write
   readonly ticket: (

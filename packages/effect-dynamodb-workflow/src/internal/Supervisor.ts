@@ -170,7 +170,7 @@ export function supervisor(
       return "yielded" as const
     }
     const instance = WorkflowEngine.WorkflowInstance.initial(registration.workflow, key.executionId)
-    const run = makeLive(owner, instance, trace)
+    const run = makeLive(owner, revision, instance, trace, storage)
     const superseded = local.get(id)
     if (superseded) {
       superseded.owner.open = false
@@ -319,6 +319,7 @@ export function supervisor(
       return { kind: "result", result } as const
     }).pipe(
       Effect.provideService(Activation, run),
+      Effect.provide(storage.tableContext),
       Effect.provideService(SnapshotBudget, snapshotBudget),
       Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
       Effect.provideService(DurableClock.InMemoryThreshold, Duration.zero),

@@ -25,6 +25,7 @@ import {
   type Owner,
   operation,
   type Source,
+  type Storage,
   signalMetrics,
   target,
 } from "./Storage.js"
@@ -62,6 +63,9 @@ export type Stop =
 export type LiveRun = {
   readonly trace: TraceContext | undefined
   readonly owner: Owner
+  readonly revision: string
+  readonly fence: ReturnType<Storage["fence"]>
+  readonly tableTag: Storage["table"]["Tag"]
   readonly instance: Instance
   readonly deferredState: WorkflowEngine.DeferredState
   readonly stop: Deferred.Deferred<Stop>
@@ -93,15 +97,19 @@ export class ClosingScope extends Context.Service<ClosingScope, true>()(
 
 class Producer extends Context.Service<Producer, Flight>()("@effect-dynamodb/workflow/Producer") {}
 
-export const cleanWorkerContext = <R>(context: Context.Context<R>): Context.Context<R> =>
-  Context.omit(
+export const cleanWorkerContext = <R>(context: Context.Context<R>): Context.Context<R> => {
+  // A child drive must not carry its parent's fence table into the hook.
+  const run = Context.getOrUndefined(context, Activation)
+  return Context.omit(
     Activation,
     ClosingScope,
     QueueClaim,
     Producer,
     WorkflowEngine.WorkflowInstance,
     Activity.CurrentAttempt,
+    ...(run ? [run.tableTag] : []),
   )(ConsumedCapacity.detachContext(context)) as Context.Context<R>
+}
 
 // Live driver work keeps its caller's span when it drops inherited write state.
 export const keepParentSpan = <R>(context: Context.Context<R>, detached: Context.Context<R>) =>
@@ -222,10 +230,19 @@ export function hook<A, R>(
   })
 }
 
-export function makeLive(owner: Owner, instance: Instance, trace: LiveRun["trace"]): LiveRun {
+export function makeLive(
+  owner: Owner,
+  revision: string,
+  instance: Instance,
+  trace: LiveRun["trace"],
+  storage: Storage,
+): LiveRun {
   return {
     trace,
     owner,
+    revision,
+    fence: storage.fence(owner),
+    tableTag: storage.table.Tag,
     instance,
     deferredState: WorkflowEngine.makeDeferredState(),
     stop: Deferred.makeUnsafe(),
