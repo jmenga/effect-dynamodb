@@ -901,4 +901,36 @@ describe("Z-order list keys from what the root row persists", () => {
       }),
     )
   }
+
+  it.effect("explainList names a jump plan's zorder pageSize as fixed sizing, as sent", () =>
+    Effect.gen(function* () {
+      const m = mini(
+        "on",
+        Schema.Struct({ id: Schema.String, t: Schema.String, n: Schema.Number }),
+        {
+          index: "gsi1",
+          name: "counts",
+          pk: { field: "gsi1pk", composite: ["t"] },
+          sk: { field: "gsi1sk", zorder: [{ field: "n", min: 0, max: 100 }] },
+        },
+      )
+      yield* Effect.gen(function* () {
+        const db = yield* m.client
+        for (let n = 0; n < 8; n++) yield* db.aggregates.Minis.create({ id: `r${n}`, t: "x", n })
+        const options = {
+          within: { n: { gte: 0 } },
+          limit: 5,
+          zorder: { strategy: "jump", pageSize: 2 },
+        } as const
+        const explained = yield* db.aggregates.Minis.explainList({ t: "x" }, options)
+        expect(explained.plan).toBe("jump")
+        expect(explained.sizing).toBe("fixed")
+        m.table.take()
+        yield* db.aggregates.Minis.list({ t: "x" }, options)
+        expect(new Set(indexRequests(m.table.take()).map((r) => r.input.Limit))).toStrictEqual(
+          new Set([2]),
+        )
+      }).pipe(Effect.provide(m.layer))
+    }),
+  )
 })

@@ -4055,7 +4055,12 @@ export const explain = <A, E = never, O extends OffloadState = NoOffloadState>(
       plan: start instanceof ValidationError ? undefined : { planner, start },
       rowCheck: planner.rowCheck,
     }
-    return planner.explain(explainedSizing(planned))
+    const explained = planner.explain(explainedSizing(planned))
+    // A jump plan's reads take `.zorder({ pageSize })` as their `Limit` (`readLimit`), whatever
+    // else would size them.
+    return explained.plan === "jump" && state.zorderOptions?.pageSize !== undefined
+      ? { ...explained, sizing: "fixed" as const }
+      : explained
   })
 
 /** @internal How `explain` names a query's sizing: no `limit` reads natural pages. */

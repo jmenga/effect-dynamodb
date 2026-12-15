@@ -911,7 +911,10 @@ describe("Z-order jump run sizing (#171 §8.5)", () => {
             partition.clear()
             expect(ids(yield* q.collect())).toEqual(ids(wanted))
             expect(new Set(partition.limits())).toEqual(new Set([limit]))
+            // explain names the sizing every read is sent with.
+            expect((yield* q.limit(5).explain()).sizing).toBe("fixed")
           }
+          expect((yield* query.zorder({ pageSize: 7 }).limit(5).explain()).sizing).toBe("fixed")
         }),
       GAPPED_ROWS,
     ),
