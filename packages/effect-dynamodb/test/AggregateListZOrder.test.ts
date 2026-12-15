@@ -1338,3 +1338,32 @@ describe("rekey reports a list key over a stamp the root doesn't hold", () => {
     }
   }
 })
+
+describe("explainList sizing inside a skip-scan", () => {
+  it.effect("explainList names a jump inside a skip-scan's zorder pageSize as fixed sizing", () =>
+    Effect.gen(function* () {
+      const m = mini(
+        "on",
+        Schema.Struct({ id: Schema.String, t: Schema.String, g: Schema.String, n: Schema.Number }),
+        listOver({ prefix: ["g"], zorder: [{ field: "n", min: 0, max: 100 }] }),
+      )
+      yield* Effect.gen(function* () {
+        const Minis = (yield* m.client).aggregates.Minis
+        for (const g of ["a", "b"]) {
+          for (let n = 0; n < 8; n++) yield* Minis.create({ id: `${g}${n}`, t: "x", g, n })
+        }
+        const options = {
+          within: { n: { gte: 0 } },
+          limit: 5,
+          zorder: { strategy: "jump", pageSize: 2 },
+        } as const
+        const explained = yield* Minis.explainList({ t: "x" }, options)
+        expect(explained.plan).toBe("skip-scan")
+        expect(explained.sizing).toBe("fixed")
+        m.table.take()
+        yield* Minis.list({ t: "x" }, options)
+        expect(indexRequests(m.table.take()).map((r) => r.input.Limit)).toStrictEqual([1, 2, 2, 2])
+      }).pipe(Effect.provide(m.layer))
+    }),
+  )
+})

@@ -1464,7 +1464,12 @@ export const zorderPlanner =
               : ordered.map((r) => shownRange(keyRange(P, r))),
         filter: spec.filter === undefined ? undefined : displayExpr(spec.filter),
         rowChecks: rowCheck?.fields ?? [],
-        sizing,
+        // A jump read takes `.zorder({ pageSize })` as its `Limit` (Query's `readLimit`), whatever
+        // else would size it, inside a skip-scan's tuples too; a filter plan reads no jump.
+        sizing:
+          strategy === "jump" && mode !== "filter" && zorder?.pageSize !== undefined
+            ? "fixed"
+            : sizing,
         zorder: {
           bits: layout.bits,
           box: layout.dimensions.map((dimension, i) => ({
