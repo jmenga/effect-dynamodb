@@ -631,6 +631,39 @@ for (const escape of ["off", "on"] as const) {
         ),
       )
 
+      it.effect("a cursor of a value folded from the key, resumed with it in within", () =>
+        withWorld(escape, (db, take) =>
+          Effect.gen(function* () {
+            const bounds = { placedAt: { gte: MARCH_10 } }
+            const first = yield* db.aggregates.Sales.list(
+              { status: "paid" },
+              { within: bounds, limit: 1 },
+            )
+            const folded = Option.getOrThrow(first.cursor)
+            const written = Option.getOrThrow(
+              (yield* db.aggregates.Sales.list(undefined, {
+                within: { ...bounds, status: { eq: "paid" } },
+                limit: 1,
+              })).cursor,
+            )
+            take()
+            const calls = [
+              db.aggregates.Sales.list(undefined, {
+                within: { ...bounds, status: { eq: "paid" } },
+                cursor: folded,
+              }),
+              db.aggregates.Sales.list({ status: "paid" }, { within: bounds, cursor: written }),
+            ]
+            for (const call of calls) {
+              const error = yield* Effect.flip(call)
+              expect(error).toBeInstanceOf(ValidationError)
+              expect(String((error as ValidationError).cause)).toContain("[EDD-9094]")
+            }
+            expect(take()).toStrictEqual([])
+          }),
+        ),
+      )
+
       it.effect("a planned cursor on a plain call", () =>
         withWorld(escape, (db, take) =>
           Effect.gen(function* () {

@@ -349,6 +349,9 @@ const listPlanner = (
       escapeKeys: schema.escapeKeys === true,
       prefix,
       pins,
+      // A value folded from the key isn't an `{ eq }` bound the caller wrote: with `escapeKeys`
+      // off it keeps the gap match's exact check, so the two are different searches (§8, B4).
+      folded: sk.filter((field) => Object.hasOwn(folded, field)),
       sk,
       bounds: planned,
     }),
