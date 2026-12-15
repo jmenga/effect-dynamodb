@@ -573,7 +573,10 @@ interface ZOrderOption {
 
 /** {@link ListWithin} for a list whose sort key composites aren't known: any model field. */
 type WideListWithin<Model> = {
-  readonly [F in keyof Model]?: RangeBound<SkOperand<Model[F]>> | undefined
+  readonly [F in keyof Model]?:
+    | RangeBound<SkOperand<Model[F]>>
+    | { readonly in: ReadonlyArray<Model[F]> }
+    | undefined
 }
 
 /**

@@ -1,10 +1,13 @@
 /**
  * `Aggregate.list`'s `within` is typed from the root model and the list config (#305 design §4.6):
  * each key a list sort key composite, each bound one an entity's composite `.within()` takes, and
- * nothing for an aggregate without a list. Older option values and type arities keep compiling.
+ * nothing for an aggregate without a list; a Z-order list's `prefix` and `zorder` entries typed on
+ * both makes, and its `within` and `zorder` options. Older option values and type arities keep
+ * compiling.
  * Compile-time only.
  */
 
+import * as PureAggregate from "@effect-dynamodb/schema/Aggregate.js"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { DateTime, Effect, Schema } from "effect"
 import { describe, expectTypeOf, it } from "vitest"
@@ -55,7 +58,171 @@ const Unlisted = Aggregate.make(Sale, {
   edges: {},
 })
 
+const Orders = Aggregate.make(Sale, {
+  table: MainTable,
+  schema,
+  pk: { field: "pk", composite: ["id"] },
+  collection: { name: "orders" },
+  list: {
+    index: "gsi2",
+    name: "ordersearch",
+    pk: { field: "gsi2pk", composite: [] },
+    sk: {
+      field: "gsi2sk",
+      prefix: ["region"],
+      zorder: ["status", { field: "placedAt", from: "2026-01-01", unit: "days", bits: 9 }],
+    },
+  },
+  root: { entityType: "OrderRoot" },
+  edges: {},
+})
+
 const date = DateTime.makeUnsafe("2026-03-01T00:00:00.000Z")
+
+describe("a Z-order list's declaration (both makes)", () => {
+  it("takes a prefix and dimensions named from the root model", () => {
+    PureAggregate.make(Sale, {
+      table: MainTable,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { index: "lsi1", name: "orders", sk: { field: "lsi1sk", composite: [] } },
+      list: {
+        index: "gsi2",
+        name: "ordersearch",
+        pk: { field: "gsi2pk", composite: [] },
+        sk: { field: "gsi2sk", prefix: ["region"], zorder: ["status"] },
+      },
+      root: { entityType: "OrderRoot" },
+      edges: {},
+    })
+  })
+
+  it("refuses a typo in each position, on the operational make", () => {
+    Aggregate.make(Sale, {
+      table: MainTable,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { name: "o1" },
+      list: {
+        index: "gsi2",
+        name: "o1",
+        pk: { field: "gsi2pk", composite: [] },
+        // @ts-expect-error a prefix composite typo
+        sk: { field: "gsi2sk", prefix: ["regoin"], zorder: ["status"] },
+      },
+      root: { entityType: "O1" },
+      edges: {},
+    })
+    Aggregate.make(Sale, {
+      table: MainTable,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { name: "o2" },
+      list: {
+        index: "gsi2",
+        name: "o2",
+        pk: { field: "gsi2pk", composite: [] },
+        // @ts-expect-error a dimension field typo
+        sk: { field: "gsi2sk", zorder: [{ field: "statuss" }] },
+      },
+      root: { entityType: "O2" },
+      edges: {},
+    })
+    Aggregate.make(Sale, {
+      table: MainTable,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { name: "o3" },
+      list: {
+        index: "gsi2",
+        name: "o3",
+        pk: { field: "gsi2pk", composite: [] },
+        sk: {
+          field: "gsi2sk",
+          // @ts-expect-error a misspelled date option
+          zorder: [{ field: "placedAt", from: "2026-01-01", unit: "days", bitz: 9 }],
+        },
+      },
+      root: { entityType: "O3" },
+      edges: {},
+    })
+    Aggregate.make(Sale, {
+      table: MainTable,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { name: "o4" },
+      list: {
+        index: "gsi2",
+        name: "o4",
+        pk: { field: "gsi2pk", composite: [] },
+        // @ts-expect-error a number's options on a date
+        sk: { field: "gsi2sk", zorder: [{ field: "placedAt", min: 0, max: 10 }] },
+      },
+      root: { entityType: "O4" },
+      edges: {},
+    })
+  })
+
+  it("refuses a typo in each position, on the pure make", () => {
+    PureAggregate.make(Sale, {
+      table: MainTable,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { index: "lsi1", name: "p1", sk: { field: "lsi1sk", composite: [] } },
+      list: {
+        index: "gsi2",
+        name: "p1",
+        pk: { field: "gsi2pk", composite: [] },
+        // @ts-expect-error a prefix composite typo
+        sk: { field: "gsi2sk", prefix: ["regoin"], zorder: ["status"] },
+      },
+      root: { entityType: "P1" },
+      edges: {},
+    })
+    PureAggregate.make(Sale, {
+      table: MainTable,
+      schema,
+      pk: { field: "pk", composite: ["id"] },
+      collection: { index: "lsi1", name: "p2", sk: { field: "lsi1sk", composite: [] } },
+      list: {
+        index: "gsi2",
+        name: "p2",
+        pk: { field: "gsi2pk", composite: [] },
+        sk: {
+          field: "gsi2sk",
+          // @ts-expect-error a misspelled date option
+          zorder: [{ field: "placedAt", from: "2026-01-01", unit: "days", bitz: 9 }],
+        },
+      },
+      root: { entityType: "P2" },
+      edges: {},
+    })
+  })
+})
+
+describe("ListOptions.within on a Z-order list", () => {
+  it("takes a bound per dimension and a value per prefix composite", () => {
+    Orders.list(undefined, { within: { status: { in: ["new"] }, region: "eu" } })
+    Orders.list(undefined, { within: { placedAt: { gte: date }, status: undefined } })
+    Orders.list(undefined, { within: { status: { eq: "paid" } }, zorder: { strategy: "jump" } })
+    Orders.explainList(undefined, { zorder: { maxRanges: 8 } })
+  })
+
+  it("refuses what an entity's Z-order .within() refuses", () => {
+    // @ts-expect-error a typo
+    Orders.list(undefined, { within: { statsu: { eq: "new" } } })
+    // @ts-expect-error `in` on a date dimension
+    Orders.list(undefined, { within: { placedAt: { in: [date] } } })
+    // @ts-expect-error a range on a prefix composite
+    Orders.list(undefined, { within: { region: { gte: "a" } } })
+    // @ts-expect-error a member the dimension doesn't have
+    Orders.list(undefined, { within: { status: { eq: "lost" } } })
+    // @ts-expect-error a model field the list's sort key doesn't hold
+    Orders.list(undefined, { within: { city: { eq: "x" } } })
+    // @ts-expect-error not a strategy
+    Orders.list(undefined, { zorder: { strategy: "fast" } })
+  })
+})
 
 describe("ListOptions.within", () => {
   it("takes a bound for each list sort key composite", () => {

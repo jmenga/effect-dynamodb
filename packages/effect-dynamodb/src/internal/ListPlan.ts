@@ -45,8 +45,9 @@ export const listRefusal = (aggregateName: string, cause: unknown): ValidationEr
 
 /**
  * What a list call refuses before anything else (§4.1, C2 to C4), in that order: a `maxSkips` that
- * isn't a probe budget, `zorder` options that are invalid or given on a list that isn't Z-order
- * (`EDD-9095`), a plan on a sharded list (`EDD-9104`), `within` that isn't an object of bounds,
+ * isn't a probe budget or invalid `zorder` options (`EDD-9095`), `zorder` on a sharded list
+ * (`EDD-9104`, §7.6) or on another list that isn't Z-order (`EDD-9095`), a plan on a sharded list
+ * (`EDD-9104`), `within` that isn't an object of bounds,
  * `prefix: true` with it or on a Z-order list (`EDD-9093`). Then the route (R1 to R3): the plain
  * read when `within` has no defined key and, on a Z-order list, the key gives no sort key value;
  * otherwise the plan, with the `within` keys that are defined.
@@ -89,6 +90,13 @@ export const listRoute = (
     } catch (error) {
       return refused(
         `${(error as Error).message.replace("[EDD-9095] ", `[EDD-9095] Aggregate "${aggregateName}" list: `)} Nothing was sent.`,
+      )
+    }
+    if (list.cardinality !== undefined && list.cardinality > 0) {
+      return refused(
+        `[EDD-9104] Aggregate "${aggregateName}" has a sharded list (list.cardinality = ` +
+          `${list.cardinality}): zorder plans one partition's reads, and a sharded list is read ` +
+          "partition by partition with no order across them. Nothing was sent.",
       )
     }
     if (!zorderList) {

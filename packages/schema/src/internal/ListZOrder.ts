@@ -58,7 +58,7 @@ const naming = <A>(owner: string, f: () => A): A => {
     return f()
   } catch (error) {
     const coded = error instanceof Error ? /^\[(EDD-\d{4})\] ([\s\S]*)$/.exec(error.message) : null
-    if (coded === null) throw error
+    if (coded === null || coded[2]!.startsWith(owner)) throw error
     throw new Error(`[${coded[1]}] ${owner}: ${coded[2]}`)
   }
 }
@@ -147,7 +147,8 @@ export const bindListIndex = (
     // A stamp the model doesn't declare: a date in the encoding the aggregate stamps it in.
     return { schema: Schema.DateTimeUtc, encoding: stampEncoding(field) ?? undefined }
   }
-  const sk = bindZOrderHalf(aggregate, list.index, list.sk, fieldOf, owner)
+  const half = list.sk
+  const sk = naming(owner, () => bindZOrderHalf(aggregate, list.index, half, fieldOf, owner))
   return {
     index: list.index,
     type: "isolated",

@@ -14,18 +14,38 @@ declare const __dirname: string
 const src = ts.sys.resolvePath(`${__dirname}/../../effect-dynamodb/src`)
 const probeFile = `${src}/__aggregate_list_completions__.ts`
 
-const source = (cursor: "composite" | "within") => `
+type Cursor = "composite" | "within" | "prefix" | "dimension" | "option" | "zwithin"
+
+/** The list's sort key half, with the cursor where it's asked. */
+const sortKey = (cursor: Cursor): string => {
+  switch (cursor) {
+    case "composite":
+      return '{ field: "gsi1sk", composite: ["/*|*/"] }'
+    case "within":
+      return '{ field: "gsi1sk", composite: ["region", "placedAt"] }'
+    case "prefix":
+      return '{ field: "gsi1sk", prefix: ["/*|*/"], zorder: ["status"] }'
+    case "dimension":
+      return '{ field: "gsi1sk", zorder: [{ field: "/*|*/" }] }'
+    case "option":
+      return '{ field: "gsi1sk", zorder: [{ field: "placedAt", /*|*/ }] }'
+    case "zwithin":
+      return '{ field: "gsi1sk", prefix: ["region"], zorder: ["status", { field: "placedAt", from: "2026-01-01", unit: "days", bits: 9 }] }'
+  }
+}
+
+const source = (cursor: Cursor, make: "operational" | "pure") => `
 import { Schema } from "effect"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
-import * as Aggregate from "./Aggregate.js"
+import * as Aggregate from ${make === "pure" ? '"@effect-dynamodb/schema/Aggregate.js"' : '"./Aggregate.js"'}
 import * as Entity from "./Entity.js"
 import * as Table from "./Table.js"
 
 class Sale extends Schema.Class<Sale>("Sale")({
   id: Schema.String,
   region: Schema.String,
-  status: Schema.String,
-  placedAt: Schema.String,
+  status: Schema.Literals(["new", "paid"]),
+  placedAt: Schema.DateTimeUtc,
 }) {}
 class Anchor extends Schema.Class<Anchor>("Anchor")({ anchorId: Schema.String }) {}
 
@@ -41,22 +61,25 @@ const Sales = Aggregate.make(Sale, {
   table: MainTable,
   schema,
   pk: { field: "pk", composite: ["id"] },
-  collection: { name: "sales" },
+  collection: ${make === "pure" ? '{ index: "lsi1", name: "sales", sk: { field: "lsi1sk", composite: [] } }' : '{ name: "sales" }'},
   list: {
     index: "gsi1",
     name: "salesearch",
     pk: { field: "gsi1pk", composite: [] },
-    sk: { field: "gsi1sk", composite: [${cursor === "composite" ? '"/*|*/"' : '"region", "placedAt"'}] },
+    sk: ${sortKey(cursor)},
   },
   root: { entityType: "SaleRoot" },
   edges: {},
 })
 
-${cursor === "within" ? "Sales.list(undefined, { within: { /*|*/ } })" : ""}
+${cursor === "within" || cursor === "zwithin" ? "Sales.list(undefined, { within: { /*|*/ } })" : ""}
 `
 
-const completionsAt = (cursor: "composite" | "within"): ReadonlyArray<string> => {
-  const text = source(cursor)
+const completionsAt = (
+  cursor: Cursor,
+  make: "operational" | "pure" = "operational",
+): ReadonlyArray<string> => {
+  const text = source(cursor, make)
   // In `composite`, the marker sits inside the quotes of a string literal.
   const position = text.indexOf("/*|*/")
   const options: ts.CompilerOptions = {
@@ -91,6 +114,36 @@ const completionsAt = (cursor: "composite" | "within"): ReadonlyArray<string> =>
 }
 
 describe("aggregate list completions (#305)", () => {
+  for (const make of ["operational", "pure"] as const) {
+    it(`${make}: list.sk.prefix completes the root model's fields`, { timeout: 120_000 }, () => {
+      expect(completionsAt("prefix", make)).toEqual(["id", "placedAt", "region", "status"])
+    })
+
+    it(
+      `${make}: a dimension's field completes the root model's fields`,
+      { timeout: 120_000 },
+      () => {
+        expect(completionsAt("dimension", make)).toEqual(["id", "placedAt", "region", "status"])
+      },
+    )
+
+    it(`${make}: a date dimension's entry completes its options`, { timeout: 120_000 }, () => {
+      expect(completionsAt("option", make)).toEqual(["bits", "from", "unit"])
+    })
+
+    it(`${make}: list.sk.composite completes the root model's fields`, { timeout: 120_000 }, () => {
+      expect(completionsAt("composite", make)).toEqual(["id", "placedAt", "region", "status"])
+    })
+  }
+
+  it(
+    "within on a Z-order list completes its prefix composites and dimensions",
+    { timeout: 120_000 },
+    () => {
+      expect(completionsAt("zwithin")).toEqual(["placedAt", "region", "status"])
+    },
+  )
+
   it("list.sk.composite completes the root model's fields", { timeout: 120_000 }, () => {
     expect(completionsAt("composite")).toEqual(["id", "placedAt", "region", "status"])
   })

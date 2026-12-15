@@ -723,6 +723,10 @@ const compareNumeric = (a: unknown, b: unknown): number => {
   return x < y ? -1 : x > y ? 1 : 0
 }
 
+/** A key form's order: text by UTF-8 bytes, anything else as {@link compareNumeric}. */
+const compareKeyForm = (a: unknown, b: unknown): number =>
+  typeof a === "string" && typeof b === "string" ? compareUtf8(a, b) : compareNumeric(a, b)
+
 /** Does `value` lie between the ends, as `compare` orders them? */
 const withinEnds = (
   value: unknown,
@@ -1110,7 +1114,8 @@ export const zorderWithinPlan = (
           accepts: (row) => {
             const value = stored.read(row)
             if (value === undefined) return false
-            if (!isDate) return withinEnds(value, lower, upper, compareNumeric)
+            // Text in UTF-8 byte order, as DynamoDB and the key compare it; numbers numerically.
+            if (!isDate) return withinEnds(value, lower, upper, compareKeyForm)
             const ms = ZOrderCurve.epochMsOf(storage, value)
             return Number.isFinite(ms) && withinEnds(ms, lower, upper, compareNumeric)
           },
