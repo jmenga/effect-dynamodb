@@ -418,6 +418,10 @@ DynamoDB types a key attribute table-wide and can't change a GSI's key types in 
 2. Take the new GSI's spec and its `AttributeDefinitions` (with `AttributeType: "B"`) from `Table.definition(table)`, and pass them to `db.tables.<name>.update({ AttributeDefinitions, GlobalSecondaryIndexUpdates: [{ Create: … }] })`.
 3. Rewrite existing items: a `put`, or an `update` carrying every prefix composite and dimension, composes the new key. Until then an item is absent from the new index.
 
+## Z-order on an aggregate's list
+
+An aggregate's `list` can declare its sort key the same way, `sk: { field, prefix?, zorder }` named from the root model, and `list` then takes the same bounds in its `within` option, with `zorder` choosing the strategy. Every write of the root composes the key. See [Range bounds and Z-order lists](/effect-dynamodb/guides/aggregates/#range-bounds-and-z-order-lists) in the aggregates guide.
+
 ## What's Next?
 
 - [Queries](/effect-dynamodb/guides/queries/) -- Request sizing, `.within()` on composite indexes, `explain()` and `onRequest()`

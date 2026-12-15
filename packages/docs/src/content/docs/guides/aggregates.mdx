@@ -1015,6 +1015,190 @@ The key condition takes the list sort key values in order, up to the first compo
 With `list.cardinality`, the list index is spread across _n_ partitions and `list` fans out across all of them. `limit` bounds the merged result, but there is no resumable position across shards — `cursor` is always `None`, and passing one fails with a `ValidationError` (`EDD-9051`) rather than being silently ignored.
 :::
 
+#### Range bounds and Z-order lists
+
+A key value matches a list sort key composite whole. `within` bounds the composites the key doesn't give, any of them, with the bounds an entity accessor's `.within()` takes: `{ eq }`, `{ between: [low, high] }`, `{ gt | gte }` and / or `{ lt | lte }`. Here the issue's orders list, keyed by region, channel, status and the time each was placed:
+
+```typescript region="list-ranges-model" example="guide-aggregate-list-ranges.ts"
+class Order extends Schema.Class<Order>("Order")({
+  orderId: Schema.String,
+  tenant: Schema.String,
+  region: Schema.String,
+  channel: Schema.Literals(["web", "store"]),
+  status: Schema.Literals(["new", "paid", "shipped", "void"]),
+  total: Schema.Number,
+  placedAt: Schema.DateTimeUtc,
+}) {}
+
+const Orders = Aggregate.make(Order, {
+  table: MainTable,
+  schema: AppSchema,
+  pk: { field: "pk", composite: ["orderId"] },
+  collection: { name: "order" },
+  root: { entityType: "Order" },
+  edges: {},
+  list: {
+    index: "gsi1",
+    name: "orders",
+    pk: { field: "gsi1pk", composite: ["tenant"] },
+    sk: { field: "gsi1sk", composite: ["region", "channel", "status", "placedAt"] },
+  },
+})
+```
+
+When every composite before the bounded one is given, the call reads one key condition, exactly the range asked for:
+
+```typescript region="list-within-key" example="guide-aggregate-list-ranges.ts"
+// Every composite before placedAt is given: one BETWEEN on the list key.
+const paidOnline = yield* db.aggregates.Orders.list(
+  { tenant: "t1", region: "eu", channel: "web", status: "paid" },
+  { within: { placedAt: { between: [march5, march20] } } },
+)
+```
+
+When composites before the bound are left out, the call **skip-scans** them: a `Limit: 1` probe finds each distinct value (here each channel and status), then reads only that value's range. A probe reads one root row, so it costs what reading that row costs; `maxSkips` (default 32) caps how many a call sends, after which the rest is read once and checked per row. `maxSkips: 0` never skips. Bound where you'd otherwise read and discard many roots; filter (`filter`) where the composites left out have many distinct values each holding few roots.
+
+```typescript region="list-within-skip" example="guide-aggregate-list-ranges.ts"
+// channel and status are left out: one probe finds each (channel, status) pair, then only
+// that pair's date range is read.
+const euSince = yield* db.aggregates.Orders.list(
+  { tenant: "t1", region: "eu" },
+  { within: { placedAt: { gte: march20 } } },
+)
+
+// Nothing given but the partition: region, channel and status are probed.
+const allSince = yield* db.aggregates.Orders.list(
+  { tenant: "t1" },
+  { within: { placedAt: { gte: march20 } } },
+)
+
+// maxSkips caps the probes; past it, the rest is read once and checked per row.
+const filtered = yield* db.aggregates.Orders.list(
+  { tenant: "t1" },
+  { within: { placedAt: { gte: march20 } }, maxSkips: 0 },
+)
+```
+
+A key value after a composite left out sits after a gap. With `within`, it's folded into the plan as `{ eq }` and read through the key, not compared after the read as a gap value otherwise is:
+
+```typescript region="list-within-gap" example="guide-aggregate-list-ranges.ts"
+// channel isn't given, so status sits after a gap: with within, it's folded into the plan as
+// { eq: "shipped" } and read through the key, not filtered after it.
+const shipped = yield* db.aggregates.Orders.list(
+  { tenant: "t1", region: "us", status: "shipped" },
+  { within: { placedAt: { lt: march20 } } },
+)
+```
+
+A bound compares as the key does: in key-text order, so under the default `lowercase` casing case-insensitively; a date by its key text; a number numerically only with `escapeKeys: true`. A `within` key the key also gives, a name that isn't a sort key composite, a bound of the wrong kind, or `prefix: true` alongside `within` or on a Z-order list, fails with a `ValidationError` (`EDD-9093`, `operation: "list"`), nothing sent. Roots come back in list key order (skip-scan: one value's range after another), each assembled from its partition as `list` always does, and `limit`, `filter`, `filterBy` and `reverse` work as without `within`. A call with no defined bound reads exactly as it did before.
+
+**Z-order lists.** When the bounds don't follow one order (a total range, some statuses and a date, in any combination), declare the list's sort key as a Z-order key, as an [entity's Z-order index](/guides/zorder/) declares one: `prefix` composites matched exactly, in front of an address interleaving the `zorder` dimensions. The names are typed from the root model, and each dimension's options from its field's type.
+
+```typescript region="list-zorder-config" example="guide-aggregate-list-ranges.ts"
+const OrderSearch = Aggregate.make(Order, {
+  table: MainTable,
+  schema: AppSchema,
+  pk: { field: "pk", composite: ["orderId"] },
+  collection: { name: "ordersearch" },
+  root: { entityType: "OrderSearch" },
+  edges: {},
+  list: {
+    index: "gsi2",
+    name: "ordersearch",
+    pk: { field: "gsi2pk", composite: ["tenant"] },
+    sk: {
+      field: "gsi2sk", // a binary (B) attribute
+      prefix: ["region"], // exact-match, in front of the address
+      zorder: [
+        "status", // 4 members: 2 bits
+        { field: "total", min: 0, max: 1_000, step: 10 }, // 7 bits
+        { field: "placedAt", from: "2026-03-01", unit: "days", bits: 5 }, // 5 bits
+      ],
+    },
+  },
+})
+```
+
+The list sort key is then a binary (`B`) attribute, composed by every write of the root (`create`, and an `update` that rewrites the root). A key value on a Z-order list is exact: a prefix composite's pin, or a dimension's `{ eq }`. `within` bounds the dimensions, `in` on a literals dimension, and pins prefix composites the key doesn't give; a prefix composite left out is skip-scanned. A call with no sort key value and no bound reads the whole list partition, as before.
+
+```typescript region="list-zorder-query" example="guide-aggregate-list-ranges.ts"
+// Any dimension can be bounded, in any combination: no order to respect.
+const box = yield* db.aggregates.OrderSearch.list(
+  { tenant: "t1", region: "eu" },
+  {
+    within: {
+      status: { in: ["paid", "shipped"] },
+      total: { between: [100, 600] },
+      placedAt: { gte: march10 },
+    },
+  },
+)
+
+// A key value on a Z-order list is exact: the region pins the prefix, the status is { eq }.
+const voided = yield* db.aggregates.OrderSearch.list({ tenant: "t1", status: "void" })
+```
+
+`zorder` chooses how the box is read, with the options an entity's `.zorder()` takes (`strategy`: `"auto"`, `"naive"`, `"jump"`, `"precise"`; `maxRanges`, `pageSize`, `concurrency`); it isn't offered on a composite list. Results come in address order: prefix first, then the interleaved dimensions, not by any one of them, and roots at one address in DynamoDB's order. A number or date outside a dimension's range is placed at its edge level and still matched exactly; a value a literals or listed-string dimension doesn't list fails `create` (or an `update` that rewrites the root) with a `ValidationError` (`EDD-9092`), nothing written, and so does a bound naming one.
+
+A call with `within`, or a Z-order list call with a sort key value, pages with its own cursor, which names the search: it resumes only the same key and bounds, in the same direction (`zorder` options, `limit` and `filter` may change between pages). Any other cursor, a plain list's included, fails with a `ValidationError` (`EDD-9094`), nothing sent.
+
+```typescript region="list-zorder-cursor" example="guide-aggregate-list-ranges.ts"
+// A planned call pages with its own cursor, which resumes only the same search.
+const pages: Array<ReadonlyArray<string>> = []
+let cursor: string | undefined
+do {
+  const page = yield* db.aggregates.OrderSearch.list(
+    { tenant: "t1" },
+    {
+      within: { total: { lt: 300 } },
+      limit: 4,
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+  )
+  pages.push(page.data.map((o) => o.orderId))
+  cursor = Option.getOrUndefined(page.cursor)
+} while (cursor !== undefined)
+```
+
+`explainList` returns the plan a call would run (`QueryExplain`, as an entity query's `.explain()`), with nothing sent, and `onRequest` is called after each request the call sends to the list index, probes included; assembly's partition reads aren't reported. Neither changes what's sent.
+
+```typescript region="list-explain" example="guide-aggregate-list-ranges.ts"
+// The plan a call would run, with nothing sent.
+const plan = yield* db.aggregates.OrderSearch.explainList(
+  { tenant: "t1", region: "eu" },
+  { within: { total: { gte: 500 } }, zorder: { strategy: "precise" } },
+)
+// plan.plan → "precise"; plan.keyConditions → one entry per range read
+```
+
+```typescript region="list-on-request" example="guide-aggregate-list-ranges.ts"
+// Each request the call sends to the list index, probes included: not assembly's reads.
+const events: Array<Query.QueryRequestEvent> = []
+yield* db.aggregates.Orders.list(
+  { tenant: "t1" },
+  {
+    within: { placedAt: { gte: march20 } },
+    onRequest: (event) => Effect.sync(() => events.push(event)),
+  },
+)
+const probes = events.filter((event) => event.kind === "probe").length
+```
+
+The list index is eventually consistent: a root whose values change between pages can be missed or returned twice, and the aggregate assembled from its partition can be newer than the root row the bounds matched. With `escapeKeys` off, range bounds on text composites have the entities' accepted limitations: key order isn't value order below `#`, and numbers sort as text. A skip-scan over a text composite whose values can hold `#` reads the filter plan instead. With `escapeKeys: true` every bound is exact.
+
+:::caution[Sharded lists can't be bounded]
+A list with `cardinality` is read partition by partition with no order across them, so `within` with a defined bound, or `zorder`, fails with a `ValidationError` (`EDD-9104`), nothing sent. A Z-order list can't be sharded: `cardinality` beside `zorder` fails `Aggregate.make` (`EDD-9086`).
+:::
+
+**Adopting a Z-order list**, or any new list shape, is a maintenance-window migration: every root `Put` writes one shape's attributes, so old and new code can't run side by side.
+
+1. Add a new GSI on **new** attributes for both halves (the sort key `B`), and wait until it's `ACTIVE`.
+2. Stop every writer of the aggregate running the old definition, and the list's readers.
+3. Deploy the new definition, the list on the new index and attributes.
+4. Run `db.tables.<Table>.rekey()` to completion, following every resume token. It writes each root's list key where it's missing or differs (`indexKeysRewritten`). A root whose values a dimension can't place is a conflict (`uncomposable`), left as it is: fix its values or the declaration and run again. A list key a root holds that its values no longer compose is left and counted (`listKeysLeft`), never removed. Check `guardGaps` too.
+5. A second `rekey({ dryRun: true })` reports nothing to rewrite and no conflicts.
+6. Enable the list's readers, and retire the old GSI once nothing uses it.
+
 #### An optional composite with no value
 
 A composite of an aggregate's keys can be optional. What happens without a value depends on the key:

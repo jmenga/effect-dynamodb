@@ -125,6 +125,19 @@ A key can hold composites earlier releases each composed their own way: 1.39.0 o
 
 The unique-constraint sentinel that `restore` wrote under `[object object]` names the key the item left, so `rekey` leaves it and counts it as `skipped.unrecognizedKey`, on every run. The value stays reserved: 1.39.0's soft delete didn't release the sentinel `put` wrote, which names the item's key as `put` wrote it. With `escapeKeys` off that's where the item moves, and with it turned on, that sentinel moves with the item. No write composes `[object object]` for such a value since 1.41.0 (`EDD-9162`), so the leftover sentinel holds nothing back.
 
+## Adopting a Z-order list on an aggregate
+
+A Z-order list, or any change to an aggregate's list shape, needs a maintenance window: every root write stores one shape's list attributes, so old and new code can't run side by side.
+
+1. Add a GSI on **new** attributes for both halves of the list key (the sort key a binary `B` attribute) and wait until it's `ACTIVE`.
+2. Stop every writer of the aggregate running the old definition, and the list's readers.
+3. Deploy the new definition, its list on the new index and attributes.
+4. Run `db.tables.<Table>.rekey()` to completion, following every resume token. Each root whose list key is missing or differs is rewritten (`indexKeysRewritten`), its bytes compared exactly. A root whose values the declaration can't place is the conflict `uncomposable`, left as it is: fix the values or the declaration and run again. A list key a root holds that its values no longer compose is counted in `listKeysLeft` and left, never removed. Check `guardGaps` as well.
+5. Run `rekey({ dryRun: true })`: it reports nothing to rewrite and no conflicts.
+6. Enable the readers, and retire the old GSI once nothing uses it.
+
+A list call with no `within` on a list declared as before sends exactly the requests it did.
+
 ## Offloaded storage needs `escapeKeys` (1.43)
 
 [Offloaded storage](/effect-dynamodb/guides/blob-offload/) is new in 1.43.0 and needs `escapeKeys: true`. A member with an offloaded field on any other setting is refused where it is bound (`EDD-9146`). A table that isn't escaped yet turns the setting on as the next section describes, and declares its offloaded fields after `rekey` has finished.

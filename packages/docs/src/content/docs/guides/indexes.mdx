@@ -272,6 +272,7 @@ These are the default behaviour in 1.x, and the same as up to 1.36. The library 
 - **A `#` in a value can imitate a segment.** `a#b` + `c` and `a` + `b#c` compose one key, and a pin on `new` also returns `new#2`.
 - **A pin on a sort key composite that isn't the last** — on an accessor, `.where(eq)` or an `eq` in `.within()` — is `begins_with(…#city_new#)`. A row an update [truncated at that composite](/effect-dynamodb/guides/index-policy/) isn't returned.
 - **Skip-scan over free-form strings can hide rows.** A `.within()` that skips a composite probes for each distinct value, and a value holding a character below `#` can sort out of the probe's way: `on#zone` hides behind `on`. A probe that lands on a key it can't parse stops, and the rest of the range is read once with every bound checked per row.
+- **An aggregate's `list` has the same limitations.** A `within` range bound on a text composite compares in key-text order, numbers sort as text, a pin or `{ eq }` bound can be imitated by a `#`, and a skip-scan over a text composite whose values can hold `#` reads the filter plan instead (one read of the range, every bound checked per row). A value after a gap folded into `within` is checked exactly. A Z-order list's prefix segments are cased but not escaped.
 - **A cursor or row from `escapeKeys: true` isn't found,** nor is one 1.37.0 or 1.38.0 wrote with text that differs: see [Upgrading](/effect-dynamodb/guides/upgrading/#from-1370-or-1380).
 
 ### Casing Resolution

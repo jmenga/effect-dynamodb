@@ -1,0 +1,11 @@
+---
+"effect-dynamodb": minor
+"@effect-dynamodb/schema": minor
+"@effect-dynamodb/geo": minor
+"@effect-dynamodb/workflow": minor
+"@effect-dynamodb/language-service": minor
+---
+
+An aggregate's `list` can bound its sort key and read a Z-order list (#305). `list(key, { within })` bounds any list sort key composite as an entity accessor's `.within()` does: one key condition when the composites before the bound are given, a skip-scan when they aren't (`maxSkips` caps the probes), and a key value after a gap is read through the key. `list.sk: { field, prefix?, zorder }` declares the list's sort key as a Z-order key, typed from the root model on both `Aggregate.make`s, composed on every root write; `within` then bounds any combination of its dimensions (`in` for literals) and `zorder` picks the strategy. `explainList(key, options)` returns the plan without sending anything, and `onRequest` reports each request sent to the list index, probes included. A bounded call pages with a cursor that resumes only the same search (`EDD-9094` otherwise); on a sharded list `within` and `zorder` are refused (`EDD-9104`). A list call without `within` on a list declared as before sends the same requests and cursors as 1.50.1.
+
+Adopting a Z-order list is a new index on new attributes, deployed in a maintenance window, then `rekey`: it writes each root's list key where it's missing or differs, counts a list attribute a root's values no longer compose in `listKeysLeft` without removing it, and reports a root a dimension can't place as an `uncomposable` conflict. See the aggregates and upgrading guides.
