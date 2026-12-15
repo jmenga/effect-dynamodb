@@ -164,7 +164,6 @@ import type {
 } from "@effect-dynamodb/schema/internal/EntityTypes.js"
 import { given, ownValue, setOwn } from "@effect-dynamodb/schema/internal/OwnNames.js"
 import { getSchemaFields } from "@effect-dynamodb/schema/internal/SchemaAccessors.js"
-import * as ZOrderCurve from "@effect-dynamodb/schema/internal/ZOrderCurve.js"
 import type { IndexDefinition } from "@effect-dynamodb/schema/KeyComposer.js"
 import * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
 import * as ShardLayouts from "@effect-dynamodb/schema/ShardLayouts.js"
@@ -175,7 +174,6 @@ import type {
 import {
   Config,
   Context,
-  DateTime,
   Duration,
   Effect,
   Layer,
@@ -223,7 +221,7 @@ import {
   sdkCredentials,
 } from "./internal/ClientOptions.js"
 import { redactCredentialRefusal } from "./internal/CredentialRefusal.js"
-import { createConditionOps, type Expr, ExprTag, type StoredFormAt } from "./internal/Expr.js"
+import { createConditionOps, type Expr, type StoredFormAt } from "./internal/Expr.js"
 import type { Modes } from "./internal/OffloadRead.js"
 import type { StateOf } from "./internal/OffloadTypes.js"
 import {
@@ -249,7 +247,6 @@ import {
   remoteOutboxesOf,
   sharedOutboxKeySpace,
 } from "./internal/ProjectionEngine.js"
-import { canonicalJson, zorderPlanner } from "./internal/RangePlanner.js"
 import * as Rekey from "./internal/Rekey.js"
 import { hideReturnedItems } from "./internal/ReturnedItem.js"
 import * as WithinPlan from "./internal/WithinPlan.js"
@@ -269,7 +266,7 @@ import { mergeVectorIndexes, definition as tableDefinition, toVectorIndexSpec } 
  * cased and escaped (`KeyComposer.keyValueText`), so it sorts as the
  * cased value does.
  */
-const valueText = WithinPlan.valueText
+const _valueText = WithinPlan.valueText
 
 /** A sort key composite's segment as key composition writes it: `<name>_<value>`, cased. */
 export const compositeSegment = WithinPlan.compositeSegment
@@ -320,10 +317,6 @@ export const composeRangeUnder = (
 // ---------------------------------------------------------------------------
 // `.within()` on composite sort keys (#171, design §7)
 // ---------------------------------------------------------------------------
-
-const BOUND_OPERATORS = WithinPlan.BOUND_OPERATORS
-type FieldCheck = WithinPlan.FieldCheck
-const combineRowChecks = WithinPlan.combineRowChecks
 
 /**
  * How a row check reads a composite's key form from a raw row (§11): its
@@ -480,138 +473,13 @@ const planCompositeWithin = <A, E, O extends OffloadState>(args: {
   return planned === undefined ? args.query : Query.plan(args.query, planned)
 }
 
-/** What a Z-order dimension bound may name: a composite's operators, and `in` (literals). */
-const DIMENSION_OPERATORS: ReadonlySet<string> = new Set([...BOUND_OPERATORS, "in"])
-
-/** The most operands DynamoDB's `IN` takes. */
-const MAX_IN_OPERANDS = 100
-
-/** How many Z-order range plans an accessor keeps (§5.4). */
-const ZORDER_PLAN_CACHE = 64
-
-/** The capped range plan of a box (§5.4), as an accessor caches it. */
-type ZOrderPlans = (
-  box: ZOrderCurve.Box,
-  maxRanges: number,
-  refineFactor: number,
-) => ReturnType<typeof ZOrderCurve.plan>
-
 /**
- * An accessor's LRU of Z-order range plans. A plan is a pure function of the
- * layout (the accessor's), the box and the cap, so a miss only recomputes —
- * no cursor depends on what is cached.
- */
-const makeZOrderPlans = (layout: ZOrderCurve.Layout): ZOrderPlans => {
-  const cache = new Map<string, ReturnType<typeof ZOrderCurve.plan>>()
-  return (box, maxRanges, refineFactor) => {
-    const key = canonicalJson({ box, maxRanges, refineFactor })
-    const hit = cache.get(key)
-    if (hit !== undefined) {
-      cache.delete(key)
-      cache.set(key, hit)
-      return hit
-    }
-    const planned = ZOrderCurve.plan(layout, box, maxRanges, refineFactor)
-    cache.set(key, planned)
-    if (cache.size > ZORDER_PLAN_CACHE) cache.delete(cache.keys().next().value!)
-    return planned
-  }
-}
-
-/** A plain object of bound operators (not a value: a `Date` and a `DateTime` are values). */
-const isBoundShape = (u: unknown): u is Record<string, unknown> =>
-  typeof u === "object" &&
-  u !== null &&
-  !Array.isArray(u) &&
-  !(u instanceof Date) &&
-  !DateTime.isDateTime(u)
-
-/** One end of a range bound; `strict` excludes the value itself. */
-interface BoundEnd {
-  readonly value: unknown
-  readonly strict: boolean
-}
-
-/** A {@link BoundEnd} in a numeric unit: epoch milliseconds or stored seconds. */
-interface NumericEnd extends BoundEnd {
-  readonly value: number
-}
-
-/** The ends of a range bound (`eq` as both, inclusive). */
-const boundEnds = (
-  bound: Record<string, unknown>,
-): { readonly lower: BoundEnd | undefined; readonly upper: BoundEnd | undefined } => {
-  if ("eq" in bound && bound.eq !== undefined) {
-    return { lower: { value: bound.eq, strict: false }, upper: { value: bound.eq, strict: false } }
-  }
-  const between = bound.between as readonly [unknown, unknown] | undefined
-  if (between !== undefined) {
-    return {
-      lower: { value: between[0], strict: false },
-      upper: { value: between[1], strict: false },
-    }
-  }
-  return {
-    lower:
-      bound.gt !== undefined
-        ? { value: bound.gt, strict: true }
-        : bound.gte !== undefined
-          ? { value: bound.gte, strict: false }
-          : undefined,
-    upper:
-      bound.lt !== undefined
-        ? { value: bound.lt, strict: true }
-        : bound.lte !== undefined
-          ? { value: bound.lte, strict: false }
-          : undefined,
-  }
-}
-
-/** Numbers and bigints in numeric order (`bigint` against `bigint` exactly). */
-const compareNumeric = (a: unknown, b: unknown): number => {
-  if (typeof a === "bigint" && typeof b === "bigint") return a < b ? -1 : a > b ? 1 : 0
-  const x = Number(a)
-  const y = Number(b)
-  return x < y ? -1 : x > y ? 1 : 0
-}
-
-/** Does `value` lie between the ends, as `compare` orders them? */
-const withinEnds = (
-  value: unknown,
-  lower: BoundEnd | undefined,
-  upper: BoundEnd | undefined,
-  compare: (a: unknown, b: unknown) => number,
-): boolean => {
-  if (lower !== undefined) {
-    const order = compare(value, lower.value)
-    if (Number.isNaN(order) || order < 0 || (order === 0 && lower.strict)) return false
-  }
-  if (upper !== undefined) {
-    const order = compare(value, upper.value)
-    if (Number.isNaN(order) || order > 0 || (order === 0 && upper.strict)) return false
-  }
-  return true
-}
-
-/**
- * Plan `.within(bounds)` on a Z-order accessor (design §3.3, §5, §7.5, §11):
- *
- * - each dimension bound is put into key form through the accessor's encoder
- *   and quantized into the box (an inverted bound is the empty box: nothing
- *   is sent);
- * - the given leading prefix composites are the key prefix `P`; from the first
- *   one left out, the prefix composites are a binary skip tuple, any given
- *   later one checked as each probed key is parsed;
- * - the exact bounds are a `FilterExpression` on the stored attributes where
- *   DynamoDB's comparison agrees with the dimension's order, and a row check
- *   where it doesn't (numbers stored as strings, zoned dates, a `literals`
- *   selection too large for `IN`) and for hashed prefix values (collisions).
- *
- * Throws `[EDD-9093]` for misuse from untyped code and `[EDD-9050]` for a value
- * that doesn't reach key form, at `.within()`, so every terminal (and `explain`)
- * has a valid box. A value no level holds throws `ZOrderValueError` (`[EDD-9092]`),
- * which `.within()` turns into the query's `ValidationError`. `{}` plans nothing:
- * the query is returned as it is.
+ * Plan `.within(bounds)` on a Z-order accessor (#171 design §3.3, §5, §7.5, §11), through the core
+ * an aggregate's Z-order list shares (#305, `WithinPlan.zorderWithinPlan`): each bound in the
+ * accessor's key form, the stored attributes read through `storedKeyForm`, filters named as the
+ * entity stores them, and 1.50.1's fingerprint. Throws `[EDD-9093]` for misuse from untyped code,
+ * `[EDD-9050]` for a value that doesn't reach key form, and `ZOrderValueError` (`[EDD-9092]`) for
+ * a value no level holds, at `.within()`. `{}` plans nothing: the query is returned as it is.
  */
 const planZOrderWithin = <A, E, O extends OffloadState>(args: {
   readonly entityLike: EntityLike
@@ -622,401 +490,67 @@ const planZOrderWithin = <A, E, O extends OffloadState>(args: {
   /** A bound's key form: the key form of the value `put` stores for it. */
   readonly domainKeyForm: CompositeKeyForm
   readonly pkValue: string
-  readonly plans: ZOrderPlans
+  readonly plans: WithinPlan.ZOrderPlans
   readonly query: Query.Query<A, E, O>
   readonly bounds: Record<string, unknown>
   readonly options: WithinOptions | undefined
 }): Query.Query<A, E, O> => {
   const { entityLike, accessor, indexDef, domainKeyForm } = args
-  const refuse = (why: string): never => {
-    throw new Error(
-      `[EDD-9093] .within() on index "${accessor}" of entity "${entityLike.entityType}": ${why}`,
-    )
-  }
   if (!KeyComposer.isZOrderHalf(indexDef.sk) || indexDef.sk.zorderHalf.layout === undefined) {
     throw new Error("[internal] A Z-order .within() reached a sort key that isn't bound.")
   }
-  const { prefix } = indexDef.sk.zorderHalf
-  const layout = indexDef.sk.zorderHalf.layout
-  if (!isBoundShape(args.bounds)) {
-    return refuse("pass an object of bounds keyed by dimension or prefix composite.")
-  }
-  const dimensions = layout.dimensions
-  const named = [...prefix.map((part) => part.field), ...dimensions.map((dim) => dim.field)]
   const fields = getSchemaFields(args.encoderSource)
-  /** `value` in the field's key form: `[EDD-9050]` from the encoder, `[EDD-9093]` for the wrong type. */
-  const keyForm = (field: string, value: unknown): unknown => {
-    const converted = domainKeyForm(field, value)
-    const schema = ownValue(fields, field)
-    const expected = schema === undefined ? undefined : keyFormValueKind(schema)
-    if (expected !== undefined && keyFormValueKindOf(converted) !== expected) {
-      return refuse(
-        `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), but ` +
-          `the field's key form is a ${expected}.`,
-      )
-    }
-    return converted
-  }
-
-  // -- validate and normalise (EDD-9093) --
-  const prefixValues = new Map<string, unknown>()
-  const bounded = new Map<
-    string,
-    { readonly raw: Record<string, unknown>; readonly keyForm: Record<string, unknown> }
-  >()
-  for (const [field, raw] of Object.entries(args.bounds)) {
-    if (raw === undefined) continue
-    const shape = isBoundShape(raw) ? raw : undefined
-    const operators =
-      shape === undefined ? [] : Object.keys(shape).filter((key) => shape[key] !== undefined)
-    if (prefix.some((part) => part.field === field)) {
-      if (operators.some((key) => DIMENSION_OPERATORS.has(key))) {
-        return refuse(
-          `"${field}" is a prefix composite: it takes one exact value, not a range bound.`,
-        )
-      }
-      prefixValues.set(field, keyForm(field, raw))
-      continue
-    }
-    const dimension = dimensions.find((dim) => dim.field === field)
-    if (dimension === undefined) {
-      return refuse(
-        indexDef.pk.composite.includes(field)
-          ? `"${field}" is a partition key composite: give it to the accessor.`
-          : `"${field}" is not a dimension or prefix composite of the index. Bound one of: ` +
-              `${named.join(", ")}.`,
-      )
-    }
-    const between = shape?.between
-    const members = shape?.in
-    const wellFormed =
-      shape !== undefined &&
-      operators.length > 0 &&
-      operators.every((key) => DIMENSION_OPERATORS.has(key)) &&
-      (["eq", "between", "in"].some((key) => operators.includes(key))
-        ? operators.length === 1
-        : true) &&
-      !(operators.includes("gt") && operators.includes("gte")) &&
-      !(operators.includes("lt") && operators.includes("lte")) &&
-      (between === undefined || (Array.isArray(between) && between.length === 2)) &&
-      (members === undefined || Array.isArray(members))
-    if (!wellFormed) {
-      return refuse(
-        `the bound on "${field}" is not one of { eq }, { between: [low, high] }, { in: [...] } ` +
-          `(a literals dimension), or { gt | gte } and / or { lt | lte }.`,
-      )
-    }
-    if (members !== undefined && dimension.spec.kind !== "literals") {
-      return refuse(
-        `"in" bounds only a literals dimension, and "${field}" is ${dimension.spec.kind}.`,
-      )
-    }
-    const converted: Record<string, unknown> = {}
-    for (const key of operators) {
-      converted[key] =
-        key === "between" || key === "in"
-          ? (shape![key] as ReadonlyArray<unknown>).map((value) => keyForm(field, value))
-          : keyForm(field, shape![key])
-    }
-    bounded.set(field, { raw: shape!, keyForm: converted })
-  }
-  if (prefixValues.size === 0 && bounded.size === 0) return args.query
-
-  /** A bound's epoch milliseconds: from the domain value when it has them, else its key form. */
-  const epochMs = (dimension: ZOrderCurve.BoundDimension, raw: unknown, key: unknown): number =>
-    DateTime.isDateTime(raw)
-      ? DateTime.toEpochMillis(raw)
-      : raw instanceof Date
-        ? raw.getTime()
-        : ZOrderCurve.epochMsOf(dimension.storage, key)
-  /** Both ends of a bound: domain values and key forms side by side. */
-  const endsOf = (field: string) => {
-    const bound = bounded.get(field)!
-    return { raw: boundEnds(bound.raw), key: boundEnds(bound.keyForm) }
-  }
-  /**
-   * An `Epoch` dimension's ends in its stored unit, exactly (§11): a stored
-   * second `s` stands for `s × 1000` ms, so each end is converted from the
-   * bound's epoch milliseconds — never from its key form, which floors.
-   */
-  const storedEnds = (
-    dimension: ZOrderCurve.BoundDimension,
-    seconds: boolean,
-  ): { readonly lower: NumericEnd | undefined; readonly upper: NumericEnd | undefined } => {
-    const { raw, key } = endsOf(dimension.field)
-    const convert = (end: "lower" | "upper"): NumericEnd | undefined => {
-      const r = raw[end]
-      const k = key[end]
-      if (r === undefined || k === undefined) return undefined
-      const ms = epochMs(dimension, r.value, k.value)
-      if (!seconds) return { value: ms, strict: r.strict }
-      const u = ms / 1000
-      return end === "lower"
-        ? { value: r.strict ? Math.floor(u) : Math.ceil(u), strict: r.strict }
-        : { value: r.strict ? Math.ceil(u) : Math.floor(u), strict: r.strict }
-    }
-    return { lower: convert("lower"), upper: convert("upper") }
-  }
-  /**
-   * The bound a dimension's levels are quantized from: its key form, except
-   * on epoch seconds, where the key form of a sub-second end is floored. There
-   * the whole stored seconds it holds decide the levels, and whether there are
-   * any: `{ gte: T, lt: T + 500 ms }` holds the second `T`, `{ gt: T, lt: T + 1 s }`
-   * none — inverted only once converted.
-   */
-  const quantizable = (dimension: ZOrderCurve.BoundDimension): ZOrderCurve.DimensionBound => {
-    const keyForm = bounded.get(dimension.field)!.keyForm as ZOrderCurve.DimensionBound
-    const storage = dimension.storage
-    if (storage._tag !== "Epoch" || storage.unit !== "epochSeconds") return keyForm
-    const { lower, upper } = storedEnds(dimension, true)
-    return {
-      ...(lower === undefined ? {} : { gte: lower.strict ? lower.value + 1 : lower.value }),
-      ...(upper === undefined ? {} : { lte: upper.strict ? upper.value - 1 : upper.value }),
-    }
-  }
-
-  // -- the box (§5.1) and each literals dimension's exact selection --
-  const literalSelection = (
-    dimension: ZOrderCurve.BoundDimension,
-    bound: Record<string, unknown>,
-  ): ReadonlyArray<number> => {
-    const index = (value: unknown) => Number(dimension.quantize(value))
-    if (bound.eq !== undefined) return [index(bound.eq)]
-    if (bound.in !== undefined) {
-      return [...new Set((bound.in as ReadonlyArray<unknown>).map(index))].sort((a, b) => a - b)
-    }
-    const between = bound.between as readonly [unknown, unknown] | undefined
-    const lo =
-      between !== undefined
-        ? index(between[0])
-        : bound.gt !== undefined
-          ? index(bound.gt) + 1
-          : bound.gte !== undefined
-            ? index(bound.gte)
-            : 0
-    const hi =
-      between !== undefined
-        ? index(between[1])
-        : bound.lt !== undefined
-          ? index(bound.lt) - 1
-          : bound.lte !== undefined
-            ? index(bound.lte)
-            : Number(dimension.levels) - 1
-    return Array.from({ length: Math.max(0, hi - lo + 1) }, (_, i) => lo + i)
-  }
-  const { box, selections } = (() => {
-    const quantized = ZOrderCurve.quantizeBounds(
-      layout,
-      Object.fromEntries(
-        dimensions
-          .filter((dim) => bounded.has(dim.field))
-          .map((dim) => [dim.field, quantizable(dim)]),
-      ),
-    )
-    const selected = new Map(
-      dimensions
-        .filter((dim) => dim.spec.kind === "literals" && bounded.has(dim.field))
-        .map((dim) => [dim.field, literalSelection(dim, bounded.get(dim.field)!.keyForm)]),
-    )
-    const none = [...selected.values()].some((members) => members.length === 0)
-    return { box: none ? ("empty" as const) : quantized, selections: selected }
-  })()
-
-  // -- exact bounds (§11): a FilterExpression where DynamoDB's order agrees, else row checks --
-  const path = (field: string) => ({ _tag: "path" as const, segments: [field] })
-  const compare = (field: string, op: "eq" | "gt" | "gte" | "lt" | "lte", value: unknown): Expr =>
-    ({
-      [ExprTag]: ExprTag,
-      _tag: op,
-      left: path(field),
-      right: { _tag: "value", value },
-    }) as Expr
-  const membership = (field: string, values: ReadonlyArray<unknown>): Expr =>
-    ({
-      [ExprTag]: ExprTag,
-      _tag: "in",
-      operand: path(field),
-      values: values.map((value) => ({ _tag: "value", value })),
-    }) as Expr
-  const rangeFilter = (
-    field: string,
-    lower: BoundEnd | undefined,
-    upper: BoundEnd | undefined,
-  ): ReadonlyArray<Expr> =>
-    lower !== undefined &&
-    upper !== undefined &&
-    !lower.strict &&
-    !upper.strict &&
-    lower.value === upper.value
-      ? [compare(field, "eq", lower.value)]
-      : [
-          ...(lower === undefined
-            ? []
-            : [compare(field, lower.strict ? "gt" : "gte", lower.value)]),
-          ...(upper === undefined
-            ? []
-            : [compare(field, upper.strict ? "lt" : "lte", upper.value)]),
-        ]
-  const filters: Array<Expr> = []
-  const dimensionChecks: Array<FieldCheck> = []
-  for (const dimension of dimensions) {
-    const field = dimension.field
-    if (!bounded.has(field)) continue
-    const storage = dimension.storage
-    if (storage._tag === "Literal") {
-      const values = (dimension.spec as { readonly values: ReadonlyArray<unknown> }).values
-      const selected = selections.get(field) ?? []
-      if (selected.length === values.length) continue
-      const chosen = new Set(selected.map((i) => values[i]))
-      const complement = values.filter((value) => !chosen.has(value))
-      if (chosen.size <= MAX_IN_OPERANDS) {
-        filters.push(membership(field, [...chosen]))
-      } else if (complement.length <= MAX_IN_OPERANDS) {
-        // Exact: every item in the index carries the attribute (the half needs it).
-        filters.push({
-          [ExprTag]: ExprTag,
-          _tag: "not",
-          expr: membership(field, complement),
-        } as Expr)
-      } else {
-        const stored = storedKeyForm(args, field)
-        dimensionChecks.push({
-          field,
-          attribute: stored.attribute,
-          accepts: (row) => chosen.has(stored.read(row)),
-        })
-      }
-      continue
-    }
-    const { raw, key } = endsOf(field)
-    switch (storage._tag) {
-      case "Number":
-      case "UtcIsoString":
-      case "RawString":
-        filters.push(...rangeFilter(field, key.lower, key.upper))
-        break
-      case "Epoch": {
-        const stored = storedEnds(dimension, storage.unit === "epochSeconds")
-        filters.push(...rangeFilter(field, stored.lower, stored.upper))
-        break
-      }
-      case "NumericString": {
-        // S order isn't numeric order: compared on the key form, per row.
-        const stored = storedKeyForm(args, field)
-        dimensionChecks.push({
-          field,
-          attribute: stored.attribute,
-          accepts: (row) => {
-            const value = stored.read(row)
-            return value !== undefined && withinEnds(value, key.lower, key.upper, compareNumeric)
-          },
-        })
-        break
-      }
-      case "ZonedIsoString": {
-        // ISO strings with offsets don't sort chronologically: compared as epoch ms, per row.
-        const stored = storedKeyForm(args, field)
-        const toMs = (end: BoundEnd | undefined, k: BoundEnd | undefined): BoundEnd | undefined =>
-          end === undefined || k === undefined
-            ? undefined
-            : { value: epochMs(dimension, end.value, k.value), strict: end.strict }
-        const lower = toMs(raw.lower, key.lower)
-        const upper = toMs(raw.upper, key.upper)
-        dimensionChecks.push({
-          field,
-          attribute: stored.attribute,
-          accepts: (row) => {
-            const ms = ZOrderCurve.epochMsOf(storage, stored.read(row))
-            return Number.isFinite(ms) && withinEnds(ms, lower, upper, compareNumeric)
-          },
-        })
-        break
-      }
-    }
-  }
-
-  // -- the prefix (§4.3, §7.5) --
-  const casing = KeyComposer.effectiveCasing(entityLike._schema, indexDef)
-  const textOf = (value: unknown) => valueText(entityLike._schema, casing, value)
-  const segmentOf = (part: KeyComposer.ZOrderPrefixSegment) =>
-    ZOrderCurve.prefixSegment(textOf(prefixValues.get(part.field)), part.hash)
-  /** A given prefix composite, checked on the cased value — never a hash, which can collide. */
-  const prefixCheck = (part: KeyComposer.ZOrderPrefixSegment): FieldCheck => {
-    const stored = storedKeyForm(args, part.field)
-    const wanted = textOf(prefixValues.get(part.field))
-    return {
-      field: part.field,
-      attribute: stored.attribute,
-      accepts: (row) => {
-        const value = stored.read(row)
-        return value !== undefined && textOf(value) === wanted
-      },
-    }
-  }
-  const firstMissing = prefix.findIndex((part) => !prefixValues.has(part.field))
-  const leading = firstMissing === -1 ? prefix : prefix.slice(0, firstMissing)
-  const later = firstMissing === -1 ? [] : prefix.slice(firstMissing)
-  const hashed = prefix.filter((part) => part.hash !== undefined && prefixValues.has(part.field))
-  const parsedExactly = later.filter(
-    (part) => part.hash === undefined && prefixValues.has(part.field),
-  )
-
-  const renameExpr =
-    entityNaming(
-      entityLike._resolveDbName,
-      undefined,
-      wholeRowsOf(entityLike),
-      entityLike._storedBelow,
-    ).renameExpr ?? ((expr: Expr) => expr)
-  const filter =
-    filters.length === 0
-      ? undefined
-      : renameExpr(
-          filters.length === 1
-            ? filters[0]!
-            : ({ [ExprTag]: ExprTag, _tag: "and", exprs: filters } as Expr),
-        )
-
-  return Query.plan(args.query, {
-    planner: zorderPlanner({
-      entityType: entityLike.entityType,
-      index: indexDef.index ?? "primary",
+  const index = indexDef.index ?? "primary"
+  const planned = WithinPlan.zorderWithinPlan(
+    {
+      refusalHead: `.within() on index "${accessor}" of entity "${entityLike.entityType}"`,
+      owner: entityLike.entityType,
+      index,
       pkField: indexDef.pk.field,
       pkValue: args.pkValue,
       skField: indexDef.sk.field,
-      fingerprint: {
-        index: indexDef.index ?? "primary",
+      pkComposites: indexDef.pk.composite,
+      partitionComposite: (field) =>
+        `"${field}" is a partition key composite: give it to the accessor.`,
+      half: indexDef.sk,
+      schema: entityLike._schema,
+      casing: KeyComposer.effectiveCasing(entityLike._schema, indexDef),
+      keyForm: (field, value, refuse) => {
+        const converted = domainKeyForm(field, value)
+        const schema = ownValue(fields, field)
+        const expected = schema === undefined ? undefined : keyFormValueKind(schema)
+        if (expected !== undefined && keyFormValueKindOf(converted) !== expected) {
+          return refuse(
+            `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), but ` +
+              `the field's key form is a ${expected}.`,
+          )
+        }
+        return converted
+      },
+      reader: (field) => storedKeyForm(args, field),
+      renameExpr:
+        entityNaming(
+          entityLike._resolveDbName,
+          undefined,
+          wholeRowsOf(entityLike),
+          entityLike._storedBelow,
+        ).renameExpr ?? ((expr: Expr) => expr),
+      filterable: () => true,
+      isoOperand: (keyForm) => keyForm,
+      fingerprint: ({ prefix, box, layout }) => ({
+        index,
         entityType: entityLike.entityType,
         pk: args.pkValue,
-        prefix: prefix.map((part) => [
-          part.field,
-          part.hash ?? null,
-          prefixValues.has(part.field) ? textOf(prefixValues.get(part.field)) : null,
-        ]),
+        prefix,
         box,
-        layout: dimensions.map((dim) => ({ spec: dim.spec, storage: dim.storage, bits: dim.bits })),
-      },
-      layout,
-      box,
-      bounded: bounded.size > 0,
-      prefix: ZOrderCurve.concatBytes(leading.map((part) => segmentOf(part))),
-      tuple: later.map((part) => ({
-        field: part.field,
-        hash: part.hash,
-        given: prefixValues.has(part.field) ? segmentOf(part) : undefined,
-      })),
-      filter,
-      rowCheck: combineRowChecks([...dimensionChecks, ...hashed.map(prefixCheck)]),
-      filterRowCheck: combineRowChecks([
-        ...dimensionChecks,
-        ...hashed.map(prefixCheck),
-        ...parsedExactly.map(prefixCheck),
-      ]),
-      ranges: (maxRanges, refineFactor) =>
-        box === "empty" ? { ranges: [], exact: true } : args.plans(box, maxRanges, refineFactor),
-    }),
-    maxSkips: args.options?.maxSkips,
-  })
+        layout,
+      }),
+      plans: args.plans,
+    },
+    args.bounds,
+    { maxSkips: args.options?.maxSkips },
+  )
+  return planned === undefined ? args.query : Query.plan(args.query, planned)
 }
 
 /**
@@ -2499,7 +2033,8 @@ const makeFromConfig = (config: {
       const zorderLayout = KeyComposer.isZOrderHalf(indexDef.sk)
         ? indexDef.sk.zorderHalf.layout
         : undefined
-      const zorderPlans = zorderLayout === undefined ? undefined : makeZOrderPlans(zorderLayout)
+      const zorderPlans =
+        zorderLayout === undefined ? undefined : WithinPlan.makeZOrderPlans(zorderLayout)
       // Carrying the bind's shard tables (#287).
       const readSchema = readSchemaOf(entityLike)
 

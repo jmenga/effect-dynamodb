@@ -11444,13 +11444,14 @@ const composeListZOrderSk = (
   stored: (field: string) => unknown,
 ): Uint8Array => {
   const layout = list.sk.zorderHalf.layout!
-  const values: Record<string, unknown> = {}
+  // The key form (`keyValues` is `keyRecord`'s), a date dimension's instant beside it.
+  const listKeyForm: Record<string, unknown> = {}
   for (const part of list.sk.zorderHalf.prefix)
-    setOwn(values, part.field, ownValue(keyValues, part.field))
+    setOwn(listKeyForm, part.field, ownValue(keyValues, part.field))
   for (const dim of layout.dimensions) {
     const tag = dim.storage._tag
     setOwn(
-      values,
+      listKeyForm,
       dim.field,
       tag === "Epoch" || tag === "UtcIsoString" || tag === "ZonedIsoString"
         ? storedInstant(dim.storage, stored(dim.field) ?? ownValue(keyValues, dim.field))
@@ -11460,7 +11461,7 @@ const composeListZOrderSk = (
   return KeyComposer.composeZOrderSk(
     schema,
     listIndexDefinition(list),
-    values,
+    listKeyForm,
     AGGREGATE_KEY.listSort,
   )
 }
