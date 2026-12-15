@@ -47,11 +47,14 @@ export interface SaleRow {
   readonly placedAt: DateTime.Utc
 }
 
-/** 24 sales over March 2026: three regions, both channels, every status, one a day. */
-export const SALES: ReadonlyArray<SaleRow> = Array.from({ length: 24 }, (_, i) => ({
+/**
+ * 25 sales over March 2026: three regions, both channels, every status, one a day; the last in a
+ * region whose text starts with an emoji, which sorts above `KEY_MAX` (U+FFFF).
+ */
+export const SALES: ReadonlyArray<SaleRow> = Array.from({ length: 25 }, (_, i) => ({
   id: `s${String(i).padStart(2, "0")}`,
   tenant: "t1",
-  region: REGIONS[i % 3]!,
+  region: i === 24 ? "🦀reef" : REGIONS[i % 3]!,
   channel: i % 2 === 0 ? "web" : "store",
   outlet: OUTLETS[(i >> 1) % 3]!,
   status: STATUSES[(i >> 2) % 4]!,

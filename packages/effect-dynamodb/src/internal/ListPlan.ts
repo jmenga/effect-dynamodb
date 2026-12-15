@@ -221,6 +221,13 @@ const listPlanner = (
       }
       const keyForm = ctx.keyInput(field, value)
       if (keyForm === undefined) return refuseBound(`a bound on "${field}" has no value.`)
+      // A plain object or a list has no key text of its own (`String` would make one up).
+      if (Array.isArray(keyForm) || Object.getPrototypeOf(keyForm) === Object.prototype) {
+        return refuseBound(
+          `the bound on "${field}" is an ${Array.isArray(keyForm) ? "array" : "object"}, which ` +
+            "composes no key text for the composite.",
+        )
+      }
       try {
         WithinPlan.valueText(schema, schema.casing, keyForm)
       } catch (error) {
@@ -309,42 +316,43 @@ export const planListQuery = (
   options: ListQueryOptions,
 ): Effect.Effect<Query.Query<Record<string, unknown>>, ValidationError> =>
   Effect.suspend(() => {
-    let planned: ReturnType<typeof listPlanner>
     try {
-      planned = listPlanner(ctx, given, within, options.maxSkips)
+      const planned = listPlanner(ctx, given, within, options.maxSkips)
+      let query = Query.make<Record<string, unknown>>({
+        tableName: options.tableName,
+        indexName: ctx.list.index,
+        pkField: ctx.list.pk.field,
+        pkValue: ctx.pkValue,
+        skField: ctx.list.sk.field,
+        entityTypes: [],
+        decoder: (raw) => Effect.succeed(raw),
+        keyFields: options.keyFields,
+        operationTarget: ctx.aggregateName,
+        keyConditionDiagnosis: {
+          operation: "list",
+          label: `Aggregate "${ctx.aggregateName}" list`,
+        },
+      })
+      if (options.filter !== undefined) query = Query.filterExprStored(query, options.filter)
+      if (options.filterBy !== undefined) query = Query.filterBy(query, options.filterBy)
+      if (options.limit !== undefined) query = Query.limit(query, options.limit)
+      if (options.pageSize !== undefined) query = Query.pageSize(query, options.pageSize)
+      if (options.reverse) query = Query.reverse(query)
+      if (options.cursor !== undefined) query = Query.startFrom(query, options.cursor)
+      if (options.onRequest !== undefined) query = Query.onRequest(query, options.onRequest)
+      // Every planned call bounds something; `undefined` only when no bound is defined, which the
+      // route sends to the plain read.
+      if (planned !== undefined) query = Query.plan(query, planned)
+      return Effect.succeed(query)
     } catch (error) {
+      // A value the plan or the query refuses (`EDD-9093`, `EDD-9050`, `EDD-9095`, a value with no
+      // key text) is the caller's: a `ValidationError`, nothing sent. Anything else is a defect.
       if (isRefusedValue(error)) return Effect.fail(listRefusal(ctx.aggregateName, error))
-      if (error instanceof Error && /^\[EDD-90(93|50|92)\]/.test(error.message)) {
+      if (error instanceof Error && /^\[EDD-\d{4}\]/.test(error.message)) {
         return Effect.fail(listRefusal(ctx.aggregateName, `${error.message} Nothing was sent.`))
       }
       return Effect.die(error)
     }
-    let query = Query.make<Record<string, unknown>>({
-      tableName: options.tableName,
-      indexName: ctx.list.index,
-      pkField: ctx.list.pk.field,
-      pkValue: ctx.pkValue,
-      skField: ctx.list.sk.field,
-      entityTypes: [],
-      decoder: (raw) => Effect.succeed(raw),
-      keyFields: options.keyFields,
-      operationTarget: ctx.aggregateName,
-      keyConditionDiagnosis: {
-        operation: "list",
-        label: `Aggregate "${ctx.aggregateName}" list`,
-      },
-    })
-    if (options.filter !== undefined) query = Query.filterExprStored(query, options.filter)
-    if (options.filterBy !== undefined) query = Query.filterBy(query, options.filterBy)
-    if (options.limit !== undefined) query = Query.limit(query, options.limit)
-    if (options.pageSize !== undefined) query = Query.pageSize(query, options.pageSize)
-    if (options.reverse) query = Query.reverse(query)
-    if (options.cursor !== undefined) query = Query.startFrom(query, options.cursor)
-    if (options.onRequest !== undefined) query = Query.onRequest(query, options.onRequest)
-    // Every planned call bounds something; `undefined` only when no bound is defined, which the
-    // route sends to the plain read.
-    if (planned !== undefined) query = Query.plan(query, planned)
-    return Effect.succeed(query)
   })
 
 /**

@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from "@effect/vitest"
 import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
-import { DateTime, Effect, Option } from "effect"
+import { DateTime, Effect, Layer, Option } from "effect"
 import { DynamoClient } from "../src/DynamoClient.js"
 import type { QueryRequestEvent } from "../src/Query.js"
 import * as Table from "../src/Table.js"
@@ -22,6 +22,7 @@ import {
   tableLayer,
   world,
 } from "./helpers/AggregateListRanges.js"
+import { ORDERS, world as requestWorld } from "./helpers/AggregateListRequestScenarios.js"
 import { indexesOf } from "./helpers/DynamoExpressions.js"
 import { makeRecordingTable, type Request } from "./helpers/RecordingTable.js"
 
@@ -251,6 +252,66 @@ for (const escape of ["off", "on"] as const) {
               }
             }
           }
+        }),
+      ),
+    )
+
+    it.effect("a root whose region starts with an emoji is inside every range", () =>
+      withWorld(escape, (db) =>
+        Effect.gen(function* () {
+          for (const reverse of [false, true]) {
+            const result = yield* db.aggregates.Sales.list(undefined, {
+              within: { placedAt: { gte: MARCH_10 } },
+              reverse,
+            })
+            expect(ids(result)).toContain("s24")
+            expect(ids(result)[reverse ? 0 : ids(result).length - 1]).toBe("s24")
+          }
+        }),
+      ),
+    )
+
+    it.effect("an eq bound the caller writes reads as the key giving the value", () =>
+      withWorld(escape, (db) =>
+        Effect.gen(function* () {
+          const pinned = yield* db.aggregates.Sales.list({ region: "eu", channel: "web" })
+          const bounded = yield* db.aggregates.Sales.list(
+            { region: "eu" },
+            { within: { channel: { eq: "web" } } },
+          )
+          expect(ids(bounded)).toStrictEqual(ids(pinned))
+          expect(ids(bounded).length).toBeGreaterThan(0)
+          const sale = SALES.find((s) => s.region === "eu" && s.channel === "web")!
+          const key = { region: "eu", channel: "web", status: sale.status }
+          const last = yield* db.aggregates.Sales.list(key, {
+            within: { placedAt: { eq: sale.placedAt } },
+          })
+          expect(ids(last)).toStrictEqual([sale.id])
+          expect(ids(last)).toStrictEqual(
+            ids(yield* db.aggregates.Sales.list({ ...key, placedAt: sale.placedAt })),
+          )
+        }),
+      ),
+    )
+
+    it.effect("operands holding a space, % or # compose as the key composes them", () =>
+      withWorld(escape, (db) =>
+        Effect.gen(function* () {
+          const key = { tenant: "t1", region: "eu" }
+          const pinned = yield* db.aggregates.Outlets.list({ ...key, outlet: "south#x" })
+          const bounded = yield* db.aggregates.Outlets.list(key, {
+            within: { outlet: { eq: "south#x" } },
+          })
+          expect(ids(bounded)).toStrictEqual(ids(pinned))
+          expect(ids(bounded).length).toBeGreaterThan(0)
+          const from = yield* db.aggregates.Outlets.list(key, {
+            within: { outlet: { gte: "Main St" } },
+          })
+          expect([...ids(from)].sort()).toStrictEqual(
+            SALES.filter((s) => s.region === "eu" && s.outlet.toLowerCase() >= "main st")
+              .map((s) => s.id)
+              .sort(),
+          )
         }),
       ),
     )
@@ -600,6 +661,45 @@ for (const escape of ["off", "on"] as const) {
           }
         }),
       ),
+    )
+
+    it.effect("a bound takes a stored-form value as a key value does", () =>
+      Effect.gen(function* () {
+        const w = requestWorld(escape)
+        const table = makeRecordingTable({ indexes: indexesOf(Table.definition(w.MainTable)) })
+        yield* Effect.gen(function* () {
+          const db = yield* DynamoClient.make({
+            entities: { Anchors: w.Anchors },
+            aggregates: w.aggregates,
+            tables: { MainTable: w.MainTable },
+          })
+          for (const [id, tenant, region, city, seq, code] of ORDERS) {
+            yield* db.aggregates.Coded.create({ id, tenant, region, city, seq, code })
+          }
+          // `code` is a `StringFromBase64`: a list key value is given in its stored form (§4.3).
+          for (const code of ["YWJj", "abc"]) {
+            const pinned = yield* db.aggregates.Coded.list({ region: "eu", code })
+            const bounded = yield* db.aggregates.Coded.list(
+              { region: "eu" },
+              { within: { code: { eq: code } } },
+            )
+            expect(ids(bounded)).toStrictEqual(ids(pinned))
+            const folded = yield* db.aggregates.Coded.list(
+              { code },
+              { within: { seq: { gte: 0 } } },
+            )
+            expect(ids(folded)).toStrictEqual(ids(yield* db.aggregates.Coded.list({ code })))
+          }
+          expect(
+            ids(
+              yield* db.aggregates.Coded.list(
+                { region: "eu" },
+                { within: { code: { eq: "YWJj" } } },
+              ),
+            ),
+          ).not.toStrictEqual([])
+        }).pipe(Effect.provide(Layer.merge(table.layer, w.MainTable.layer({ name: "coded" }))))
+      }),
     )
   })
 }
