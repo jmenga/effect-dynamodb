@@ -1292,3 +1292,49 @@ describe("a Z-order date dimension over a millisecond transform or a native date
     }
   }
 })
+
+describe("rekey reports a list key over a stamp the root doesn't hold", () => {
+  for (const escape of ["off", "on"] as const) {
+    for (const [shape, sk] of [
+      [
+        "Z-order",
+        { zorder: [{ field: "createdAt", from: "1970-01-01", unit: "milliseconds", bits: 48 }] },
+      ],
+      ["composite", { composite: ["createdAt"] }],
+    ] as const) {
+      it.effect(
+        `${escape}, ${shape}: rekey reports a list key a root holds over a stamp it doesn't`,
+        () =>
+          Effect.gen(function* () {
+            const m = mini(
+              escape,
+              Schema.Struct({
+                id: Schema.String,
+                t: Schema.String,
+                note: Schema.String,
+                createdAt: Schema.optionalKey(Schema.DateTimeUtc),
+              }),
+              listOver(sk),
+              { timestamps: true },
+            )
+            yield* Effect.gen(function* () {
+              const db = yield* m.client
+              // A list key over a stamp the root doesn't hold, as 1.50.1's rekey left one.
+              yield* db.aggregates.Minis.create({ id: "old", t: "x", note: "a" })
+              const raw = yield* DynamoClient
+              const { createdAt: _c, updatedAt: _u, ...stale } = yield* miniRoot("old")
+              yield* raw.putItem({ TableName: "list-zorder-mini", Item: stale })
+              for (const dryRun of [true, false]) {
+                yield* TestClock.adjust("10 millis")
+                const report = yield* db.tables.MainTable.rekey({ dryRun })
+                expect(report.listKeysLeft).toBe(1)
+                expect(report.indexKeysRewritten).toBe(0)
+              }
+              // Left, not removed (B20).
+              expect((yield* miniRoot("old")).gsi1sk).toStrictEqual(stale.gsi1sk)
+            }).pipe(Effect.provide(m.layer))
+          }),
+      )
+    }
+  }
+})

@@ -6089,6 +6089,19 @@ const makeAggregate = <TSchema extends Schema.Top>(
         const rootInPlace = rows.find(
           (row) => row.placement === "current" && row.current.sk === rootSortKey,
         )?.atCurrent
+        // A list key over a stamp that root doesn't hold is composed from the stamp this run made
+        // up, which an in-place rewrite doesn't store: the root stays out of the list, as the sparse
+        // rule leaves it, until a write stores the stamp and its key together. A list key it holds
+        // (1.50.1's rekey wrote one) is left and counted.
+        const listOverMadeUpStamp =
+          config.list !== undefined &&
+          rootInPlace !== undefined &&
+          [createdField, updatedField].some(
+            (stamp) =>
+              stamp !== null &&
+              [...config.list!.pk.composite, ...config.list!.sk.composite].includes(stamp) &&
+              ownValue(rootInPlace, stamp) === undefined,
+          )
         const builtGroups = yield* composeOrFail("rekey", () =>
           buildDynamoItems(
             packedGroups,
@@ -6141,7 +6154,9 @@ const makeAggregate = <TSchema extends Schema.Top>(
           rootStored !== undefined &&
           rootBuilt !== undefined &&
           [config.list.pk.field, config.list.sk.field].some(
-            (field) => rootStored[field] !== undefined && rootBuilt[field] === undefined,
+            (field) =>
+              rootStored[field] !== undefined &&
+              (rootBuilt[field] === undefined || listOverMadeUpStamp),
           )
         ) {
           listKeysLeft = 1
@@ -6304,22 +6319,14 @@ const makeAggregate = <TSchema extends Schema.Top>(
           }
           if (row.placement !== "current" || row.atCurrent === undefined) continue
           const item = itemOf(r)
-          // A list key over a stamp the root doesn't hold is composed from the stamp this run made
-          // up, which an in-place rewrite doesn't store: the root stays out of the list, as the
-          // sparse rule leaves it, until a write stores the stamp and its key together.
-          const listOverMadeUpStamp =
-            config.list !== undefined &&
+          // The root's list key over a stamp it doesn't hold isn't written (above).
+          const rootOverMadeUpStamp =
+            listOverMadeUpStamp &&
             item.sk?.S === rootSortKey &&
-            item.__edd_e__?.S === config.root.entityType &&
-            [createdField, updatedField].some(
-              (stamp) =>
-                stamp !== null &&
-                [...config.list!.pk.composite, ...config.list!.sk.composite].includes(stamp) &&
-                ownValue(row.atCurrent!, stamp) === undefined,
-            )
+            item.__edd_e__?.S === config.root.entityType
           const stale = staleIndexFields(item, row.atCurrent).filter(
             (field) =>
-              !listOverMadeUpStamp ||
+              !rootOverMadeUpStamp ||
               (field !== config.list!.pk.field && field !== config.list!.sk.field),
           )
           if (stale.length === 0) continue
