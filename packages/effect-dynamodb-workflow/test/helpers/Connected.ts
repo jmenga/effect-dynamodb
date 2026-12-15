@@ -52,9 +52,11 @@ export function fixture<B>(store: DynamoWorkflow.Backend<B>, options: Options) {
         | undefined
       readonly commits: Request[]
       readonly refused: Request[]
+      readonly failures: unknown[]
     } = {
       commits: [],
       refused: [],
+      failures: [],
     }
     const client = intercept(
       DynamoClient.of({
@@ -65,9 +67,10 @@ export function fixture<B>(store: DynamoWorkflow.Backend<B>, options: Options) {
           ),
         transactWriteItems: (input) =>
           raw.transactWriteItems(input).pipe(
-            Effect.tapError(() =>
+            Effect.tapError((error) =>
               Effect.sync(() => {
                 faults.refused.push(input)
+                faults.failures.push(error.cause)
               }),
             ),
           ),

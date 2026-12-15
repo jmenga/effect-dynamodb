@@ -10,7 +10,7 @@ import {
   Scope,
   Tracer,
 } from "effect"
-import { ConsumedCapacity, Entity, Expression, Transaction } from "effect-dynamodb"
+import { ConsumedCapacity, Entity, type EventStore, Expression, Transaction } from "effect-dynamodb"
 import type { Activation } from "../ActivationHook.js"
 import {
   type DriverError,
@@ -26,7 +26,7 @@ import {
   WorkflowActivationRefused,
 } from "./ActivationErrors.js"
 import type { ActiveHeader, Header, Ticket, TraceContext } from "./Definitions.js"
-import type { HandlerFailed, HookInternals } from "./HookInternals.js"
+import { defectCode, type HandlerFailed, type HookInternals } from "./HookInternals.js"
 import { claimedFields, type Ending, lineageOf } from "./Predecessor.js"
 import { checkedInt, component, keyOf, runLane, uuid, wire, workId } from "./Protocol.js"
 import { claimCheck, claimUseMargin, currentClaim, currentClaimGuard } from "./QueueClaim.js"
@@ -130,13 +130,17 @@ const transientCodes = new Set([
 const tagOf = (error: unknown) =>
   typeof error === "object" && error !== null && "_tag" in error ? error._tag : undefined
 
+const streamAppend = Symbol.for("effect-dynamodb/StreamAppendOp")
+const isAppend = (write: object): write is EventStore.StreamAppendOp<unknown> =>
+  streamAppend in write
 const conditionCheck = Symbol.for("effect-dynamodb/ConditionCheck")
 
 type DescribedEntity = { readonly _tableTag?: { readonly key: string } }
 
-/** The entity a transaction descriptor writes, or undefined for anything else. */
+/** The table owner of a transaction descriptor, or undefined for anything else. */
 function entityOf(write: unknown): DescribedEntity | undefined {
   if (typeof write !== "object" || write === null) return undefined
+  if (isAppend(write)) return write
   if (conditionCheck in write) return (write as { readonly _entity?: DescribedEntity })._entity
   const info = Entity.extractTransactable(write)
   return info && info.opType !== "get" ? (info.entity as DescribedEntity) : undefined
@@ -622,6 +626,10 @@ export function execution(storage: Storage, hook?: HookInternals) {
           if (caller.length === 0) return undefined
           return caller.every(lost) ? "caller" : "terminal"
         }
+        case "BlobStoreError":
+          return (error as { readonly reason: string }).reason === "NotProvided"
+            ? "terminal"
+            : undefined
         case "OptimisticLockError":
         case "ConcurrentModification":
           return "ambiguous"
@@ -732,6 +740,12 @@ export function execution(storage: Storage, hook?: HookInternals) {
           "workflow.target": digest,
           "workflow.error": error._tag,
           "workflow.code": error.code,
+          ...(error._tag === "WorkflowActivationRefused"
+            ? { "workflow.problem": error.problem }
+            : {
+                "workflow.cause": error.cause._tag,
+                ...(error.cause.code && { "workflow.defect": error.cause.code }),
+              }),
         }),
       )
       return "deferred" as const
@@ -772,14 +786,14 @@ export function execution(storage: Storage, hook?: HookInternals) {
         // A synchronous hook holds the event loop, so the timer can't fire before it answers:
         // a decision that arrives past the bound is a timeout all the same.
         const outcome = Option.filter(answered, () => hookMs <= bound)
-        const failed = (cause: FailureCause) =>
+        const failed = (cause: FailureCause, code?: string) =>
           Effect.gen(function* () {
             yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "failed" })
             yield* signalMetrics("Activate", "hook-failed")
             return yield* new WorkflowActivationFailed({
               operation: "ActivationHook",
               target: digest,
-              cause: { _tag: cause },
+              cause: { _tag: cause, ...(code && { code }) },
             })
           })
         if (Option.isNone(outcome)) {
@@ -792,13 +806,14 @@ export function execution(storage: Storage, hook?: HookInternals) {
         }
         const exit = outcome.value
         if (Exit.isFailure(exit)) {
-          const kind = Option.getOrUndefined(Cause.findErrorOption(exit.cause))?.kind
+          const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause))
           return yield* failed(
-            kind === "failure"
+            failure?.kind === "failure"
               ? "HookFailure"
-              : kind === "defect"
+              : failure?.kind === "defect"
                 ? "HookDefect"
                 : "HookInterrupted",
+            failure?.code,
           )
         }
         // The decision is the application's value, so reading it can throw.
@@ -814,6 +829,14 @@ export function execution(storage: Storage, hook?: HookInternals) {
             target: digest,
             problem: checked,
           })
+        }
+        for (const write of checked.writes) {
+          if (!isAppend(write) || !write._check) continue
+          const check = yield* write._check.pipe(
+            Effect.updateContext<never, never>(() => hook!.services),
+            Effect.exit,
+          )
+          if (Exit.isFailure(check)) return yield* failed("HookDefect", defectCode(check.cause))
         }
         const overridden = checked._tag === "Park" && activation.resumeRequested
         yield* Effect.annotateCurrentSpan({
@@ -986,7 +1009,7 @@ export function execution(storage: Storage, hook?: HookInternals) {
             ...(callers.length > 0 && {
               attribute: attribute(engine.length),
               attribution,
-              context: hook!.tables,
+              context: hook!.services,
             }),
             ...(park && {
               resultGuard: { header: h, expected: undefined },

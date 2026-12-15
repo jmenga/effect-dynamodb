@@ -1,5 +1,5 @@
 import node from "node:process"
-import { Cause, Clock, Effect, Exit, Layer, ManagedRuntime, Tracer } from "effect"
+import { Cause, Clock, Effect, Exit, Layer, ManagedRuntime, Option, Tracer } from "effect"
 import { DurableQueue, WorkflowEngine } from "effect/workflow"
 import { DynamoClient } from "effect-dynamodb"
 import {
@@ -12,7 +12,8 @@ import {
 } from "../../src/index.js"
 import { clientLayer, intercept, layout, puts, type Request, timings } from "./ConnectedClient.js"
 import { frozenAt } from "./ControlledClock.js"
-import { AppTable, decide, type HookMode, hookCall } from "./HookApp.js"
+import { AppTable, decide, History, type HookMode, hookCall } from "./HookApp.js"
+import { Recorded } from "./HookStreams.js"
 import { recordedSpan, recordingTracer } from "./RecordingTracer.js"
 import { type Event, handler, Job, Jobs, routes } from "./WorkerWorkflows.js"
 
@@ -187,11 +188,31 @@ const backend = store
   .pipe(
     Layer.provide(Layer.mergeAll(hooked, store.table.layer({ name: command.table }), activation)),
   )
+// Keep the old body in flight over takeover, including its report of the fence result.
+const fenced = Job.toLayer(() =>
+  Effect.gen(function* () {
+    if (command.sink) yield* pause({ name: "hold" })
+    const { executionId, epoch, owner } = Option.getOrThrow(yield* DynamoWorkflow.currentActivation)
+    const key = { id: executionId }
+    const version = yield* History.currentVersion(key, { consistentRead: true }).pipe(Effect.orDie)
+    const result = yield* History.append(key, [new Recorded({ value: `body:${owner}` })], version, {
+      additionalItems: [yield* DynamoWorkflow.activationFence],
+    }).pipe(Effect.match({ onFailure: (error) => error._tag, onSuccess: () => "committed" }))
+    yield* report({ name: "fenced", value: { epoch, owner, result } })
+    return result
+  }).pipe(Effect.uninterruptible),
+)
+
 const live = command.noHandler
   ? backend
-  : handler(report, (event) => (command.sink ? pause(event) : report(event))).pipe(
-      Layer.provideMerge(backend),
-    )
+  : command.hook === "append"
+    ? fenced.pipe(
+        Layer.provide(Layer.merge(clientLayer, AppTable.layer({ name: command.appTable! }))),
+        Layer.provideMerge(backend),
+      )
+    : handler(report, (event) => (command.sink ? pause(event) : report(event))).pipe(
+        Layer.provideMerge(backend),
+      )
 const runtime = ManagedRuntime.make(live)
 const task = Effect.gen(function* () {
   const driver = yield* WorkflowDriver

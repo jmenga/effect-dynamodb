@@ -21,6 +21,7 @@ import {
   TransactionCancelled,
   type TypedClient,
 } from "effect-dynamodb"
+import type { Write } from "../ActivationHook.js"
 import {
   type DriverError,
   type ExecutionKey,
@@ -32,6 +33,7 @@ import {
 } from "../Errors.js"
 import type { Hint } from "../WorkflowDriver.js"
 import type { ActiveHeader, definitions, Header, Ticket } from "./Definitions.js"
+import { withoutDriverStorage } from "./HookInternals.js"
 import { type JournalCell, marker } from "./Predecessor.js"
 import {
   checkedInt,
@@ -49,7 +51,7 @@ import {
 import { badWire, requireWire } from "./Wire.js"
 
 export type StoreTable = ReturnType<typeof definitions>
-export type Write = Transaction.TransactWriteOp | Transaction.TransactWriteUpdateOp
+export type { Write }
 type Get = Parameters<typeof Transaction.transactGet>[0][number]
 const payloadClass = {
   Invocation: "invocation",
@@ -443,15 +445,17 @@ export const bindStorage: (
     // The ORM owns planning, retries and instrumentation. Gate the client's
     // planner reads and each transaction send without replacing those paths.
     const budget = options?.requireBudget?.pipe(
-      Effect.mapError(
-        (deadline) =>
+      Effect.mapError((deadline) =>
+        // Only a veto before calling the client guarantees an upload is unreferenced.
+        Transaction.markNotSent(
           new DynamoError({
             operation: name,
             cause: new ClaimNotSent({ deadline }),
           }),
+        ),
       ),
     )
-    const write = Transaction.transactWrite(items)
+    const write = Transaction.transactWriteAppends(items)
     const guarded = budget
       ? write.pipe(
           Effect.updateService(
@@ -515,11 +519,15 @@ export const bindStorage: (
         )
       : guarded
     // Caller items resolve their tables here; the workflow's client and table tag win.
-    const provided = options?.context ? Context.merge(options.context, context) : context
+    const provided = options?.context
+      ? counted.pipe(
+          Effect.provide(Context.merge(options.context, context)),
+          Effect.updateContext<never, never>((current) => withoutDriverStorage(current)),
+        )
+      : counted.pipe(Effect.provide(context))
     return validate.pipe(
       Effect.andThen(
-        counted.pipe(
-          Effect.provide(provided),
+        provided.pipe(
           Effect.as(true),
           Effect.catch(
             Effect.fnUntraced(function* (error): Effect.fn.Return<boolean, DriverError> {

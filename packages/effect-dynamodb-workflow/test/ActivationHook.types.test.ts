@@ -1,6 +1,8 @@
 import { Effect, Layer } from "effect"
-import { describe, expect, it } from "vitest"
+import { EventStore, Transaction } from "effect-dynamodb"
+import { describe, expect, expectTypeOf, it } from "vitest"
 import { ActivationHook, DynamoWorkflow, type Options } from "../src/index.js"
+import { Archive, Files, history, Recorded } from "./helpers/HookStreams.js"
 
 const store = DynamoWorkflow.makeStore()
 
@@ -49,4 +51,23 @@ describe("the store layer's requirements", () => {
     const other: ActivationHook.Decision = { _tag: "Skip" }
     expect([park, other]).toHaveLength(2)
   })
+})
+
+it("accepts stream appends in both decisions and refuses them in public transactWrite", () => {
+  const History = history(Files)
+  const key = { id: "a" }
+  const events = [new Recorded({ value: "event" })]
+  const bound = EventStore.bind(History)
+  const decisions = (stream: Effect.Success<typeof bound>, write: ActivationHook.Write) => {
+    const op = stream.appendOp(key, events, 0)
+    const writes = [op, History.appendOp(key, events, 0), Archive.appendOp(key, events, 0)]
+    const claim = ActivationHook.Continue({ writes })
+    const park = ActivationHook.Park({ writes })
+    // @ts-expect-error A hook's Write may include a nested append.
+    const general = Transaction.transactWrite([write])
+    // @ts-expect-error Public transactWrite refuses StreamAppendOp.
+    const append = Transaction.transactWrite([op])
+    return [claim, park, general, append]
+  }
+  expectTypeOf(decisions).toBeFunction()
 })

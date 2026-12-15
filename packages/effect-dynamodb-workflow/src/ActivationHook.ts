@@ -1,7 +1,14 @@
 import { Context, Effect, Layer, Option } from "effect"
-import type { Table, Transaction } from "effect-dynamodb"
+import type { EventStore, Table, Transaction } from "effect-dynamodb"
 import { WorkflowConfigError } from "./Errors.js"
-import { HandlerFailed, type HookInternals, registerHook } from "./internal/HookInternals.js"
+import {
+  defectCode,
+  HandlerFailed,
+  type HookInternals,
+  hookStorage,
+  registerHook,
+  withoutDriverStorage,
+} from "./internal/HookInternals.js"
 
 /** Why this activation was claimed. The same values as the span attribute "workflow.reason". */
 export type Reason = "run" | "wake" | "handoff" | "takeover" | "cleanup"
@@ -66,7 +73,7 @@ export type Activation = {
 }
 
 /** A transaction item the claim (or park) commits with the engine's own. */
-export type Write = Transaction.TransactWriteOp | Transaction.TransactWriteUpdateOp
+export type Write = EventStore.AppendWriteOp | Transaction.TransactWriteUpdateOp
 
 export type Decision =
   | { readonly _tag: "Continue"; readonly writes?: ReadonlyArray<Write> }
@@ -122,36 +129,37 @@ export const layer = <E, R>(
     Hook,
     Effect.gen(function* () {
       const captured = yield* Effect.context<R>()
-      let tables = Context.empty() as Context.Context<never>
+      let services = hookStorage(captured) as Context.Context<never>
       const tableKeys = new Set<string>()
       for (const table of options?.tables ?? []) {
         if (typeof table !== "object" || table === null || table._tag !== "Table")
           return yield* tableError
         const config = yield* Effect.serviceOption(table.Tag)
         if (Option.isNone(config)) return yield* tableError
-        tables = Context.add(tables, table.Tag, config.value) as Context.Context<never>
+        services = Context.add(services, table.Tag, config.value) as Context.Context<never>
         tableKeys.add(table.Tag.key)
       }
       const invoke: HookInternals["invoke"] = (activation, driver) =>
         Effect.suspend(() => onActivation(activation)).pipe(
-          Effect.catchCause((cause) =>
-            Effect.fail(
-              new HandlerFailed({
-                kind: cause.reasons.some((reason) => reason._tag === "Fail")
-                  ? "failure"
-                  : cause.reasons.some((reason) => reason._tag === "Die")
-                    ? "defect"
-                    : "interrupt",
-              }),
-            ),
-          ),
+          Effect.catchCause((cause) => {
+            const kind = cause.reasons.some((reason) => reason._tag === "Fail")
+              ? "failure"
+              : cause.reasons.some((reason) => reason._tag === "Die")
+                ? "defect"
+                : "interrupt"
+            const code = kind === "defect" ? defectCode(cause) : undefined
+            return Effect.fail(new HandlerFailed({ kind, ...(code && { code }) }))
+          }),
           Effect.updateContext<never, R>(
             (current) =>
-              Context.merge(Context.merge(current, captured), driver) as Context.Context<R>,
+              Context.merge(
+                Context.merge(withoutDriverStorage(current), captured),
+                driver,
+              ) as Context.Context<R>,
           ),
         )
       const service = Object.freeze({}) as HookService
-      registerHook(service, { invoke, tables, tableKeys })
+      registerHook(service, { invoke, services, tableKeys })
       return service
     }),
   )

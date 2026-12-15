@@ -30,7 +30,7 @@ export type FailureCause =
 export class WorkflowActivationFailed extends Data.TaggedError("WorkflowActivationFailed")<{
   readonly operation: string
   readonly target: string
-  readonly cause: { readonly _tag: FailureCause }
+  readonly cause: { readonly _tag: FailureCause; readonly code?: string }
 }> {
   readonly code = "EDD-9194"
 }
