@@ -1,6 +1,6 @@
 # Activation fence, current activation and stream appends in hook writes (#306)
 
-**Status.** Design, waiting for the owner's decisions in §2. Nothing is implemented. It follows `docs/designs/workflow-activation-hook.md` (#302, called "the hook design" below) and is written against `main` at `b5801d50`, release 1.51.0. All line numbers are for that commit. Files named without a path are `packages/effect-dynamodb-workflow/src/` (`ActivationHook.ts`, `DynamoWorkflow.ts`) and its `internal/` (`Execution.ts`, `Storage.ts`, `Live.ts`, `Supervisor.ts`, `HookInternals.ts`, `ActivationErrors.ts`, `Driver.ts`, `Engine.ts`, `Queue*.ts`), or `packages/effect-dynamodb/src/` (`Transaction.ts`, `EventStore.ts`) and its `internal/` (`TransactWriteOps.ts`, `BlobLedger.ts`, `Capacity.ts`, `OffloadWrite.ts`).
+**Status.** Design, approved with every recommendation in §2. Nothing is implemented yet. It follows `docs/designs/workflow-activation-hook.md` (#302, called "the hook design" below) and is written against `main` at `b5801d50`, release 1.51.0. All line numbers are for that commit. Files named without a path are `packages/effect-dynamodb-workflow/src/` (`ActivationHook.ts`, `DynamoWorkflow.ts`) and its `internal/` (`Execution.ts`, `Storage.ts`, `Live.ts`, `Supervisor.ts`, `HookInternals.ts`, `ActivationErrors.ts`, `Driver.ts`, `Engine.ts`, `Queue*.ts`), or `packages/effect-dynamodb/src/` (`Transaction.ts`, `EventStore.ts`) and its `internal/` (`TransactWriteOps.ts`, `BlobLedger.ts`, `Capacity.ts`, `OffloadWrite.ts`).
 
 **Decision.** Three additions, in order of importance:
 
@@ -56,7 +56,7 @@ Each row says whether the item is in, out, or in but changed from the issue's te
 | D13 | Version conflict or sealed stream on a hook's append | **In** | The hook runs again on a fresh snapshot. If it keeps losing, the ticket is deferred by `retryMs` (`EDD-9194`, cause `CallerConditionsLost`) and nothing is claimed | Existing rule, no new branch. A sealed stream never becomes unsealed, so a hook that doesn't read the seal is deferred forever. That is a bug in the hook, and the warning in D17 shows it. `readLatest` reports the seal; `currentVersion` doesn't. |
 | D14 | "Same behaviour as `EventStream.append`" | **Changed** | Same version check, event items, inline snapshot, seal, metadata and timestamps. `idempotency`, `additionalItems`, `headProof` and an empty event list stay refused | `appendOp` has refused these since it was added (`EventStore.ts:5132-5146`). The hook's items sit beside the append in `writes`, so nothing is lost. |
 | D15 | Declared tables | **In** | The stream's table must be in `ActivationHook.layer`'s `tables`, and can't be the workflow store's table (`EDD-9193`, problems `table` and `store`) | The rule every other item follows. The op gains an internal reference to its table, and the check itself doesn't change. |
-| D16 | Missing `BlobStore` or compressor for an appended stream | **Changed** | Deferred before anything is uploaded or sent (`EDD-9194`, cause `HookDefect`), with the configuration code (`EDD-9115` or `EDD-9078`) in the warning | The issue asks for a clear configuration error. The streams a hook will append to aren't known when its layer is built, so the first decision is the earliest point. Failing at startup would need a new `streams` option that repeats the handler. |
+| D16 | Missing `BlobStore` or compressor for an appended stream | **Changed** | A hook that binds its stream when its layer is built fails at startup, through the check `EventStore.bind` already makes. The guide's example does this. Otherwise (an unbound stream, or a `bind` in the handler) the ticket is deferred before anything is uploaded or sent (`EDD-9194`, cause `HookDefect`), with the configuration code (`EDD-9115` or `EDD-9078`) in the warning | The issue asks for a clear configuration error. Binding at startup gives one with no new option. The streams an unbound hook will append to aren't known when its layer is built, so its first decision is the earliest point. A bucket that doesn't exist or refuses access is another matter: it is found by the first upload, and stays a retryable storage error |
 | D17 | The deferral warning names its cause | **In, found while designing** | Add `workflow.problem` or `workflow.cause`, and `workflow.defect` when the defect's message starts with a library code | Today the warning holds only `EDD-9193` or `EDD-9194` (`Execution.ts:730-736`), so D16 would be invisible. Values stay out: only fixed names and codes are logged. |
 | D18 | Uploads of a claim that its time budget stopped before the send | **In, found while designing** | Mark that refusal as "not sent", so the upload is deleted | Today an offloaded **entity** item's object is kept and reported as `inDoubt`, though nothing was sent. A stream append's is usually deleted already, because it uploads before the engine's first budget check (§4.11). One line plus an internal export. |
 | D19 | Offloaded entity put in a hook with no `BlobStore` | **In, found while designing** | Treat it as a refused item: deferred (`EDD-9194`, cause `CallerItemsRefused`) | Today it is a retryable storage error, so the ticket stays due and every delivery repeats it. One case in `attribute`. |
@@ -119,7 +119,7 @@ export type Write = EventStore.AppendWriteOp | Transaction.TransactWriteUpdateOp
 
 ### 3.3 Usage
 
-The examples share these definitions. They compiled against a prototype of §4.
+The examples share these definitions. They compiled against a prototype of §4, apart from the retry in the first and binding the stream in the layer in the third, which were added at approval.
 
 ```ts
 const AppTable = Table.make({ schema: AppSchema, entities: { Reports } })
@@ -132,7 +132,7 @@ const ImportRuns = EventStore.makeStream({
 })
 ```
 
-**A fenced write in an activity.** The fence goes first, so a stale activation shows as position 0. The put is keyed by the execution, so running the activity twice writes the same row.
+**A fenced write in an activity.** The fence goes first, so a stale activation shows as position 0. The put is keyed by the execution, so running the activity twice writes the same row. A lease renewal or another write of this execution can cancel the transaction for a moment, with nothing written (§4.5). Without the retry, that conflict would be recorded as the activity's result and stay. Each try builds a new fence.
 
 ```ts
 const saveReport = (executionId: string, rows: number) =>
@@ -141,7 +141,16 @@ const saveReport = (executionId: string, rows: number) =>
     execute: Effect.gen(function* () {
       const fence = yield* DynamoWorkflow.activationFence
       yield* Transaction.transactWrite([fence, Reports.put({ executionId, rows })])
-    }).pipe(Effect.orDie),
+    }).pipe(
+      Effect.retry({
+        while: (error) =>
+          error._tag === "TransactionCancelled" &&
+          error.reasons.some((reason) => reason.code === "TransactionConflict"),
+        schedule: Schedule.exponential("20 millis").pipe(Schedule.jittered),
+        times: 4,
+      }),
+      Effect.orDie,
+    ),
   })
 ```
 
@@ -156,34 +165,38 @@ const recordFile = (executionId: string, key: string) =>
   })
 ```
 
-**A hook that records a lost activation, and closes the run after five.**
+**A hook that records a lost activation, and closes the run after five.** The stream is bound when the layer is built, not in the handler. `EventStore.bind` checks the stream's `BlobStore` and compressors, so a missing one stops startup instead of deferring every claim (D16).
 
 ```ts
-const recordLosses = ActivationHook.layer(
-  (activation) =>
-    Effect.gen(function* () {
-      const died = Option.filter(activation.predecessor, (p) => p.disposition === "ownerDeath")
-      if (Option.isNone(died)) return ActivationHook.Continue()
+const recordLosses = Layer.unwrap(
+  Effect.gen(function* () {
+    const runs = yield* EventStore.bind(ImportRuns)
+    return ActivationHook.layer(
+      (activation) =>
+        Effect.gen(function* () {
+          const died = Option.filter(activation.predecessor, (p) => p.disposition === "ownerDeath")
+          if (Option.isNone(died)) return ActivationHook.Continue()
 
-      const runs = yield* EventStore.bind(ImportRuns)
-      const id = { executionId: activation.executionId }
-      const { version, seal } = yield* runs.readLatest(id, { consistentRead: true })
-      const lost = new ActivationLost({ epoch: died.value.epoch })
-      const reason = "too many lost activations"
-      // A pending resume turns a park into a claim that still commits its writes: don't seal then.
-      const close = activation.stalls.deaths >= 5 && !activation.resumeRequested
+          const id = { executionId: activation.executionId }
+          const { version, seal } = yield* runs.readLatest(id, { consistentRead: true })
+          const lost = new ActivationLost({ epoch: died.value.epoch })
+          const reason = "too many lost activations"
+          // A pending resume turns a park into a claim that still commits its writes: don't seal then.
+          const close = activation.stalls.deaths >= 5 && !activation.resumeRequested
 
-      // A closed run takes no more events: an append to it would lose every attempt.
-      if (seal !== undefined)
-        return close ? ActivationHook.Park({ reason }) : ActivationHook.Continue()
-      if (!close)
-        return ActivationHook.Continue({ writes: [runs.appendOp(id, [lost], version)] })
-      return ActivationHook.Park({
-        reason,
-        writes: [runs.appendOp(id, [lost, new RunClosed({ reason })], version, { seal: true })],
-      })
-    }),
-  { tables: [AppTable] },
+          // A closed run takes no more events: an append to it would lose every attempt.
+          if (seal !== undefined)
+            return close ? ActivationHook.Park({ reason }) : ActivationHook.Continue()
+          if (!close)
+            return ActivationHook.Continue({ writes: [runs.appendOp(id, [lost], version)] })
+          return ActivationHook.Park({
+            reason,
+            writes: [runs.appendOp(id, [lost, new RunClosed({ reason })], version, { seal: true })],
+          })
+        }),
+      { tables: [AppTable] },
+    )
+  }),
 )
 ```
 
@@ -359,7 +372,7 @@ A nested append packs, compresses and uploads while it is being built. A **bound
 
 1. The unbound op carries the stream's existing first-use check, `_check` (`firstUseCheck`, `EventStore.ts:3463-3468`; absent when the stream neither packs with a codec nor offloads, and on a bound op, whose services `bind` has checked).
 2. After `checkDecision` passes, `consult` runs each write's `_check` with only the hook's services. A failure takes the existing `failed("HookDefect")` path: nothing is uploaded or sent, and the ticket is deferred.
-3. When `EventStore.bind` itself dies in the handler, it is already a `HookDefect`.
+3. When `EventStore.bind` itself dies in the handler, it is already a `HookDefect`. When it dies while the hook's layer is built, the layer fails and nothing starts: the form the guide recommends.
 4. In both cases the warning gets `workflow.defect: "EDD-9115"` (or `EDD-9078`, `EDD-9146`). The code is taken from the defect's message with `/^\[(EDD-\d{4})\]/` and nothing else of it is kept. `HandlerFailed` and `WorkflowActivationFailed.cause` gain an optional `code` to carry it.
 
 An offloaded **entity** put without a store fails differently, with a `BlobStoreError` whose reason is `NotProvided` (`OffloadWrite.ts:157`). `storageError` treats every `BlobStoreError` as retryable (`Storage.ts:316`). `attribute` gains a case: that reason is `terminal` (D19). Other reasons, such as a throttled or unavailable store, stay retryable storage errors.
@@ -508,7 +521,7 @@ Every case names the file it goes in. "Local" suites run on DynamoDB Local, and 
 - **H10** refuses an append on an undeclared table, bound or not (`table`), and one on the store's own table (`store`).
 - **H11** a park that a pending resume overrides commits the append with the claim.
 - **H12** an unbound offloading stream, an unbound offloaded entity put and an `EventStore.bind` in the handler use the hook layer's `BlobStore`, also when the driver's caller holds another one.
-- **H13** without a store in the hook layer's context, while the driver's caller holds one: deferred, no upload, no request beyond the deferral, and `workflow.defect` is `EDD-9115`, for an unbound op and for a `bind` that dies in the handler. The same for a missing compressor and `EDD-9078`.
+- **H13** without a store in the hook layer's context, while the driver's caller holds one: deferred, no upload, no request beyond the deferral, and `workflow.defect` is `EDD-9115`, for an unbound op and for a `bind` that dies in the handler. The same for a missing compressor and `EDD-9078`. A hook layer that binds such a stream while it is built fails to build, with `EDD-9115`, and no request is sent.
 - **H14** an offloaded entity put without a store is deferred with `CallerItemsRefused`. A throttled store stays a retryable storage error.
 - **H15** a claim stopped by its budget at the send, after an offloaded entity item's upload, leaves no object and reports none (on 1.51.0 it leaves one). The same for a stream append, stopped at the read of H, which passes before the change too.
 - **H16** every warning holds its problem or cause, and no text from the hook's own error.
@@ -576,7 +589,7 @@ Each step builds, passes its tests and can be reviewed alone. Steps 2 and 3 don'
 4. **Appends in hook writes.** `ActivationHook.ts` (`Write`, the captured services, hiding the driver's), `internal/HookInternals.ts` (`tables` becomes `services`), `internal/Storage.ts` (`Write`, `commit` calls `transactWriteAppends` and hides the driver's services from caller items), `internal/Execution.ts` (`entityOf`, the `_check` loop in `consult`). Tests H1–H12, H17, Y1, Y2, C5–C12.
 5. **What the design found.** `internal/Storage.ts` (mark the budget's error), `internal/Execution.ts` (`NotProvided` in `attribute`; `workflow.problem`, `workflow.cause` and `workflow.defect` in the warning), `internal/ActivationErrors.ts`, `internal/HookInternals.ts` and `ActivationHook.ts` (the optional `code`). Tests H13–H16.
 6. **Documentation.**
-   - `examples/guide-workflow.ts` first: regions `fenced-activity`, `fenced-command` and `hook-append`, run by the walkthrough, with a test in `GuideActivation.test.ts`.
+   - `examples/guide-workflow.ts` first: regions `fenced-activity`, `fenced-command` and `hook-append`, run by the walkthrough, with a test in `GuideActivation.test.ts`. The fenced activity retries `TransactionConflict`, and the hook binds its stream while its layer is built (§3.3).
    - `guides/workflows.mdx`: a section "Fencing your own writes" after "Activation hook", with the rules of §1, the position rule, the `TransactionConflict` retry, and idempotency. In "Activation hook", appends and the services a hook layer captures. In "What commits exactly once", what an append counts as. In "Runtime and deployment permissions", `dynamodb:ConditionCheckItem` on the workflow table for whichever role sends a fence. In "Rolling it out", the new log fields.
    - `reference/api-reference.mdx` `:1414` and `:1506-1507`: `appendOp` also goes in a hook's `writes`.
    - `packages/effect-dynamodb-workflow/README.md`: one sentence each.
@@ -603,11 +616,12 @@ Each step builds, passes its tests and can be reviewed alone. Steps 2 and 3 don'
 13. Uploads for a claim use the claim's time.
 14. An object uploaded for a claim whose outcome is unknown stays until `BlobGc` collects it.
 
-**Open questions for the owner**
+**Decided at approval**
 
-1. D16: is a deferral with the code in the warning clear enough for a missing `BlobStore`, or should the layer fail at startup, at the price of listing the streams again?
-2. D9: is the separate-runtime limit acceptable? If not, the check carries the table name, and the shared builder changes by about six lines.
-3. D17–D19 fix behaviour that 1.51.0 already has. So does D24. They are small and the new feature makes them easier to meet, so they are included. They could go in a patch release first.
+1. D16: the guide's hook binds its stream when the layer is built, so a missing `BlobStore` stops startup. The deferral stays for hooks that don't.
+2. D9: the separate-runtime limit is accepted.
+3. D17–D19 and D24 ship in this change.
+4. The guide's fenced activity retries `TransactionConflict` with a new fence.
 
 **Code.** `EDD-9195` is allocated in `DESIGN.md` with this document. Another branch in flight (#305) also names it as the next free code but hasn't taken it. Whichever merges second must check.
 
