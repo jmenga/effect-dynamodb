@@ -901,3 +901,54 @@ describe("a list key over a date keyed through its encoder, on a plain call", ()
     }
   }
 })
+
+describe("a value folded from the key, escapeKeys off", () => {
+  it.effect(
+    "is checked on each row, so an earlier composite holding # can't imitate its segment",
+    () =>
+      Effect.gen(function* () {
+        const m = mini(
+          "off",
+          Schema.Struct({
+            id: Schema.String,
+            t: Schema.String,
+            channel: Schema.String,
+            status: Schema.Literals(["paid", "open"]),
+            day: Schema.String,
+          }),
+          {
+            index: "gsi1",
+            name: "orders",
+            pk: { field: "gsi1pk", composite: ["t"] },
+            sk: { field: "gsi1sk", composite: ["channel", "status", "day"] },
+          },
+        )
+        yield* Effect.gen(function* () {
+          const Minis = (yield* m.client).aggregates.Minis
+          yield* Minis.create({
+            id: "right",
+            t: "x",
+            channel: "web",
+            status: "paid",
+            day: "2026-03-06",
+          })
+          // Its key, `…#web#paid#open#2026-03-05`, is under the prefix `…#web#paid#`.
+          yield* Minis.create({
+            id: "wrong",
+            t: "x",
+            channel: "web#paid",
+            status: "open",
+            day: "2026-03-05",
+          })
+          expect(ids(yield* Minis.list({ t: "x", status: "paid" }))).toStrictEqual(["right"])
+          for (const maxSkips of [0, 1, 32]) {
+            const options = { within: { channel: { eq: "web" } }, maxSkips }
+            const explained = yield* Minis.explainList({ t: "x", status: "paid" }, options)
+            expect(explained.rowChecks).toContain("status")
+            const found = yield* Minis.list({ t: "x", status: "paid" }, options)
+            expect(ids(found)).toStrictEqual(["right"])
+          }
+        }).pipe(Effect.provide(m.layer))
+      }),
+  )
+})

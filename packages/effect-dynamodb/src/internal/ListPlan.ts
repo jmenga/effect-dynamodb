@@ -265,13 +265,10 @@ const listPlanner = (
   }
   const bounds: Record<string, unknown> = { ...within }
   for (const [field, value] of Object.entries(folded)) bounds[field] = { eq: value }
-  // With `escapeKeys` off, a folded value whose key text can hold `#` keeps the exact check a gap
-  // value had (§4.2): a key condition through it admits a longer value imitating its segment.
-  const alwaysChecked = new Set(
-    schema.escapeKeys === true
-      ? []
-      : Object.keys(folded).filter((field) => canHoldDelimiter(ctx, field)),
-  )
+  // With `escapeKeys` off, every folded value keeps the exact check a gap value had (§4.2): a key
+  // condition through it admits a row whose segment is imitated, by a longer value of its own or
+  // by an earlier composite's value holding `#` (`web#paid` then `open` reads as `web`, `paid`).
+  const alwaysChecked = new Set(schema.escapeKeys === true ? [] : Object.keys(folded))
   const prefix0 = `${DynamoSchema.composeCollectionKey(
     schema,
     list.name,

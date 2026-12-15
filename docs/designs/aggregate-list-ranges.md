@@ -215,10 +215,11 @@ The key's sort key values keep their meaning; `within` adds bounds after them.
   after a gap is folded into the plan as `{ eq: value }` (it was a root filter or a key-text match;
   as a bound it is the same test on the same key text, and the planner can use it in the key
   condition or a skip tuple). Without `within` it is matched as today. **With `escapeKeys` off**,
-  a folded value on a composite whose key text can hold `#` (`compositeValues` classifies it
-  `"open"`, §5.2) also keeps today's exact key-text check per row (`listGapMatch`'s rule, a row
-  check), because a key condition through it admits a longer value that imitates its segment
-  (`new` admitting `new#west#2025` when bounded on the next composite): folding must not change
+  every folded value also keeps today's exact key-text check per row (`listGapMatch`'s rule, a row
+  check), because a key condition through it admits a row whose segment is imitated: by a longer
+  value of its own (`new` admitting `new#west#2025` when bounded on the next composite), or by
+  an earlier composite's value holding `#` (`channel: "web#paid"` with `status: "open"` under
+  `…#web#paid#`, a literal `status` folded, round 2 of §19): folding must not change
   which roots a key matches, and with the check every plan (key, skip-scan at any budget, filter)
   returns what the gap match returns. A `within: { f: { eq } }` the caller writes is a pin, not a
   fold, and inherits the pins' documented limitation instead (§4.5).
@@ -1189,7 +1190,7 @@ before this design.
 | B1 | A call that plans nothing (no `within`, `within: {}`, a non-Z-order list) sends 1.50.1's requests | **in** *(coordinator)* | §9, pinned before any change. `onRequest` on it changes no request. One exception, a bug fix: a list key date keyed through its encoder (an epoch `storedAs`, a `DateTime.Zoned`), where 1.50.1 composed a key no write composed and found nothing (I10). |
 | B2 | Planned calls size requests as planned queries do (adaptive), not with `listRequestLimit` | **in** | One loop (§7.1); planned calls are new, so no sizing to keep. |
 | B3 | `maxPages` on `list` | **out** | Not in the issue; `limit` is `list`'s contract and `maxSkips` bounds probes. A follow-up if wanted (it would need a cursor rule when it stops a call; `Query` has one). |
-| B4 | Key sort key values beside `within`: leading pins as today; after a gap, folded into `{ eq }` (with `escapeKeys` off, plus today's exact key-text check on a composite that can hold `#`); on a Z-order list, exact values; given in both, `EDD-9093` | **in** | §4.2. Folding uses the gap match's test in the plan; the residual check keeps the result identical to the gap match at every probe budget. Without `within` a gap is matched as today (B1). |
+| B4 | Key sort key values beside `within`: leading pins as today; after a gap, folded into `{ eq }` (with `escapeKeys` off, plus today's exact key-text check on every folded value); on a Z-order list, exact values; given in both, `EDD-9093` | **in** | §4.2. Folding uses the gap match's test in the plan; the residual check keeps the result identical to the gap match at every probe budget. Without `within` a gap is matched as today (B1). |
 | B5 | `prefix: true` with `within`, or on a Z-order list: refused with `EDD-9093` | **in** | §4.2: a text `begins_with` the planner has no bound for, as `.where()` and `.within()` exclude each other. |
 | B6 | Skip-scan over a text tuple composite with `escapeKeys` off takes the filter plan, unlike an entity's | **changed** | §5.2: unlabelled keys lose the label check that sends a misparse to the filter fallback, so a value holding `#` would hide rows silently. A plan choice, not a fallback read. Alternative: accept the entities' documented limitation. |
 | B7 | Unlabelled keys bounded with `KEY_TOP`, not `KEY_MAX` | **in** | §5.1: an emoji-first value outsorts U+FFFF. |
