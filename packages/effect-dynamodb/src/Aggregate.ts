@@ -1810,9 +1810,6 @@ const buildAttrEncoders = (
  * against keys that do not exist. Keys therefore keep this exact behaviour,
  * and only the STORED attribute values gain the deeper encoding.
  */
-/** A date to ask a key encoder which form it keys a date in. */
-const EPOCH_SAMPLE = DateTime.makeUnsafe(0)
-
 const buildKeyAttrEncoders = (fields: Record<string, Schema.Top> | undefined): AttrEncoders => {
   const encoders: AttrEncoders = {}
   if (!fields) return encoders
@@ -3344,7 +3341,6 @@ const makeAggregate = <TSchema extends Schema.Top>(
   // given in the stored form is kept as it is. No other transformation: a value whose encoding
   // takes its own output is given in its stored form (B22).
   const listDateKeyEncoders: AttrEncoders = {}
-  const listEpochKeyFields = new Set<string>()
   for (const field of [
     ...(config.list?.pk.composite ?? []),
     ...(config.list?.sk.composite ?? []),
@@ -3357,8 +3353,6 @@ const makeAggregate = <TSchema extends Schema.Top>(
       dateAttrEncoder(fieldSchema, { mixedUnions: true, keyText: true }) !== undefined
     ) {
       setOwn(listDateKeyEncoders, field, encode)
-      // Keyed as an epoch (`storedAs` at the field), whose key text is the epoch its row stores.
-      if (typeof encode(EPOCH_SAMPLE) === "number") listEpochKeyFields.add(field)
     }
   }
   /** A list call's key in key form: its date values through their key encoders, then {@link keyRecord}. */
@@ -3450,13 +3444,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
       for (const attr of listConfig.sk.composite.slice(skValues.length)) {
         const keyForm = ownValue(listSkFilter, attr)
         if (keyForm === undefined) continue
-        // A date keyed as an epoch is stored as that epoch: the value its key text is composed from
-        // is the value the row holds, whichever form the call gave (a stored epoch included, which
-        // the attribute encoder of a `Schema.optional` date reads as another unit).
-        const value =
-          listEpochKeyFields.has(attr) && typeof keyForm === "number"
-            ? { stored: keyForm }
-            : rootStoredValue(attr, givenEntry(filter ?? {}, attr)?.value)
+        const value = rootStoredValue(attr, givenEntry(filter ?? {}, attr)?.value)
         if (
           value !== undefined &&
           (config.schema.casing === "preserve" || !KeyComposer.matchesTextPrefix(keyForm))

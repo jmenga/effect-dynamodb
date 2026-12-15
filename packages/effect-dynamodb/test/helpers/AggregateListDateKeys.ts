@@ -50,13 +50,15 @@ const epochScenarios = (
       other: LATER,
     },
     {
-      // Untyped: the types take `storedAs` on the date, not on its optional wrapper.
+      // Untyped: the types take `storedAs` on the date, not on its optional wrapper. Its stored
+      // epoch seconds after a gap is matched against the row as a read takes it, in another unit,
+      // as on 1.50.1: given as a date only there.
       name: `${unit} on a Schema.optional date`,
       field: (DynamoModel.storedAs(codec) as unknown as (field: Schema.Top) => Schema.Top)(
         Schema.optional(Schema.DateTimeUtc),
       ),
       created: AT,
-      values,
+      values: codec === DynamoModel.DateEpochSeconds ? [["date", AT]] : values,
       other: LATER,
     },
     {
