@@ -14,6 +14,24 @@ import { makeRecordingTable } from "./RecordingTable.js"
 
 export type Escape = "off" | "on"
 
+type Op = (...args: ReadonlyArray<any>) => Effect.Effect<any, any>
+
+/** A {@link mini} aggregate's operations, untyped: the model and list are the test's. */
+export type MiniAggregate = {
+  readonly create: Op
+  readonly get: Op
+  readonly update: Op
+  readonly delete: Op
+  readonly list: Op
+  readonly explainList: Op
+}
+
+/** The typed client {@link mini} binds, as far as the tests reach into it. */
+export type MiniClient = {
+  readonly aggregates: { readonly Minis: MiniAggregate; readonly Plain: MiniAggregate }
+  readonly tables: { readonly MainTable: { readonly rekey: Op } }
+}
+
 class MiniAnchor extends Schema.Class<MiniAnchor>("ListZOrderMiniAnchor")({
   anchorId: Schema.String,
 }) {}
@@ -49,11 +67,11 @@ export const mini = (escape: Escape, model: Schema.Top, list: unknown, extra: ob
   const MainTable = { ...Base, aggregates: { Minis } } as unknown as typeof Base
   const table = makeRecordingTable({ indexes: indexesOf(Table.definition(MainTable)) })
   const layer = Layer.merge(table.layer, MainTable.layer({ name: "list-zorder-mini" }))
-  const client: Effect.Effect<any, never, DynamoClient> = DynamoClient.make({
+  const client = DynamoClient.make({
     entities: { Anchors },
     aggregates: { Minis, Plain },
     tables: { MainTable },
-  } as never)
+  } as never) as unknown as Effect.Effect<MiniClient>
   return { table, layer, client }
 }
 
