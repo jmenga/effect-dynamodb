@@ -13,6 +13,12 @@ import { DynamoClient } from "../src/DynamoClient.js"
 import { decode as decodeCursor, encodeV2 } from "../src/internal/Cursor.js"
 import type { QueryRequestEvent } from "../src/Query.js"
 import * as Table from "../src/Table.js"
+import {
+  DATE_KEY_LISTS,
+  DATE_KEY_SCENARIOS,
+  dateKeyModel,
+  expectDateKeys,
+} from "./helpers/AggregateListDateKeys.js"
 import { mini } from "./helpers/AggregateListMini.js"
 import {
   type Escape,
@@ -874,6 +880,24 @@ describe("a date stored as an epoch in a list key", () => {
           }).pipe(Effect.provide(m.layer))
         }),
       )
+    }
+  }
+})
+
+describe("a list key over a date keyed through its encoder, on a plain call", () => {
+  for (const escape of ["off", "on"] as const) {
+    for (const scenario of DATE_KEY_SCENARIOS) {
+      for (const list of DATE_KEY_LISTS) {
+        it.effect(`${escape}, ${scenario.name}, ${list.name}: every call finds the root`, () =>
+          Effect.gen(function* () {
+            const m = mini(escape, dateKeyModel(scenario), list.list)
+            yield* Effect.gen(function* () {
+              const Minis = (yield* m.client).aggregates.Minis
+              yield* expectDateKeys(Minis, scenario, list)
+            }).pipe(Effect.provide(m.layer))
+          }),
+        )
+      }
     }
   }
 })

@@ -1011,6 +1011,8 @@ The prefix is composed as the key is, so it follows the schema's casing (case-in
 
 The key condition takes the list sort key values in order, up to the first composite not given. A value given after that gap matches an aggregate as it would in the key: whole, and by its key text, so the schema's casing applies to it as to the leading values. For a list keyed `sk: [league, season, name]`, `{ league: "bbl", name: "smith" }` reads the `bbl` aggregates and keeps those named `Smith`, as `{ league: "BBL", name: "SMITH" }` does under the default `lowercase` casing. DynamoDB can't compare text case-insensitively, so a text value after a gap is matched after the rows are read, before any aggregate is assembled; a number, or any value under a casing that doesn't fold text, is compared in the root-item filter. Either way the rows read are the same, and so is the read capacity. `limit` and `cursor` work as they do with `filter`, and with a gap `prefix` changes nothing.
 
+A date in the list key, partition or sort, is composed as the write composes it: as an epoch for a field stored as one (`DynamoModel.storedAs(DynamoModel.DateEpochMs)`), in its own zone for a `Schema.DateTimeZoned`. Give it as a date or in its stored form. Up to 1.50.1 a call without `within` composed such a date's UTC ISO text, and any call did in the list partition key, so it returned nothing.
+
 :::caution[Sharded lists cannot be resumed]
 With `list.cardinality`, the list index is spread across _n_ partitions and `list` fans out across all of them. `limit` bounds the merged result, but there is no resumable position across shards — `cursor` is always `None`, and passing one fails with a `ValidationError` (`EDD-9051`) rather than being silently ignored.
 :::

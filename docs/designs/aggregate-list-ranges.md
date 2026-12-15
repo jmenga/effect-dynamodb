@@ -243,7 +243,11 @@ The key's sort key values keep their meaning; `within` adds bounds after them.
 is put into key form exactly as 1.50.1's `list` puts a pin: `listKeyInput(field, value) =
 keyRecord({ [field]: value })[field]`, the aggregate's key-form normaliser (`text139: true`). One
 function serves pins (plain and planned), bounds and folded values, so a value means the same thing
-in the key and in `within`, on a plain and on a planned call. Composite row checks read the row
+in the key and in `within`, on a plain and on a planned call. A **date** composite of the list key,
+sort or partition, first takes the field's key encoder, as the write does: an epoch under
+`storedAs`, a zoned date's own zone (`listKeyRecord`). The encoder refuses its own output, so a
+value given in the stored form is kept as it is. 1.50.1's plain call skipped the encoder, composed a
+date's UTC ISO text and found no such root, and so did a planned call's partition key: fixed (I10). Composite row checks read the row
 through `listGapMatch`'s function, as today.
 
 **What that convention is, for a field whose encoding takes its own output.** The write composes a
@@ -902,6 +906,13 @@ root) and by its stored text (the root), as a leading pin, after a gap and in a 
 and asserts the same recorded list (the fixture has no such calls: they must equal the plain ones).
 A Z-order list's R2 call is new and has no 1.50.1 form; it is pinned in §11.2 instead.
 
+**One deliberate change, a bug fix (I10).** A list key date keyed through its encoder (an epoch
+under `storedAs`, a `DateTime.Zoned`) given as a date: 1.50.1 composed its UTC ISO text, a key no
+write composed, and returned nothing. Such a call now composes the write's text and sends other
+requests. The fixture has no such scenario and stays untouched; every other date form (UTC ISO,
+`DynamoModel.DateString`, `Schema.optional` of one, a mixed date union), each given as a date and
+in its stored form, was recorded on 1.50.1's source and on the fix and sends the same requests.
+
 ---
 
 ## 10. Adoption: changing a list's shape
@@ -1006,6 +1017,13 @@ and on.
 ### 11.2 `effect-dynamodb` unit
 
 - **Pin** (§9): `AggregateListRequests.test.ts` + fixture, before any source change.
+- **Date list keys** (I10, `AggregateListWithin.test.ts`, scenarios in
+  `test/helpers/AggregateListDateKeys.ts`): `DateEpochMs` and `DateEpochSeconds` (at the field,
+  under `Schema.optionalKey`, on a `Schema.optional` date, and inside `Schema.optional`, which keys
+  ISO text, B29) and `DateTimeZoned`, in a sort
+  key after another composite, a leading sort key and the partition key, under both settings: a
+  plain pin, a value after a gap, `prefix`, a complete key and a planned call each find the root,
+  given the date or its stored form, and find nothing for another date.
 - **Planner shape** (`WithinPlan.test.ts`): `listKeyShape` operands for every bound kind on first,
   middle and last composites; `KEY_TOP` above an emoji-first value, a `KEY_MAX` bound below it (the
   regression a labelled sentinel would cause); `entityKeyShape` operands equal to today's
@@ -1132,6 +1150,7 @@ and each cursor's key holds the full table and index key. No particular order am
 is asserted. These run on DynamoDB Local only: the recording table refuses a start or a page cut
 among rows of one index key by design (`startAmongTies`, `limitAmongTies`), so the unit scenarios
 use data without ties.
+The date list key scenarios (I10) run there too, each on its own table.
 The example (§14) runs against DynamoDB Local (gate 6).
 
 ---
@@ -1157,7 +1176,7 @@ before this design.
 | Q1 | Open question: more than one list index per aggregate *(coordinator)* | **out** | Independent of P1 and P2. A follow-up issue to file. |
 | Q2 | Open question: Z-order prefix segments follow the list key's casing *(coordinator)* | **in** | The list index definition carries no casing, so `effectiveCasing` is the schema's (§6.1). |
 | O1 | Out of scope: sharded lists | **out** | Planning across a sharded list's partitions is not built. A defined `within` or explicit `zorder` on `list.cardinality` is refused with `EDD-9104` (same meaning as for entity sharded indexes), nothing sent; the plain fan-out stays (§4.1 C3, §7.6). |
-| B1 | A call that plans nothing (no `within`, `within: {}`, a non-Z-order list) sends 1.50.1's requests | **in** *(coordinator)* | §9, pinned before any change. `onRequest` on it changes no request. |
+| B1 | A call that plans nothing (no `within`, `within: {}`, a non-Z-order list) sends 1.50.1's requests | **in** *(coordinator)* | §9, pinned before any change. `onRequest` on it changes no request. One exception, a bug fix: a list key date keyed through its encoder (an epoch `storedAs`, a `DateTime.Zoned`), where 1.50.1 composed a key no write composed and found nothing (I10). |
 | B2 | Planned calls size requests as planned queries do (adaptive), not with `listRequestLimit` | **in** | One loop (§7.1); planned calls are new, so no sizing to keep. |
 | B3 | `maxPages` on `list` | **out** | Not in the issue; `limit` is `list`'s contract and `maxSkips` bounds probes. A follow-up if wanted (it would need a cursor rule when it stops a call; `Query` has one). |
 | B4 | Key sort key values beside `within`: leading pins as today; after a gap, folded into `{ eq }` (with `escapeKeys` off, plus today's exact key-text check on a composite that can hold `#`); on a Z-order list, exact values; given in both, `EDD-9093` | **in** | §4.2. Folding uses the gap match's test in the plan; the residual check keeps the result identical to the gap match at every probe budget. Without `within` a gap is matched as today (B1). |
@@ -1324,10 +1343,6 @@ and runs the new example against DynamoDB Local.
   answer differently by the key condition and by the filter fallback (`maxSkips` changing which
   runs). Rare (a seconds encoding chosen for values with milliseconds); it goes with the B29 fix.
   On a Z-order list such a prefix is refused at load (§6.1); as a dimension it is exact (§6.5).
-- A plain list pin (no `within`) on a date stored as an epoch (`storedAs`) composes the ISO key
-  text, as on 1.50.1, so it misses the root; a planned call (`within`, or a folded value) puts the
-  value through the field's key encoder and finds it. Changing the plain call changes 1.50.1's
-  requests (B1); a separate fix.
 - An entity's Z-order dimension over `Schema.optional(Schema.NumberFromString)` is refused at
   `Entity.make` (`EDD-9088`), as on 1.50.1; a list binds it (§6.1). A separate fix for entities.
 
@@ -1370,7 +1385,7 @@ anything changed; each fix has a regression test that fails without it.
 
 | Finding | Severity | Disposition |
 |---|---|---|
-| I1: a date stored as an epoch (`storedAs`) in a list key, bounded or folded, composed ISO key text and found nothing (composite and Z-order prefix) | blocking | **Fixed.** A planned call puts a date key value through the field's key encoder, as the write and the row check do. The plain pin's miss is 1.50.1's and stays (B1, §17). |
+| I1: a date stored as an epoch (`storedAs`) in a list key, bounded or folded, composed ISO key text and found nothing (composite and Z-order prefix) | blocking | **Fixed.** A planned call puts a date key value through the field's key encoder, as the write and the row check do. The plain call's miss, 1.50.1's, is fixed too (I10). |
 | I2: `rekey` backfilled a date dimension from the value re-encoded (whole seconds) where the row holds ISO text with milliseconds, and bounds were rounded to seconds | blocking | **Fixed.** An in-place rewrite composes date dimensions from the row as read (§10.2), and an unfilterable epoch-seconds dimension is quantized from the exact bound (§6.5). |
 | I3: `maxSkips` changed results for a `Schema.optional` epoch-seconds date with milliseconds | blocking | **Z-order prefix: fixed** by refusing that prefix at load (`EDD-9088`, §6.1, B23). **Composite list: named limit** (§17): it is B29's key-text drift, which the B29 fix resolves. |
 | I4: a cursor of a value folded from the key resumed the same value given as an `{ eq }` bound | blocking | **Fixed.** The fingerprint names the folded values (§8). |
@@ -1384,4 +1399,5 @@ anything changed; each fix has a regression test that fails without it.
 | S3: a cursor's position could carry any attribute into `ExclusiveStartKey` | major | **Fixed.** A position naming anything but the table and list key attributes is `EDD-9094` with nothing sent (§8). |
 | S4: a non-finite number bound died in expression compilation | major | **Fixed.** It is a `ValidationError` (`EDD-9092`), nothing sent, on lists and entities alike. |
 | S5: a row check's error held the stored value | major | **Fixed.** The errors carry the field and reason only. |
+| I10: a plain list call (a pin, a value after a gap, `prefix`) over a date keyed through its encoder (an epoch `storedAs`, a `DateTime.Zoned`), and any call over such a date in the list partition key, composed the date's UTC ISO text and found nothing (1.50.1's; left as a named limit by the first round) | major | **Fixed.** Every list call puts a list key date through the field's key encoder (§4.3). Requests change for that case only (§9, B1); a value after a gap keyed as an epoch is compared as the epoch its row stores. |
 

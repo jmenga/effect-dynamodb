@@ -14,6 +14,13 @@ import { Config, DateTime, Effect, Option } from "effect"
 import { afterAll, beforeAll, describe, expect } from "vitest"
 import { DynamoClient } from "../src/DynamoClient.js"
 import {
+  DATE_KEY_LISTS,
+  DATE_KEY_SCENARIOS,
+  dateKeyModel,
+  expectDateKeys,
+} from "./helpers/AggregateListDateKeys.js"
+import { miniOn } from "./helpers/AggregateListMini.js"
+import {
   client,
   type Escape,
   idsInKeyOrder,
@@ -223,4 +230,29 @@ for (const escape of ["off", "on"] as Array<Escape>) {
       ),
     )
   })
+}
+
+// A list key over a date keyed through its encoder (#305 §19, I10): every list call finds the root a
+// write composed, for the date and its stored form, on DynamoDB Local.
+for (const escape of ["off", "on"] as Array<Escape>) {
+  describeConnected(
+    `Aggregate.list over a date keyed through its encoder, escapeKeys ${escape}`,
+    () => {
+      for (const scenario of DATE_KEY_SCENARIOS) {
+        for (const list of DATE_KEY_LISTS) {
+          it.effect(`${scenario.name}, ${list.name}: every call finds the root`, () => {
+            const name = `list-date-keys-${escape}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+            const m = miniOn(escape, dateKeyModel(scenario), list.list, ClientLayer, name)
+            return Effect.gen(function* () {
+              const db = yield* m.client
+              yield* db.tables.MainTable.create()
+              yield* expectDateKeys(db.aggregates.Minis, scenario, list).pipe(
+                Effect.ensuring(Effect.ignore(db.tables.MainTable.delete())),
+              )
+            }).pipe(Effect.provide(m.layer))
+          })
+        }
+      }
+    },
+  )
 }

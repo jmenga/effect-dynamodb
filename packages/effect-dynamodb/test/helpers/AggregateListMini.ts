@@ -29,19 +29,17 @@ export type MiniAggregate = {
 /** The typed client {@link mini} binds, as far as the tests reach into it. */
 export type MiniClient = {
   readonly aggregates: { readonly Minis: MiniAggregate; readonly Plain: MiniAggregate }
-  readonly tables: { readonly MainTable: { readonly rekey: Op } }
+  readonly tables: {
+    readonly MainTable: { readonly rekey: Op; readonly create: Op; readonly delete: Op }
+  }
 }
 
 class MiniAnchor extends Schema.Class<MiniAnchor>("ListZOrderMiniAnchor")({
   anchorId: Schema.String,
 }) {}
 
-/**
- * One aggregate over `model` with `list` (and `extra` options), on a fresh recording table, beside
- * `Plain`: the same root type and collection with no list, which writes roots as a release before
- * the list did.
- */
-export const mini = (escape: Escape, model: Schema.Top, list: unknown, extra: object = {}) => {
+/** The definitions {@link mini} and {@link miniOn} bind: the table and its typed client. */
+const miniDefinitions = (escape: Escape, model: Schema.Top, list: unknown, extra: object) => {
   const schema = DynamoSchema.make({ name: "lzm", version: 1, escapeKeys: escape === "on" })
   const Anchors = Entity.make({
     model: MiniAnchor,
@@ -65,14 +63,37 @@ export const mini = (escape: Escape, model: Schema.Top, list: unknown, extra: ob
   const Minis = make(model, { ...common, list })
   const Plain = make(model, common)
   const MainTable = { ...Base, aggregates: { Minis } } as unknown as typeof Base
-  const table = makeRecordingTable({ indexes: indexesOf(Table.definition(MainTable)) })
-  const layer = Layer.merge(table.layer, MainTable.layer({ name: "list-zorder-mini" }))
   const client = DynamoClient.make({
     entities: { Anchors },
     aggregates: { Minis, Plain },
     tables: { MainTable },
   } as never) as unknown as Effect.Effect<MiniClient>
+  return { MainTable, client }
+}
+
+/**
+ * One aggregate over `model` with `list` (and `extra` options), on a fresh recording table, beside
+ * `Plain`: the same root type and collection with no list, which writes roots as a release before
+ * the list did.
+ */
+export const mini = (escape: Escape, model: Schema.Top, list: unknown, extra: object = {}) => {
+  const { MainTable, client } = miniDefinitions(escape, model, list, extra)
+  const table = makeRecordingTable({ indexes: indexesOf(Table.definition(MainTable)) })
+  const layer = Layer.merge(table.layer, MainTable.layer({ name: "list-zorder-mini" }))
   return { table, layer, client }
+}
+
+/** {@link mini}'s aggregates on another client (DynamoDB Local), in the table `name`. */
+export const miniOn = <E, R>(
+  escape: Escape,
+  model: Schema.Top,
+  list: unknown,
+  clientLayer: Layer.Layer<DynamoClient, E, R>,
+  name: string,
+  extra: object = {},
+) => {
+  const { MainTable, client } = miniDefinitions(escape, model, list, extra)
+  return { layer: Layer.merge(clientLayer, MainTable.layer({ name })), client }
 }
 
 /** The stored root row of `id` in a {@link mini} table. */

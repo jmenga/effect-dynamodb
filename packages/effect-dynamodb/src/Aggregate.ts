@@ -1810,6 +1810,9 @@ const buildAttrEncoders = (
  * against keys that do not exist. Keys therefore keep this exact behaviour,
  * and only the STORED attribute values gain the deeper encoding.
  */
+/** A date to ask a key encoder which form it keys a date in. */
+const EPOCH_SAMPLE = DateTime.makeUnsafe(0)
+
 const buildKeyAttrEncoders = (fields: Record<string, Schema.Top> | undefined): AttrEncoders => {
   const encoders: AttrEncoders = {}
   if (!fields) return encoders
@@ -3333,6 +3336,45 @@ const makeAggregate = <TSchema extends Schema.Top>(
     return Option.isSome(read) ? { ...row, ...read.value } : row
   }
 
+  // A list key composite that is a date takes its key encoder on every list call's values (#305):
+  // a write composes its key text from the date's encoded form (an epoch, under `storedAs`), so a
+  // pin, a value after a gap, a prefix or a bound of the date composes that text too, on a plain
+  // call and a planned one, in the partition key and the sort key. Up to 1.50.1 a plain call
+  // composed the date's ISO text and found no root. The encoder refuses its own output, so a value
+  // given in the stored form is kept as it is. No other transformation: a value whose encoding
+  // takes its own output is given in its stored form (B22).
+  const listDateKeyEncoders: AttrEncoders = {}
+  const listEpochKeyFields = new Set<string>()
+  for (const field of [
+    ...(config.list?.pk.composite ?? []),
+    ...(config.list?.sk.composite ?? []),
+  ]) {
+    const fieldSchema = ownValue(schemaFields, field)
+    const encode = ownValue(keyAttrEncoders, field)
+    if (
+      fieldSchema !== undefined &&
+      encode !== undefined &&
+      dateAttrEncoder(fieldSchema, { mixedUnions: true, keyText: true }) !== undefined
+    ) {
+      setOwn(listDateKeyEncoders, field, encode)
+      // Keyed as an epoch (`storedAs` at the field), whose key text is the epoch its row stores.
+      if (typeof encode(EPOCH_SAMPLE) === "number") listEpochKeyFields.add(field)
+    }
+  }
+  /** A list call's key in key form: its date values through their key encoders, then {@link keyRecord}. */
+  const listKeyRecord = (filter: Record<string, unknown> | undefined): Record<string, unknown> => {
+    const given = filter ?? {}
+    const keyed = keyRecord(given)
+    for (const field of Object.keys(listDateKeyEncoders)) {
+      const entry = givenEntry(given, field)
+      if (entry === undefined || entry.value == null) continue
+      const encoded: Record<string, unknown> = {}
+      setOwn(encoded, field, ownValue(listDateKeyEncoders, field)!(entry.value))
+      setOwn(keyed, field, ownValue(keyRecord(encoded), field))
+    }
+    return keyed
+  }
+
   /**
    * The plain list read's key and filter (1.50.1's), from the call's key and options: shared by
    * `list` and `explainList`. Fails as `list` fails before sending anything.
@@ -3372,7 +3414,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
           AGGREGATE_KEY.listPartition,
           config.schema,
           listConfig.pk.composite,
-          keyRecord(filter ?? {}),
+          listKeyRecord(filter),
         ),
       )
 
@@ -3381,7 +3423,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
       // numerics, so `String(5)` would look for `5` where `0000000000000005`
       // is stored, and escapes the key's text.
       const skValues: string[] = []
-      const listSkFilter = keyRecord(filter ?? {})
+      const listSkFilter = listKeyRecord(filter)
       for (const attr of listConfig.sk.composite) {
         if (ownValue(listSkFilter, attr) !== undefined)
           skValues.push(
@@ -3408,7 +3450,13 @@ const makeAggregate = <TSchema extends Schema.Top>(
       for (const attr of listConfig.sk.composite.slice(skValues.length)) {
         const keyForm = ownValue(listSkFilter, attr)
         if (keyForm === undefined) continue
-        const value = rootStoredValue(attr, givenEntry(filter ?? {}, attr)?.value)
+        // A date keyed as an epoch is stored as that epoch: the value its key text is composed from
+        // is the value the row holds, whichever form the call gave (a stored epoch included, which
+        // the attribute encoder of a `Schema.optional` date reads as another unit).
+        const value =
+          listEpochKeyFields.has(attr) && typeof keyForm === "number"
+            ? { stored: keyForm }
+            : rootStoredValue(attr, givenEntry(filter ?? {}, attr)?.value)
         if (
           value !== undefined &&
           (config.schema.casing === "preserve" || !KeyComposer.matchesTextPrefix(keyForm))
@@ -3474,24 +3522,6 @@ const makeAggregate = <TSchema extends Schema.Top>(
     config.list.sk.zorderHalf.layout !== undefined
       ? WithinPlan.makeZOrderPlans(config.list.sk.zorderHalf.layout)
       : undefined
-
-  // A list sort key composite that is a date takes its key encoder on a planned call's values
-  // (#305): a write composes its key text from the date's encoded form (an epoch, under
-  // `storedAs`), so a bound or pin of the date composes that text too. The encoder refuses its own
-  // output, so a value given in the stored form is kept as it is. No other transformation: a value
-  // whose encoding takes its own output is given in its stored form (B22).
-  const listDateKeyEncoders: AttrEncoders = {}
-  for (const field of config.list?.sk.composite ?? []) {
-    const fieldSchema = ownValue(schemaFields, field)
-    const encode = ownValue(keyAttrEncoders, field)
-    if (
-      fieldSchema !== undefined &&
-      encode !== undefined &&
-      dateAttrEncoder(fieldSchema, { mixedUnions: true, keyText: true }) !== undefined
-    ) {
-      setOwn(listDateKeyEncoders, field, encode)
-    }
-  }
 
   /** What the planned path reads of the aggregate (#305): its key form, row reads and model. */
   const listPlanContext = (pkValue: string): ListPlan.ListPlanContext => ({
@@ -3581,7 +3611,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
           AGGREGATE_KEY.listPartition,
           config.schema,
           listConfig.pk.composite,
-          keyRecord(filter ?? {}),
+          listKeyRecord(filter),
         ),
       )
       const pkValue = composeCollectionKey(config.schema, listConfig.name, listPkComposites)
