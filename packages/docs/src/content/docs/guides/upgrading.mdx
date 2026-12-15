@@ -136,7 +136,7 @@ A Z-order list, or any change to an aggregate's list shape, needs a maintenance 
 5. Run `rekey({ dryRun: true })`: it reports nothing to rewrite and no conflicts.
 6. Enable the readers, and retire the old GSI once nothing uses it.
 
-A list call with no `within` on a list declared as before sends exactly the requests it did.
+A list call with no `within` on a list declared as before sends exactly the requests it did, with one exception, a fix. A call giving a date for a list key composite that a write keys through the date's own encoder, an epoch under `DynamoModel.storedAs` (`DateEpochMs`, `DateEpochSeconds`) or a `Schema.DateTimeZoned` keyed in its own zone, composed the date's UTC ISO text, a key no write stored, and found nothing: as a partition key value, a sort key value, with `prefix: true`, or after a gap. It now composes the key the write stored, given the date or its stored form. A partition key, a sort key and a `prefix` send that key text, and an epoch after a gap is compared in the filter with the number the row stores, so those list reads change; each such call also reads the partition of every root it now finds. Every call that changes found nothing before. A date stored as UTC ISO text (`Schema.DateTimeUtc`, `DynamoModel.DateString`) sends what it did.
 
 ## Offloaded storage needs `escapeKeys` (1.43)
 

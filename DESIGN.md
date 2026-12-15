@@ -5519,7 +5519,9 @@ on a new attribute, composed on every root `Put`, sparse, prefix segments in the
 not on a sharded list). `explainList(key, options)` explains a
 call without sending, and `onRequest` sees each list-index request the call sends, probes included,
 never assembly's partition reads. A call that plans nothing sends exactly 1.50.1's requests and cursors
-(`test/fixtures/aggregate-list-requests-1.50.1.json`); a list key value keeps 1.50.1's conversion,
+(`test/fixtures/aggregate-list-requests-1.50.1.json`), except over a list key date a write keys
+through its encoder (an epoch `storedAs`, a `Schema.DateTimeZoned`), which composes the key the
+write stored where 1.50.1 found nothing; a list key value keeps 1.50.1's conversion,
 in the key and in `within` alike. A date dimension's level comes from the instant the root row
 persists. Planned
 calls emit v2 cursors with a list fingerprint naming the exact search, and take only those; a plan

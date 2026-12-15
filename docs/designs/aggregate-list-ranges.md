@@ -12,7 +12,7 @@ binding, `AggregateDefinition.listIndex`), `packages/effect-dynamodb` (`Aggregat
 `internal/ListPlan`), `packages/language-service` (a completion test only), `packages/docs`,
 `packages/effect-dynamodb/examples`.
 **Semver impact:** `minor`, lockstep across the five packages. Additive for callers: every
-existing `list` call sends exactly the requests it sends on 1.50.1 (§9). Every `Aggregate<…>`,
+existing `list` call sends exactly the requests it sends on 1.50.1 (§9), except a call over a list key date a write keys through its encoder, which found nothing and now composes the key the write stored (I10, §9). Every `Aggregate<…>`,
 `BoundAggregate<…>` and `ListOptions<…>` type a caller can write today still compiles, and a
 1.50.1 `ListOptions<Model>` value spreads into every new call (§4.6, compiled). One output-type
 change: `AggregateDefinition.listIndex.sk` gains an optional `type` (§6.4). Review: the design
@@ -910,10 +910,16 @@ root) and by its stored text (the root), as a leading pin, after a gap and in a 
 and asserts the same recorded list (the fixture has no such calls: they must equal the plain ones).
 A Z-order list's R2 call is new and has no 1.50.1 form; it is pinned in §11.2 instead.
 
-**One deliberate change, a bug fix (I10).** A list key date keyed through its encoder (an epoch
-under `storedAs`, a `DateTime.Zoned`) given as a date: 1.50.1 composed its UTC ISO text, a key no
-write composed, and returned nothing. Such a call now composes the write's text and sends other
-requests. The fixture has no such scenario and stays untouched; every other date form (UTC ISO,
+**One deliberate change, a bug fix (I10, accepted in round 2 of §19).** A list key date keyed
+through its encoder (an epoch under `storedAs`, `DateEpochMs` or `DateEpochSeconds`; a
+`Schema.DateTimeZoned` or `Schema.optional` of one, keyed in its own zone) given as a date: 1.50.1
+composed its UTC ISO text, a key no write composed, and returned nothing. Such a call now composes
+the key the write stored and sends other requests: as a partition key value or a sort key value
+(pin), with `prefix: true` (its `:pk` / `:skPrefix`), and after a gap, where an epoch is compared
+in the root-item filter with the number the row stores (a zoned date after a gap is matched on the
+rows, so its list read is unchanged); each also reads the partition of every root it now finds.
+Recorded on `3639155a` and on the fix, under both `escapeKeys` settings: every call that changes
+returned nothing on 1.50.1. The fixture has no such scenario and stays untouched; every other date form (UTC ISO,
 `DynamoModel.DateString`, `Schema.optional` of one, a mixed date union), each given as a date and
 in its stored form, was recorded on 1.50.1's source and on the fix and sends the same requests.
 
@@ -1412,6 +1418,6 @@ anything changed; each fix has a regression test that fails without it.
 | S3: a cursor's position could carry any attribute into `ExclusiveStartKey` | major | **Fixed.** A position naming anything but the table and list key attributes is `EDD-9094` with nothing sent (§8). |
 | S4: a non-finite number bound died in expression compilation | major | **Fixed.** It is a `ValidationError` (`EDD-9092`), nothing sent, on lists and entities alike. |
 | S5: a row check's error held the stored value | major | **Fixed.** The errors carry the field and reason only. |
-| I10: a plain list call (a pin, a value after a gap, `prefix`) over a date keyed through its encoder (an epoch `storedAs`, a `DateTime.Zoned`), and any call over such a date in the list partition key, composed the date's UTC ISO text and found nothing (1.50.1's; left as a named limit by the first round) | major | **Fixed.** Every list call puts a list key date through the field's key encoder (§4.3). Requests change for that case only (§9, B1): a pin, prefix or bound of a `Schema.DateTimeZoned` given as a date, and a date in the list partition key on a planned call, found nothing and now find the root; no call that found it sends another request. A value after a gap is still matched as 1.50.1 matched it, so a stored epoch-seconds value on a `Schema.optional` date with `storedAs` there (read as milliseconds) still misses: a named limit (§17). |
+| I10: a plain list call (a pin, a value after a gap, `prefix`) over a date keyed through its encoder (an epoch `storedAs`, a `DateTime.Zoned`), and any call over such a date in the list partition key, composed the date's UTC ISO text and found nothing (1.50.1's; left as a named limit by the first round) | major | **Fixed.** Every list call puts a list key date through the field's key encoder (§4.3). Requests change for that case only (§9, B1, which lists the calls; round 2 below): each found nothing and now finds the root; no call that found it sends another request. A value after a gap is still matched as 1.50.1 matched it, so a stored epoch-seconds value on a `Schema.optional` date with `storedAs` there (read as milliseconds) still misses: a named limit (§17). |
 | I11: an entity's Z-order range over `Schema.optional(Schema.NumberFromString)` or `BigIntFromString` was refused at `Entity.make` (`EDD-9088`), the list twin of I7 (1.50.1's; left as a named limit by the first round) | major | **Fixed.** A range over such a field binds to the number it holds (§6.1): the stored text its key form holds is read through the field (a codec of its own included, never parsed), for levels and row checks, and a bound takes the key form of the number. A byte width or literals entry over it binds as on 1.50.1, and no other entity request moves (`EntityZOrderPin` / `EntityWithinPin` unchanged). |
 
