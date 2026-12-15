@@ -1119,6 +1119,8 @@ const OrderSearch = Aggregate.make(Order, {
 })
 ```
 
+For the three searches a composite list keyed by region, channel, status and date can't serve with one order, a Z-order list declared `prefix: ["region"]`, `zorder: ["channel", "status", { field: "placedAt", from: "2020-01-01", unit: "days", bits: 16 }]` reads, over the orders above (`explainList` and `onRequest`): one region, channel and status between two dates, **one range**; one region in March, **8 ranges** (one per channel and status); any region in March, a skip-scan of the region, **4 probes and 24 ranges** (8 per region). Each range read holds only roots in the box, so nothing is read and discarded.
+
 The list sort key is then a binary (`B`) attribute, composed by every write of the root (`create`, and an `update` that rewrites the root). A key value on a Z-order list is exact: a prefix composite's pin, or a dimension's `{ eq }`. `within` bounds the dimensions, `in` on a literals dimension, and pins prefix composites the key doesn't give; a prefix composite left out is skip-scanned. A call with no sort key value and no bound reads the whole list partition, as before.
 
 ```typescript region="list-zorder-query" example="guide-aggregate-list-ranges.ts"

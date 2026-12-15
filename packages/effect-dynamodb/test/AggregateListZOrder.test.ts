@@ -24,6 +24,7 @@ import * as Entity from "../src/Entity.js"
 import { decode as decodeCursor, encodeV2 } from "../src/internal/Cursor.js"
 import type { QueryRequestEvent } from "../src/Query.js"
 import * as Table from "../src/Table.js"
+import { GUIDE_ORDERS, guideWorld } from "./helpers/AggregateListExample.js"
 import { mini, miniRoot } from "./helpers/AggregateListMini.js"
 import {
   type Escape,
@@ -996,6 +997,101 @@ describe("Z-order list keys from what the root row persists", () => {
             expect(yield* found({ gte: ms(1457) })).toStrictEqual([])
           }).pipe(Effect.provide(m.layer))
         }),
+    )
+  }
+})
+
+describe("the guide's range counts (design P2c)", () => {
+  // The issue's declaration over the example's orders. The recording table refuses a page cut
+  // among tied keys, so the first 24 (no two share a key) stand in for all 36: a count below
+  // depends on the regions present and the plan, not on how many roots share a range.
+  const march = {
+    between: [
+      DateTime.makeUnsafe("2026-03-01T00:00:00Z"),
+      DateTime.makeUnsafe("2026-03-31T23:59:59Z"),
+    ],
+  } as const
+  const searches = [
+    {
+      name: "one region, channel and status, a date range",
+      key: { tenant: "t1", region: "eu", channel: "web", status: "paid" },
+      within: {
+        placedAt: {
+          between: [
+            DateTime.makeUnsafe("2026-03-05T00:00:00Z"),
+            DateTime.makeUnsafe("2026-03-20T00:00:00Z"),
+          ],
+        },
+      },
+      expected: { plan: "precise", ranges: 1, probes: 0, reads: 1 },
+    },
+    {
+      name: "one region, March",
+      key: { tenant: "t1", region: "eu" },
+      within: { placedAt: march },
+      expected: { plan: "precise", ranges: 8, probes: 0, reads: 8 },
+    },
+    {
+      name: "any region, March",
+      key: { tenant: "t1" },
+      within: { placedAt: march },
+      expected: { plan: "skip-scan", ranges: 1, probes: 4, reads: 24 },
+    },
+  ] as const
+  for (const escapeKeys of [false, true]) {
+    it.effect(`escapeKeys ${escapeKeys}: each search's plan, ranges and requests`, () =>
+      Effect.gen(function* () {
+        const world = guideWorld(escapeKeys)
+        const table = makeRecordingTable({ indexes: indexesOf(Table.definition(world.MainTable)) })
+        yield* Effect.gen(function* () {
+          const db = yield* DynamoClient.make({
+            entities: { Customers: world.Customers },
+            aggregates: { OrderSearch: world.OrderSearch },
+            tables: { MainTable: world.MainTable },
+          })
+          const orders = GUIDE_ORDERS.slice(0, 24)
+          for (const order of orders) yield* db.aggregates.OrderSearch.create(order)
+          for (const search of searches) {
+            const options = { within: search.within }
+            const plan = yield* db.aggregates.OrderSearch.explainList(search.key, options)
+            table.take()
+            const events: Array<QueryRequestEvent> = []
+            const found = yield* db.aggregates.OrderSearch.list(search.key, {
+              ...options,
+              onRequest: (event) => Effect.sync(() => events.push(event)),
+            })
+            const sent = table.take()
+            const from = DateTime.toEpochMillis(search.within.placedAt.between[0])
+            const to = DateTime.toEpochMillis(search.within.placedAt.between[1])
+            const wanted = orders.filter(
+              (o) =>
+                Object.entries(search.key).every(
+                  ([field, value]) => (o as Record<string, unknown>)[field] === value,
+                ) &&
+                DateTime.toEpochMillis(o.placedAt) >= from &&
+                DateTime.toEpochMillis(o.placedAt) <= to,
+            )
+            expect({
+              plan: plan.plan,
+              ranges: plan.keyConditions.length,
+              probes: events.filter((event) => event.kind === "probe").length,
+              reads: events.filter((event) => event.kind === "read").length,
+            }).toStrictEqual(search.expected)
+            // A range holds only roots in the box: nothing read is discarded.
+            expect(
+              events
+                .filter((event) => event.kind === "read")
+                .reduce((sum, event) => sum + (event.scannedCount ?? 0), 0),
+            ).toBe(wanted.length)
+            // Every request to the list index is an event; one assembly read per root.
+            expect(sent.filter((r) => r.input.IndexName === "gsi2").length).toBe(events.length)
+            expect(sent.filter((r) => r.input.IndexName === undefined).length).toBe(wanted.length)
+            expect(sorted(found.data.map((o) => o.orderId))).toStrictEqual(
+              sorted(wanted.map((o) => o.orderId)),
+            )
+          }
+        }).pipe(Effect.provide(Layer.merge(table.layer, world.MainTable.layer({ name: "guide" }))))
+      }),
     )
   }
 })
