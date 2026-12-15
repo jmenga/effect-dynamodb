@@ -1186,3 +1186,61 @@ describe("a Z-order list over a timestamp the model doesn't declare", () => {
     }
   }
 })
+
+describe("rekey places a stamp a root row holds by its instant", () => {
+  for (const escape of ["off", "on"] as const) {
+    for (const [named, fields, timestamps, stamp] of [
+      ["declared", { createdAt: Schema.optional(DynamoModel.DateEpochSeconds) }, true, "createdAt"],
+      ["generated", {}, { created: DynamoModel.DateEpochSeconds }, "createdAt"],
+      [
+        "renamed",
+        { madeAt: Schema.optional(DynamoModel.DateEpochSeconds) },
+        { created: "madeAt" },
+        "madeAt",
+      ],
+    ] as const) {
+      it.effect(
+        `${escape}, ${named}: rekey places a stamp a row holds as text by its instant`,
+        () =>
+          Effect.gen(function* () {
+            const m = mini(
+              escape,
+              Schema.Struct({ id: Schema.String, t: Schema.String, ...fields }),
+              listOver({ zorder: [sinceNewYear(stamp)] }),
+              { timestamps },
+            )
+            yield* Effect.gen(function* () {
+              const db = yield* m.client
+              // Written before #241 and before the list: the stamp as ISO text, milliseconds kept.
+              yield* db.aggregates.Plain.create({ id: "old", t: "x" })
+              const raw = yield* DynamoClient
+              const { gsi1pk: _p, gsi1sk: _s, ...before } = yield* miniRoot("old")
+              yield* raw.putItem({
+                TableName: "list-zorder-mini",
+                Item: { ...before, [stamp]: { S: "2026-01-01T00:00:01.456Z" } },
+              })
+              expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(1)
+              expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(0)
+              // The address of the instant the row holds, 1,456 ms into the window.
+              expect([...((yield* miniRoot("old")).gsi1sk!.B as Uint8Array)]).toStrictEqual([
+                0, 0, 0x05, 0xb0,
+              ])
+              expect(ids(yield* db.aggregates.Minis.list({ t: "x" }))).toStrictEqual(["old"])
+              if (named !== "generated") {
+                // Such a root may hold the text a release before #241 stored: bounds see its
+                // milliseconds.
+                const found = (bound: object) =>
+                  Effect.map(
+                    db.aggregates.Minis.list({ t: "x" }, { within: { [stamp]: bound } }),
+                    ids,
+                  )
+                expect(yield* found({ eq: ms(1456) })).toStrictEqual(["old"])
+                expect(yield* found({ eq: ms(1000) })).toStrictEqual([])
+                expect(yield* found({ gt: ms(1000) })).toStrictEqual(["old"])
+              }
+            }).pipe(Effect.provide(m.layer))
+          }),
+      )
+    }
+  }
+})

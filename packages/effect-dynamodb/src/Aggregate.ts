@@ -11540,19 +11540,20 @@ const buildDynamoItems = (
           }
           if (isZOrderList(config.list)) {
             // A Z-order list (#305 §6.2): the binary key, composed from the key form a string list
-            // composes from, except a date dimension, whose level is the instant the row persists
-            // (the stored attribute, or the stamp this write stores). A value no level holds is
-            // recorded, not thrown: only a write that sends the root refuses it (`EDD-9092`).
+            // composes from, except a date dimension, whose level is the instant the row persists:
+            // on a root `rekey` rewrites in place, the attribute as read, a stamp included (one
+            // kept in another form, as `inStampForm` writes it, can drop its milliseconds); on a
+            // write of the root, the stamp it stores, else the attribute. A value no level holds
+            // is recorded, not thrown: only a write that sends the root refuses it (`EDD-9092`).
             try {
               attrs[config.list.sk.field] = composeListZOrderSk(
                 schema,
                 config.list,
                 listKeyValues,
                 (field) =>
-                  ownValue(stamped, field) ??
-                  (rootRead !== undefined
-                    ? ownValue(rootRead, field)
-                    : ownValue(item.attributes, field)),
+                  rootRead !== undefined
+                    ? (ownValue(rootRead, field) ?? ownValue(stamped, field))
+                    : (ownValue(stamped, field) ?? ownValue(item.attributes, field)),
               )
             } catch (error) {
               if (!(error instanceof ZOrderValueError)) throw error
