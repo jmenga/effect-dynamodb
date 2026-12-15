@@ -1,0 +1,3143 @@
+{
+  "version": "1.50.1",
+  "cases": {
+    "off": {
+      "explained": [
+        {
+          "index": "gsi1",
+          "plan": "jump",
+          "reason": "exact plan over maxRanges",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "skip-scan",
+          "reason": "skip tuple: region; jump inside each tuple (exact plan over maxRanges)",
+          "keyConditions": [
+            {
+              "exact": false
+            }
+          ],
+          "filter": "(total >= 50) AND (total <= 600)",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "5",
+                    "60"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "0",
+                    "511"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.5001918983985206,
+            "exactRanges": "over-cap"
+          },
+          "maxSkips": 32
+        },
+        {
+          "index": "gsi1",
+          "plan": "naive",
+          "reason": "explicit strategy",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "jump",
+          "reason": "explicit strategy",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "precise",
+          "reason": "explicit strategy",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000100",
+              "upper": "0x00026575000eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575002100",
+              "upper": "0x00026575002eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575010100",
+              "upper": "0x00026575010eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575012100",
+              "upper": "0x00026575012eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575024100",
+              "upper": "0x00026575024eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575026100",
+              "upper": "0x00026575026eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575034100",
+              "upper": "0x00026575034eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575036100",
+              "upper": "0x00026575036eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575040100",
+              "upper": "0x00026575040eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575042100",
+              "upper": "0x00026575042eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575050100",
+              "upper": "0x00026575050eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575052100",
+              "upper": "0x00026575052eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575064100",
+              "upper": "0x00026575064eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575066100",
+              "upper": "0x00026575066eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575074100",
+              "upper": "0x00026575074eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575076100",
+              "upper": "0x00026575076eff",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "jump",
+          "reason": "exact plan over maxRanges",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        }
+      ],
+      "cursors": [
+        "v2.eyJ2IjoyLCJmIjoiZTVkNGNmMGMiLCJzIjoianVtcCIsImsiOnsiZ3NpMXBrIjp7IlMiOiIkcGlueiN2MSNvcmRlciN0ZW5hbnRfdCJ9LCJnc2kxc2siOnsiQiI6IkFBSmxkUUFEMHc9PSJ9LCJwayI6eyJTIjoiJHBpbnojdjEjb3JkZXIjaWRfbzEifSwic2siOnsiUyI6IiRwaW56I3YxI29yZGVyIn19fQ",
+        "v2.eyJ2IjoyLCJmIjoiZTVkNGNmMGMiLCJzIjoianVtcCIsImsiOnsiZ3NpMXBrIjp7IlMiOiIkcGlueiN2MSNvcmRlciN0ZW5hbnRfdCJ9LCJnc2kxc2siOnsiQiI6IkFBSmxkUUF1bmc9PSJ9LCJwayI6eyJTIjoiJHBpbnojdjEjb3JkZXIjaWRfbzcifSwic2siOnsiUyI6IiRwaW56I3YxI29yZGVyIn19fQ",
+        "v2.eyJ2IjoyLCJmIjoiMGJkODMyNTkiLCJzIjoic2tpcC1zY2FuIiwidCI6eyJCIjoiQUFKbGRRPT0ifSwiZCI6MX0"
+      ],
+      "ids": [
+        [
+          "o1"
+        ],
+        [
+          "o7"
+        ],
+        [
+          "o1",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ]
+      ],
+      "requests": [
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQAD0w=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          {
+            "gsi1pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            "gsi1sk": {
+              "B": {
+                "$bytes": "AAJldQAD0w=="
+              }
+            },
+            "pk": {
+              "S": "$pinz#v1#order#id_o1"
+            },
+            "sk": {
+              "S": "$pinz#v1#order"
+            }
+          },
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQAO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQAhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQAu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQEBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQEO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQEhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQEu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQJBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQJO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQJhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQJu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQNBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQNO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQNhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQNu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQQBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQQO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQQhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQQu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQUBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQUO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQUhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQUu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQZBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQZO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQZhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQZu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQdBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQdhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk",
+          null,
+          {
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            }
+          },
+          null,
+          "#sk",
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e0 >= :e1) AND (#e2 <= :e3))",
+          {
+            "#eddE": "__edd_e__",
+            "#e0": "total",
+            "#e2": "total",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e1": {
+              "N": "50"
+            },
+            ":e3": {
+              "N": "600"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQAAiA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQb/1w=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ]
+      ]
+    },
+    "on": {
+      "explained": [
+        {
+          "index": "gsi1",
+          "plan": "jump",
+          "reason": "exact plan over maxRanges",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "skip-scan",
+          "reason": "skip tuple: region; jump inside each tuple (exact plan over maxRanges)",
+          "keyConditions": [
+            {
+              "exact": false
+            }
+          ],
+          "filter": "(total >= 50) AND (total <= 600)",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "5",
+                    "60"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "0",
+                    "511"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.5001918983985206,
+            "exactRanges": "over-cap"
+          },
+          "maxSkips": 32
+        },
+        {
+          "index": "gsi1",
+          "plan": "naive",
+          "reason": "explicit strategy",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "jump",
+          "reason": "explicit strategy",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "precise",
+          "reason": "explicit strategy",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000100",
+              "upper": "0x00026575000eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575002100",
+              "upper": "0x00026575002eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575010100",
+              "upper": "0x00026575010eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575012100",
+              "upper": "0x00026575012eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575024100",
+              "upper": "0x00026575024eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575026100",
+              "upper": "0x00026575026eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575034100",
+              "upper": "0x00026575034eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575036100",
+              "upper": "0x00026575036eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575040100",
+              "upper": "0x00026575040eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575042100",
+              "upper": "0x00026575042eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575050100",
+              "upper": "0x00026575050eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575052100",
+              "upper": "0x00026575052eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575064100",
+              "upper": "0x00026575064eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575066100",
+              "upper": "0x00026575066eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575074100",
+              "upper": "0x00026575074eff",
+              "exact": false
+            },
+            {
+              "lower": "0x00026575076100",
+              "upper": "0x00026575076eff",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        },
+        {
+          "index": "gsi1",
+          "plan": "jump",
+          "reason": "exact plan over maxRanges",
+          "keyConditions": [
+            {
+              "lower": "0x00026575000153",
+              "upper": "0x00026575076efa",
+              "exact": false
+            }
+          ],
+          "filter": "(status IN (\"open\", \"closed\")) AND (placedAt >= \"2026-03-01T00:00:00.000Z\") AND (placedAt < \"2026-04-01T00:00:00.000Z\")",
+          "rowChecks": [],
+          "sizing": "natural",
+          "zorder": {
+            "bits": 19,
+            "box": [
+              {
+                "field": "channel",
+                "bits": 1,
+                "levels": [
+                  [
+                    "0",
+                    "1"
+                  ]
+                ]
+              },
+              {
+                "field": "status",
+                "bits": 2,
+                "levels": [
+                  [
+                    "0",
+                    "0"
+                  ],
+                  [
+                    "3",
+                    "3"
+                  ]
+                ]
+              },
+              {
+                "field": "total",
+                "bits": 7,
+                "levels": [
+                  [
+                    "0",
+                    "127"
+                  ]
+                ]
+              },
+              {
+                "field": "placedAt",
+                "bits": 9,
+                "levels": [
+                  [
+                    "59",
+                    "90"
+                  ]
+                ]
+              }
+            ],
+            "fill": 0.033654873219068904,
+            "exactRanges": "over-cap"
+          }
+        }
+      ],
+      "cursors": [
+        "v2.eyJ2IjoyLCJmIjoiZTVkNGNmMGMiLCJzIjoianVtcCIsImsiOnsiZ3NpMXBrIjp7IlMiOiIkcGlueiN2MSNvcmRlciN0ZW5hbnRfdCJ9LCJnc2kxc2siOnsiQiI6IkFBSmxkUUFEMHc9PSJ9LCJwayI6eyJTIjoiJHBpbnojdjEjb3JkZXIjaWRfbzEifSwic2siOnsiUyI6IiRwaW56I3YxI29yZGVyIn19fQ",
+        "v2.eyJ2IjoyLCJmIjoiZTVkNGNmMGMiLCJzIjoianVtcCIsImsiOnsiZ3NpMXBrIjp7IlMiOiIkcGlueiN2MSNvcmRlciN0ZW5hbnRfdCJ9LCJnc2kxc2siOnsiQiI6IkFBSmxkUUF1bmc9PSJ9LCJwayI6eyJTIjoiJHBpbnojdjEjb3JkZXIjaWRfbzcifSwic2siOnsiUyI6IiRwaW56I3YxI29yZGVyIn19fQ",
+        "v2.eyJ2IjoyLCJmIjoiMGJkODMyNTkiLCJzIjoic2tpcC1zY2FuIiwidCI6eyJCIjoiQUFKbGRRPT0ifSwiZCI6MX0"
+      ],
+      "ids": [
+        [
+          "o1"
+        ],
+        [
+          "o7"
+        ],
+        [
+          "o1",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ],
+        [
+          "o1",
+          "o7",
+          "o5"
+        ]
+      ],
+      "requests": [
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQAD0w=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          {
+            "gsi1pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            "gsi1sk": {
+              "B": {
+                "$bytes": "AAJldQAD0w=="
+              }
+            },
+            "pk": {
+              "S": "$pinz#v1#order#id_o1"
+            },
+            "sk": {
+              "S": "$pinz#v1#order"
+            }
+          },
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQAO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQAhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQAu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQEBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQEO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQEhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQEu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQJBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQJO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQJhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQJu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQNBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQNO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQNhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQNu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQQBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQQO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQQhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQQu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQUBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQUO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQUhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQUu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQZBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQZO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQZhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQZu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQdBAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdO/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQdhAA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu/w=="
+              }
+            }
+          },
+          null,
+          null,
+          null,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e2 IN (:e0, :e1)) AND (#e3 >= :e4) AND (#e5 < :e6))",
+          {
+            "#eddE": "__edd_e__",
+            "#e2": "status",
+            "#e3": "placedAt",
+            "#e5": "placedAt",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e0": {
+              "S": "open"
+            },
+            ":e1": {
+              "S": "closed"
+            },
+            ":e4": {
+              "S": "2026-03-01T00:00:00.000Z"
+            },
+            ":e6": {
+              "S": "2026-04-01T00:00:00.000Z"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQABUw=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQdu+g=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk",
+          null,
+          {
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            }
+          },
+          null,
+          "#sk",
+          1,
+          true
+        ],
+        [
+          "Query",
+          "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+          "#eddE IN (:et0) AND ((#e0 >= :e1) AND (#e2 <= :e3))",
+          {
+            "#eddE": "__edd_e__",
+            "#e0": "total",
+            "#e2": "total",
+            "#pk": "gsi1pk",
+            "#sk": "gsi1sk"
+          },
+          {
+            ":et0": {
+              "S": "Order"
+            },
+            ":e1": {
+              "N": "50"
+            },
+            ":e3": {
+              "N": "600"
+            },
+            ":pk": {
+              "S": "$pinz#v1#order#tenant_t"
+            },
+            ":sk1": {
+              "B": {
+                "$bytes": "AAJldQAAiA=="
+              }
+            },
+            ":sk2": {
+              "B": {
+                "$bytes": "AAJldQb/1w=="
+              }
+            }
+          },
+          null,
+          null,
+          16,
+          true
+        ]
+      ]
+    }
+  }
+}
