@@ -3184,11 +3184,15 @@ const makeAggregate = <TSchema extends Schema.Top>(
   // rest of the record is never read off the result, and normalising it could
   // only fail: a stored value that breaks a field's `.check()` (#133) made
   // every `update` throw EDD-9050 over an attribute no key uses.
+  // A Z-order list's date dimension isn't one of them: its level is the instant the root row
+  // persists (`composeListZOrderSk`), and the key form can't take every form a row holds (a
+  // `Schema.DateTimeUtcFromMillis` field refuses the ISO text the aggregate stores, #305).
+  const instantDimensions = listInstantDimensions(config.list)
   const compositeAttrs: ReadonlySet<string> = new Set([
     ...config.pk.composite,
     ...(config.collection.sk?.composite ?? []),
     ...(config.list?.pk.composite ?? []),
-    ...(config.list?.sk.composite ?? []),
+    ...(config.list?.sk.composite ?? []).filter((attr) => !instantDimensions.has(attr)),
   ])
   const keyRecord = (record: Record<string, unknown>): Record<string, unknown> => {
     const composites: Record<string, unknown> = {}
@@ -11518,7 +11522,13 @@ const buildDynamoItems = (
           ...keyed,
         })
         const listComposites = [...config.list.pk.composite, ...config.list.sk.composite]
-        if (listComposites.every((attr) => hasKeyValue(ownValue(listKeyValues, attr)))) {
+        // A date dimension is held as the row persists it, never put into key form.
+        const instants = listInstantDimensions(config.list)
+        const listKeyValue = (attr: string): unknown =>
+          instants.has(attr) && !hasOwnName(listKeyValues, attr)
+            ? (ownValue(stamped, attr) ?? ownValue(item.attributes, attr))
+            : ownValue(listKeyValues, attr)
+        if (listComposites.every((attr) => hasKeyValue(listKeyValue(attr)))) {
           const listPkComposites = KeyComposer.extractKeyComposites(
             schema,
             AGGREGATE_KEY.listPartition,
@@ -11597,6 +11607,20 @@ interface BuiltGroup {
   readonly unplaceable?: ZOrderValueError
 }
 
+/** Is a Z-order dimension a date, placed by the instant its root row persists (#305 §6.2)? */
+const isInstantStorage = (storage: DimensionStorage): boolean =>
+  storage._tag === "Epoch" || storage._tag === "UtcIsoString" || storage._tag === "ZonedIsoString"
+
+/** A Z-order list's date dimensions: their level is the instant the root row persists (§6.2). */
+const listInstantDimensions = (list: NormalizedListConfig | undefined): ReadonlySet<string> =>
+  isZOrderList(list)
+    ? new Set(
+        list.sk.zorderHalf
+          .layout!.dimensions.filter((dim) => isInstantStorage(dim.storage))
+          .map((dim) => dim.field),
+      )
+    : new Set()
+
 /** A date dimension's stored value as an instant: either form a root row can hold (#305 §6.2). */
 const storedInstant = (storage: DimensionStorage, stored: unknown): unknown => {
   if (DateTime.isDateTime(stored) || stored instanceof Date) return stored
@@ -11636,11 +11660,10 @@ const composeListZOrderSk = (
   for (const part of list.sk.zorderHalf.prefix)
     setOwn(listKeyForm, part.field, ownValue(keyValues, part.field))
   for (const dim of layout.dimensions) {
-    const tag = dim.storage._tag
     setOwn(
       listKeyForm,
       dim.field,
-      tag === "Epoch" || tag === "UtcIsoString" || tag === "ZonedIsoString"
+      isInstantStorage(dim.storage)
         ? storedInstant(dim.storage, stored(dim.field) ?? ownValue(keyValues, dim.field))
         : ownValue(keyValues, dim.field),
     )

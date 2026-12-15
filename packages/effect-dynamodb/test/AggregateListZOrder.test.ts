@@ -1244,3 +1244,51 @@ describe("rekey places a stamp a root row holds by its instant", () => {
     }
   }
 })
+
+describe("a Z-order date dimension over a millisecond transform or a native date", () => {
+  for (const escape of ["off", "on"] as const) {
+    for (const [named, field, value] of [
+      ["DateTimeUtcFromMillis", Schema.DateTimeUtcFromMillis, ms],
+      ["DateFromMillis", Schema.DateFromMillis, (n: number) => new Date(Date.UTC(2026, 0, 1) + n)],
+      ["Date", Schema.Date, (n: number) => new Date(Date.UTC(2026, 0, 1) + n)],
+    ] as const) {
+      const model = Schema.Struct({ id: Schema.String, t: Schema.String, at: field })
+      const list = listOver({ zorder: [sinceNewYear("at")] })
+      it.effect(`${escape}, ${named}: a root writes and lists by its dimension`, () =>
+        Effect.gen(function* () {
+          const m = mini(escape, model, list)
+          yield* Effect.gen(function* () {
+            const Minis = (yield* m.client).aggregates.Minis
+            yield* Minis.create({ id: "new", t: "x", at: value(1456) })
+            expect(ids(yield* Minis.list({ t: "x" }))).toStrictEqual(["new"])
+            const found = (bound: object) =>
+              Effect.map(Minis.list({ t: "x" }, { within: { at: bound } }), ids)
+            expect(yield* found({ eq: ms(1456) })).toStrictEqual(["new"])
+            expect(yield* found({ gt: ms(1456) })).toStrictEqual([])
+          }).pipe(Effect.provide(m.layer))
+        }),
+      )
+
+      it.effect(`${escape}, ${named}: rekey backfills a root written before the list`, () =>
+        Effect.gen(function* () {
+          const m = mini(escape, model, list)
+          yield* Effect.gen(function* () {
+            const db = yield* m.client
+            yield* db.aggregates.Plain.create({ id: "old", t: "x", at: value(1456) })
+            for (const dryRun of [true, false]) {
+              const report = yield* db.tables.MainTable.rekey({ dryRun })
+              expect(report.indexKeysRewritten).toBe(1)
+              expect(report.skipped.unrecognizedKey ?? 0).toBe(0)
+              expect(report.conflicts).toStrictEqual([])
+            }
+            expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(0)
+            const found = (bound: object) =>
+              Effect.map(db.aggregates.Minis.list({ t: "x" }, { within: { at: bound } }), ids)
+            expect(yield* found({ eq: ms(1456) })).toStrictEqual(["old"])
+            expect(ids(yield* db.aggregates.Minis.list({ t: "x" }))).toStrictEqual(["old"])
+          }).pipe(Effect.provide(m.layer))
+        }),
+      )
+    }
+  }
+})
