@@ -1174,14 +1174,49 @@ describe("a Z-order list over a timestamp the model doesn't declare", () => {
           yield* Effect.gen(function* () {
             const Minis = (yield* m.client).aggregates.Minis
             yield* Minis.create({ id: "one", t: "x", n: 5 })
+            // The stamp, under the test clock: the epoch.
+            const made = DateTime.makeUnsafe(0)
             expect(ids(yield* Minis.list({ t: "x" }))).toStrictEqual(["one"])
-            const within =
-              shape === "dimension"
-                ? { createdAt: { gte: DateTime.makeUnsafe(0) } }
-                : { n: { gte: 5 } }
-            expect(ids(yield* Minis.list({ t: "x" }, { within }))).toStrictEqual(["one"])
+            if (shape === "dimension") {
+              const found = (bound: object) =>
+                Effect.map(Minis.list({ t: "x" }, { within: { createdAt: bound } }), ids)
+              expect(yield* found({ eq: made })).toStrictEqual(["one"])
+              expect(yield* found({ gt: made })).toStrictEqual([])
+            } else {
+              const pinned = (createdAt: DateTime.Utc) =>
+                Effect.map(Minis.list({ t: "x", createdAt }, { within: { n: { gte: 5 } } }), ids)
+              expect(yield* pinned(made)).toStrictEqual(["one"])
+              expect(yield* pinned(DateTime.makeUnsafe(1))).toStrictEqual([])
+            }
           }).pipe(Effect.provide(m.layer))
         }),
+      )
+
+      it.effect(
+        `${escape}, ${shape}: rekey backfills a root holding a stamp the model doesn't declare`,
+        () =>
+          Effect.gen(function* () {
+            const m = mini(
+              escape,
+              Schema.Struct({ id: Schema.String, t: Schema.String, n: Schema.Number }),
+              listOver(sk),
+              { timestamps: true },
+            )
+            yield* Effect.gen(function* () {
+              const db = yield* m.client
+              yield* db.aggregates.Plain.create({ id: "old", t: "x", n: 5 })
+              expect((yield* miniRoot("old")).gsi1sk).toBeUndefined()
+              expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(1)
+              expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(0)
+              const within =
+                shape === "dimension"
+                  ? { createdAt: { eq: DateTime.makeUnsafe(0) } }
+                  : { n: { gte: 5 } }
+              expect(ids(yield* db.aggregates.Minis.list({ t: "x" }, { within }))).toStrictEqual([
+                "old",
+              ])
+            }).pipe(Effect.provide(m.layer))
+          }),
       )
     }
   }
@@ -1265,6 +1300,16 @@ describe("a Z-order date dimension over a millisecond transform or a native date
               Effect.map(Minis.list({ t: "x" }, { within: { at: bound } }), ids)
             expect(yield* found({ eq: ms(1456) })).toStrictEqual(["new"])
             expect(yield* found({ gt: ms(1456) })).toStrictEqual([])
+            // Given in the key, the date pins its instant.
+            expect(ids(yield* Minis.list({ t: "x", at: value(1456) }))).toStrictEqual(["new"])
+            expect(ids(yield* Minis.list({ t: "x", at: value(1000) }))).toStrictEqual([])
+            // An update that changes it moves the root's key.
+            yield* Minis.update({ id: "new" }, ({ state }: { state: object }) => ({
+              ...state,
+              at: value(3000),
+            }))
+            expect(yield* found({ eq: ms(3000) })).toStrictEqual(["new"])
+            expect(yield* found({ eq: ms(1456) })).toStrictEqual([])
           }).pipe(Effect.provide(m.layer))
         }),
       )
