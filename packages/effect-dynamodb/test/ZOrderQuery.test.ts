@@ -374,6 +374,24 @@ describe("Z-order strategies (#171 §5.5)", () => {
     ),
   )
 
+  it.effect("a non-finite number bound is a ValidationError, nothing sent", () =>
+    over("byFacets", (L, partition) =>
+      Effect.gen(function* () {
+        for (const price of [
+          { gte: Number.POSITIVE_INFINITY },
+          { lt: Number.NEGATIVE_INFINITY },
+          { between: [0, Number.NaN] as const },
+        ]) {
+          const query = L.byFacets({ region: "north" }).within({ price })
+          const error = yield* Effect.flip(query.collect())
+          expect(error._tag).toBe("ValidationError")
+          expect(String((error as { cause?: unknown }).cause)).toContain("[EDD-9092]")
+        }
+        expect(partition.inputs).toEqual([])
+      }),
+    ),
+  )
+
   it.effect("an empty box sends nothing — inverted bounds and an empty literals selection", () =>
     Effect.gen(function* () {
       yield* over("byFacets", (L, partition) =>

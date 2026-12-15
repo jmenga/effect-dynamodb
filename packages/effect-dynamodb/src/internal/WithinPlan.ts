@@ -891,6 +891,20 @@ export const zorderWithinPlan = (
           ? (shape![key] as ReadonlyArray<unknown>).map((value) => keyForm(field, value))
           : keyForm(field, shape![key])
     }
+    // A number DynamoDB can't store has no exact bound to compare (a quantized level clamps it,
+    // a filter can't hold it): the caller's value, refused, never a defect.
+    for (const operand of Object.values(converted).flat()) {
+      if (typeof operand === "number" && !Number.isFinite(operand)) {
+        throw new ZOrderCurve.ZOrderValueError({
+          field,
+          value: operand,
+          reason: "not a finite number",
+          message:
+            `[EDD-9092] ${site.refusalHead}: the bound on "${field}" is ${operand}, which no ` +
+            "number DynamoDB stores can be: bound it with a finite number.",
+        })
+      }
+    }
     bounded.set(field, { raw: shape!, keyForm: converted })
   }
   if (prefixValues.size === 0 && bounded.size === 0) return undefined

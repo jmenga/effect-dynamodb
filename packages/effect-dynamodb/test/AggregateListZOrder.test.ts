@@ -548,6 +548,17 @@ for (const escape of ["off", "on"] as const) {
               [untyped(key, { within: { total: { in: [10] } } }), "EDD-9093"],
               [untyped(key, { within: { region: { gte: "a" } } }), "EDD-9093"],
               [untyped(key, { within: { total: { eq: "ten" } } }), "EDD-9093"],
+              [
+                untyped(key, {
+                  within: { total: { gte: Number.POSITIVE_INFINITY } },
+                  maxSkips: 0,
+                  limit: 1,
+                }),
+                "EDD-9092",
+              ],
+              [untyped(key, { within: { total: { lt: Number.NEGATIVE_INFINITY } } }), "EDD-9092"],
+              [untyped(key, { within: { total: { between: [0, Number.NaN] } } }), "EDD-9092"],
+              [untyped(key, { within: { total: JSON.parse('{"gte":1e309}') } }), "EDD-9092"],
               [untyped(key, { within: { placedAt: { gte: "not a date" } } }), "EDD-9093"],
               [
                 untyped({ ...key, channel: "web" }, { within: { channel: { eq: "web" } } }),
