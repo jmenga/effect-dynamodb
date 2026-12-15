@@ -107,6 +107,59 @@ const rootRow = (tableName: string, collection: string, id: string) =>
     )
   })
 
+class MiniAnchor extends Schema.Class<MiniAnchor>("ListZOrderMiniAnchor")({
+  anchorId: Schema.String,
+}) {}
+
+/**
+ * One aggregate over `model` with `list` (and `extra` options), on a fresh recording table, beside
+ * `Plain`: the same root type and collection with no list, which writes roots as a release before
+ * the list did.
+ */
+const mini = (escape: Escape, model: Schema.Top, list: unknown, extra: object = {}) => {
+  const schema = DynamoSchema.make({ name: "lzm", version: 1, escapeKeys: escape === "on" })
+  const Anchors = Entity.make({
+    model: MiniAnchor,
+    entityType: "Anchor",
+    primaryKey: {
+      pk: { field: "pk", composite: ["anchorId"] },
+      sk: { field: "sk", composite: [] },
+    },
+  })
+  const Base = Table.make({ schema, entities: { Anchors } })
+  const common = {
+    table: Base,
+    schema,
+    pk: { field: "pk", composite: ["id"] },
+    collection: { name: "minis" },
+    root: { entityType: "MiniRoot" },
+    edges: {},
+    ...extra,
+  }
+  // biome-ignore lint/suspicious/noExplicitAny: each test declares its own model and list.
+  const make = Aggregate.make as any
+  const Minis = make(model, { ...common, list })
+  const Plain = make(model, common)
+  const MainTable = { ...Base, aggregates: { Minis } } as unknown as typeof Base
+  const table = makeRecordingTable({ indexes: indexesOf(Table.definition(MainTable)) })
+  const layer = Layer.merge(table.layer, MainTable.layer({ name: "list-zorder-mini" }))
+  // biome-ignore lint/suspicious/noExplicitAny: the client of an aggregate built from `any`.
+  const client: Effect.Effect<any, never, DynamoClient> = DynamoClient.make({
+    entities: { Anchors },
+    aggregates: { Minis, Plain },
+    tables: { MainTable },
+  } as never)
+  return { table, layer, client }
+}
+
+/** The stored root row of `id` in a {@link mini} table. */
+const miniRoot = (id: string) =>
+  Effect.gen(function* () {
+    const raw = yield* DynamoClient
+    const scanned = yield* raw.scan({ TableName: "list-zorder-mini", ConsistentRead: true })
+    return (scanned.Items ?? []).find((row) => row.__edd_e__?.S === "MiniRoot" && row.id?.S === id)!
+  })
+
 const refusal = (error: unknown, code: string) => {
   expect(error).toBeInstanceOf(ValidationError)
   expect(String((error as ValidationError).cause)).toContain(`[${code}]`)
@@ -767,3 +820,48 @@ for (const escape of ["off", "on"] as const) {
     })
   })
 }
+
+describe("Z-order list keys from what the root row persists", () => {
+  for (const escape of ["off", "on"] as const) {
+    it.effect(
+      `${escape}: a prefix holding an object refuses create and a changing update (EDD-9162)`,
+      () =>
+        Effect.gen(function* () {
+          const m = mini(
+            escape,
+            Schema.Struct({
+              id: Schema.String,
+              t: Schema.String,
+              n: Schema.Number,
+              region: Schema.Struct({ code: Schema.String }),
+            }),
+            {
+              index: "gsi1",
+              name: "regions",
+              pk: { field: "gsi1pk", composite: ["t"] },
+              sk: { field: "gsi1sk", prefix: ["region"], zorder: [{ field: "n", min: 0, max: 8 }] },
+            },
+          )
+          yield* Effect.gen(function* () {
+            const db = yield* m.client
+            const created = yield* Effect.flip(
+              db.aggregates.Minis.create({ id: "a", t: "x", n: 1, region: { code: "EU" } }),
+            )
+            refusal(created, "EDD-9162")
+            expect(writes(m.table.take())).toStrictEqual([])
+            // A root a release before the list wrote, holding an object.
+            yield* db.aggregates.Plain.create({ id: "b", t: "x", n: 1, region: { code: "EU" } })
+            m.table.take()
+            const changed = yield* Effect.flip(
+              db.aggregates.Minis.update({ id: "b" }, ({ state }: { state: object }) => ({
+                ...state,
+                region: { code: "US" },
+              })),
+            )
+            refusal(changed, "EDD-9162")
+            expect(writes(m.table.take())).toStrictEqual([])
+          }).pipe(Effect.provide(m.layer))
+        }),
+    )
+  }
+})

@@ -11480,7 +11480,7 @@ const buildDynamoItems = (
             // recorded, not thrown: only a write that sends the root refuses it (`EDD-9092`).
             try {
               attrs[config.list.sk.field] = composeListZOrderSk(
-                config.schema,
+                schema,
                 config.list,
                 listKeyValues,
                 (field) => ownValue(stamped, field) ?? ownValue(item.attributes, field),
