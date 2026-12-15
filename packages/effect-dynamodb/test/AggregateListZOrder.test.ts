@@ -13,6 +13,7 @@
 
 import type { AttributeValue } from "@aws-sdk/client-dynamodb"
 import { describe, expect, it } from "@effect/vitest"
+import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
 import { DateTime, Effect, Layer, Option, Schema } from "effect"
@@ -941,5 +942,60 @@ describe("Z-order list keys from what the root row persists", () => {
           }),
       )
     }
+  }
+
+  for (const escape of ["off", "on"] as const) {
+    it.effect(
+      `${escape}: rekey places a date a release before #241 stored as text by its instant`,
+      () =>
+        Effect.gen(function* () {
+          const ms = (n: number) => DateTime.makeUnsafe(Date.UTC(2026, 0, 1) + n)
+          const m = mini(
+            escape,
+            Schema.Struct({
+              id: Schema.String,
+              t: Schema.String,
+              at: Schema.optional(DynamoModel.DateEpochSeconds),
+            }),
+            {
+              index: "gsi1",
+              name: "timed",
+              pk: { field: "gsi1pk", composite: ["t"] },
+              sk: {
+                field: "gsi1sk",
+                zorder: [{ field: "at", from: "2026-01-01", unit: "milliseconds", bits: 32 }],
+              },
+            },
+          )
+          yield* Effect.gen(function* () {
+            const db = yield* m.client
+            const Minis = db.aggregates.Minis
+            // "old": written before #241 (ISO text, its milliseconds kept) and before the list.
+            yield* Minis.create({ id: "old", t: "x", at: ms(1000) })
+            const raw = yield* DynamoClient
+            const { gsi1pk: _p, gsi1sk: _s, ...before } = yield* miniRoot("old")
+            yield* raw.putItem({
+              TableName: "list-zorder-mini",
+              Item: { ...before, at: { S: "2026-01-01T00:00:01.456Z" } },
+            })
+            // "new": written now, as whole epoch seconds.
+            yield* Minis.create({ id: "new", t: "x", at: ms(1456) })
+            expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(1)
+            expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(0)
+            expect(DateTime.toEpochMillis((yield* Minis.get({ id: "old" })).at)).toBe(
+              DateTime.toEpochMillis(ms(1456)),
+            )
+            const found = (bound: object) =>
+              Effect.map(Minis.list({ t: "x" }, { within: { at: bound } }), (r) => sorted(ids(r)))
+            expect(yield* found({ eq: ms(1456) })).toStrictEqual(["old"])
+            expect(yield* found({ eq: ms(1000) })).toStrictEqual(["new"])
+            expect(yield* found({ gte: ms(1456) })).toStrictEqual(["old"])
+            expect(yield* found({ gt: ms(1000) })).toStrictEqual(["old"])
+            expect(yield* found({ gte: ms(1000) })).toStrictEqual(["new", "old"])
+            expect(yield* found({ lt: ms(1456) })).toStrictEqual(["new"])
+            expect(yield* found({ gte: ms(1457) })).toStrictEqual([])
+          }).pipe(Effect.provide(m.layer))
+        }),
+    )
   }
 })

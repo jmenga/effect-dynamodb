@@ -6063,6 +6063,10 @@ const makeAggregate = <TSchema extends Schema.Top>(
           "update",
         )
         const rekeyedAt = yield* DateTime.now
+        // A root rewritten in place keeps the attributes it holds (#305 §6.2, B27).
+        const rootInPlace = rows.find(
+          (row) => row.placement === "current" && row.current.sk === rootSortKey,
+        )?.atCurrent
         const builtGroups = yield* composeOrFail("rekey", () =>
           buildDynamoItems(
             packedGroups,
@@ -6071,6 +6075,8 @@ const makeAggregate = <TSchema extends Schema.Top>(
             assembled,
             keyRecord,
             stampFor(rekeyedAt, keptCreated, keptUpdated),
+            undefined,
+            rootInPlace,
           ),
         )
         const built = builtGroups.flatMap((group) => group.items)
@@ -11372,6 +11378,11 @@ const buildDynamoItems = (
    * static discriminator. Absent, the keys are composed as they always were.
    */
   own?: OwnKeys | undefined,
+  /**
+   * `rekey`'s root row as read, when it is rewritten in place: what it persists is what it holds,
+   * so a Z-order list's date dimension takes its level from that, not from the value re-encoded.
+   */
+  rootRead?: Record<string, unknown> | undefined,
 ): ReadonlyArray<BuiltGroup> =>
   groups.map((group) => {
     // The key attributes the library writes on each row (#241, `EDD-9159` judges a value given there).
@@ -11519,7 +11530,11 @@ const buildDynamoItems = (
                 schema,
                 config.list,
                 listKeyValues,
-                (field) => ownValue(stamped, field) ?? ownValue(item.attributes, field),
+                (field) =>
+                  ownValue(stamped, field) ??
+                  (rootRead !== undefined
+                    ? ownValue(rootRead, field)
+                    : ownValue(item.attributes, field)),
               )
             } catch (error) {
               if (!(error instanceof ZOrderValueError)) throw error

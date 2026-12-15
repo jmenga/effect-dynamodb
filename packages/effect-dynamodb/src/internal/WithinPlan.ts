@@ -955,6 +955,9 @@ export const zorderWithinPlan = (
     const keyForm = bounded.get(dimension.field)!.keyForm as ZOrderCurve.DimensionBound
     const storage = dimension.storage
     if (storage._tag !== "Epoch" || storage.unit !== "epochSeconds") return keyForm
+    // Rows that can hold the date in another form (#305 §6.5: text written before #241, with its
+    // milliseconds) are placed by the instant they hold: only the row check decides.
+    if (!site.filterable(dimension.field, storage)) return keyForm
     const { lower, upper } = storedEnds(dimension, true)
     return {
       ...(lower === undefined ? {} : { gte: lower.strict ? lower.value + 1 : lower.value }),
