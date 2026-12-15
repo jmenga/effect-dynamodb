@@ -9618,11 +9618,12 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9192` | Workflow payload write | DynamoDB rejected a particular payload-bearing item for size, as identified by the ORM diagnosis. Name the operation and field and retain the original error. |
 | `EDD-9193` | Workflow activation hook decision (#302) | The activation hook returned something the engine refuses to send: not a `Continue` / `Park` decision, a `writes` entry that isn't a transaction descriptor, an item on a table the hook didn't declare, an item on an entity of the workflow store, or a park reason that isn't a string of at most 1,024 UTF-8 bytes. Nothing is claimed; the run ticket is deferred by `activation.retryMs`. Design: `docs/designs/workflow-activation-hook.md`. |
 | `EDD-9194` | Workflow activation hook failure (#302) | The activation hook failed, died or outlived its own `activation.timeoutMs` (a hook cut short by the invocation's budget is `WorkflowDeadline`, not this), DynamoDB refused its items, or their conditions kept failing past the claim's conflict retries, or past the retries the claim's remaining time can pay for and still send the deferral. Nothing is claimed; the run ticket is deferred by `activation.retryMs`. The hook's own error is kept only as a redacted cause. |
+| `EDD-9195` | `DynamoWorkflow.activationFence` (#306), a defect when the effect runs | The fence was asked for where no DynamoDB activation is running, such as a workflow body on Effect's in-memory engine. There is no header row to check, so no check is returned and nothing is sent. Look at `DynamoWorkflow.currentActivation` first in code that also runs without one. Design: `docs/designs/workflow-activation-fence.md`. |
 
 `EDD-9076` and `EDD-9077` also cover `DynamoModel.External` binary fields from #179 (the same
 condition — an attribute DynamoDB sees as one opaque value — raised by the same walker).
 
-Next free code: `9195` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
+Next free code: `9196` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
 
 ## 16. Consumed Capacity
 
