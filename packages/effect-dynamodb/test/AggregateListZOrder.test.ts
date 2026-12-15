@@ -864,4 +864,41 @@ describe("Z-order list keys from what the root row persists", () => {
         }),
     )
   }
+
+  for (const [name, field, five, seven] of [
+    ["optional NumberFromString", Schema.optional(Schema.NumberFromString), 5, 7],
+    ["optionalKey NumberFromString", Schema.optionalKey(Schema.NumberFromString), 5, 7],
+    ["optional BigIntFromString", Schema.optional(Schema.BigIntFromString), 5n, 7n],
+    ["optionalKey BigIntFromString", Schema.optionalKey(Schema.BigIntFromString), 5n, 7n],
+  ] as const) {
+    it.effect(`a dimension over an ${name}: sparse when absent, placed once restored`, () =>
+      Effect.gen(function* () {
+        const m = mini("on", Schema.Struct({ id: Schema.String, t: Schema.String, n: field }), {
+          index: "gsi1",
+          name: "counts",
+          pk: { field: "gsi1pk", composite: ["t"] },
+          sk: { field: "gsi1sk", zorder: [{ field: "n", min: 0, max: 10 }] },
+        })
+        yield* Effect.gen(function* () {
+          const db = yield* m.client
+          const Minis = db.aggregates.Minis
+          yield* Minis.create({ id: "a", t: "x", n: five })
+          yield* Minis.create({ id: "b", t: "x" })
+          expect(ids(yield* Minis.list({ t: "x" }))).toStrictEqual(["a"])
+          expect(ids(yield* Minis.list({ t: "x" }, { within: { n: { gte: 3 } } }))).toStrictEqual([
+            "a",
+          ])
+          yield* Minis.update({ id: "b" }, ({ state }: { state: object }) => ({
+            ...state,
+            n: seven,
+          }))
+          const both = yield* Minis.list({ t: "x" }, { within: { n: { gte: 3 } } })
+          expect(sorted(ids(both))).toStrictEqual(["a", "b"])
+          expect(ids(yield* Minis.list({ t: "x" }, { within: { n: { gt: 5 } } }))).toStrictEqual([
+            "b",
+          ])
+        }).pipe(Effect.provide(m.layer))
+      }),
+    )
+  }
 })

@@ -116,3 +116,33 @@ describe("a Z-order list's declaration", () => {
     )
   })
 })
+
+describe("a Z-order dimension over an optional transformed number", () => {
+  for (const field of [
+    Schema.optional(Schema.NumberFromString),
+    Schema.optional(Schema.BigIntFromString),
+    Schema.optionalKey(Schema.NumberFromString),
+  ]) {
+    it("binds as the value it holds", () => {
+      class Counted extends Schema.Class<Counted>("ZListCounted")({
+        id: Schema.String,
+        n: field,
+      }) {}
+      const definition = (Aggregate.make as (schema: unknown, config: unknown) => any)(Counted, {
+        table,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { index: "lsi1", name: "counted", sk: { field: "lsi1sk", composite: [] } },
+        root: { entityType: "CountedRoot" },
+        edges: {},
+        list: {
+          index: "gsi1",
+          name: "counts",
+          pk: { field: "gsi1pk", composite: [] },
+          sk: { field: "gsi1sk", zorder: [{ field: "n", min: 0, max: 10 }] },
+        },
+      })
+      expect(definition.listIndex.sk).toStrictEqual({ field: "gsi1sk", type: "B" })
+    })
+  }
+})

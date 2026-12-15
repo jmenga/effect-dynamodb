@@ -135,9 +135,12 @@ export const bindListIndex = (
   const fieldOf = (field: string): DimensionField => {
     const declared = rootFields === undefined ? undefined : ownValue(rootFields, field)
     if (declared !== undefined) {
-      const inner = optionalField(declared)?.inner
+      const optional = optionalField(declared)
+      const inner = optional?.inner
       return {
-        schema: declared,
+        // An optional field's value is what a dimension classifies (`Schema.optional`'s union with
+        // `undefined` would read a `NumberFromString` as its encoded string).
+        schema: optional !== undefined && optional.union === undefined ? inner! : declared,
         encoding:
           resolveFieldEncoding(declared, undefined) ??
           (inner === undefined ? null : resolveFieldEncoding(inner, undefined)) ??
