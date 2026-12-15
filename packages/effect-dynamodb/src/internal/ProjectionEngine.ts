@@ -16,11 +16,7 @@
  */
 
 import type { AttributeValue, TransactWriteItem } from "@aws-sdk/client-dynamodb"
-import {
-  type DynamoEncoding,
-  getEncoding,
-  isConfiguredModel,
-} from "@effect-dynamodb/schema/DynamoModel.js"
+import { isConfiguredModel } from "@effect-dynamodb/schema/DynamoModel.js"
 import type * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import {
   type BlobStoreError,
@@ -36,10 +32,7 @@ import {
   keyFormValueKind,
 } from "@effect-dynamodb/schema/internal/CompositeCodec.js"
 import {
-  isSelfDateSchema,
-  optionalField,
   readingStreamValues,
-  resolveFieldEncoding,
   writingTuplePositions,
 } from "@effect-dynamodb/schema/internal/EntitySchemas.js"
 import { decodingAsBefore } from "@effect-dynamodb/schema/internal/FailingAsBefore.js"
@@ -70,6 +63,7 @@ import { type RekeyAmbiguity, resolveTtlAttributeName, type TableConfig } from "
 import { attributeValueEquals } from "./AttributeValueEquals.js"
 import * as BlobLedger from "./BlobLedger.js"
 import * as Capacity from "./Capacity.js"
+import { compositeValues } from "./CompositeValues.js"
 import { condition as entityCondition, offloaded as entityOffloaded } from "./EntityCombinators.js"
 import { type EntityPutImpl, withReadModes } from "./EntityOps.js"
 import { EAGER_MODES } from "./OffloadRead.js"
@@ -494,65 +488,6 @@ export const physicalTableName = (tag: TableTag): Effect.Effect<string | undefin
   Effect.map(Effect.serviceOption(tag), (config) =>
     Option.isSome(config) ? config.value.name : undefined,
   )
-
-/**
- * The date encoding a composite field is stored under, when the library writes its text: a
- * `DynamoModel` date schema's own, or, for an Effect date schema the entity stores by its own
- * encoding (`Schema.DateTimeUtc`, `Schema.Date`, `Schema.DateTimeZoned`), the default or its
- * `storedAs` override; for an optional field, its value's. `undefined` for a field that is no date,
- * and for a date with a codec of its own (a transform to a date, `Schema.DateTimeUtcFromString`
- * included), whose text the library doesn't know: it may hold any text, as 1.40.0 took it.
- */
-const dateEncodingOf = (
-  field: Schema.Top,
-  override: DynamoEncoding | undefined,
-): DynamoEncoding | undefined => {
-  const known = (schema: Schema.Top) =>
-    getEncoding(schema) !== undefined || isSelfDateSchema(schema)
-  if (known(field)) return resolveFieldEncoding(field, override) ?? undefined
-  const inner = optionalField(field)?.inner
-  if (inner === undefined || !known(inner)) return undefined
-  return resolveFieldEncoding(inner, override) ?? undefined
-}
-
-/**
- * What a composite of `model` can be in the keys its rows are written under
- * (`KeyComposer.CompositeValues`), by its schema: the key text of its literals (a literal union), of
- * `true` and `false` (a boolean), a number's or bigint's key text, or, with `dates`, a date's the
- * library encodes (`dateEncodingOf`: an epoch's number, or ISO text); any other field (a string, a
- * date with a codec of its own, a field the model doesn't declare) may hold any text, `#` included.
- */
-const compositeValues =
-  (model: unknown, dates = true) =>
-  (composite: string): KeyComposer.CompositeValues => {
-    if (model === undefined || model === null) return "open"
-    const schema = isConfiguredModel(model) ? (model.model as Schema.Top) : (model as Schema.Top)
-    const fields = getSchemaFields(schema)
-    if (fields === undefined || !Object.hasOwn(fields, composite)) return "open"
-    const field = fields[composite]!
-    if (dates) {
-      const configured = isConfiguredModel(model) ? model.attributes : undefined
-      const date = dateEncodingOf(
-        field,
-        configured !== undefined && Object.hasOwn(configured, composite)
-          ? configured[composite]!.encoding
-          : undefined,
-      )
-      if (date !== undefined) {
-        return date.storage !== "string"
-          ? "number"
-          : date.domain === "DateTime.Zoned"
-            ? "zonedDate"
-            : "date"
-      }
-    }
-    const literals = keyFormLiterals(field)
-    if (literals !== undefined) return { values: literals }
-    const kind = keyFormValueKind(field)
-    if (kind === "number" || kind === "bigint") return "number"
-    if (kind === "boolean") return { values: [true, false] }
-    return "open"
-  }
 
 /** The key spaces of an entity's rows, each half's (`KeyComposer.composeKeySpace`). */
 type KeySpace = { readonly pk: KeyComposer.KeySpace; readonly sk: KeyComposer.KeySpace }

@@ -2697,7 +2697,7 @@ const notify = (
   const [lower, upper] = displayKeyCondition(
     state.isScan ? undefined : state.skConditions[0]?.condition,
   )
-  const event: QueryRequestEvent = {
+  return observeRequest(state.observers, {
     kind: observed.kind,
     request: observed.request,
     lower,
@@ -2707,15 +2707,27 @@ const notify = (
     count: observed.count,
     accepted: observed.accepted,
     discarded: observed.discarded ?? false,
-  }
-  return Capacity.detached(
-    Effect.forEach(
-      state.observers,
-      (observer) => Effect.orDie(Effect.suspend(() => observer(event))),
-      { discard: true },
-    ),
-  )
+  })
 }
+
+/**
+ * @internal Hand `event` to each observer, in order, as {@link onRequest} does: outside the
+ * terminal's consumed-capacity operation, an observer's failure (or throw) a defect. Shared with
+ * `Aggregate.list`'s plain read (#305), which reports its requests the same way.
+ */
+export const observeRequest = (
+  observers: ReadonlyArray<(event: QueryRequestEvent) => Effect.Effect<void>>,
+  event: QueryRequestEvent,
+): Effect.Effect<void> =>
+  observers.length === 0
+    ? Effect.void
+    : Capacity.detached(
+        Effect.forEach(
+          observers,
+          (observer) => Effect.orDie(Effect.suspend(() => observer(event))),
+          { discard: true },
+        ),
+      )
 
 /** @internal Does the decoded item pass every client-side predicate? */
 const accepts = (state: QueryState, item: unknown): boolean => {

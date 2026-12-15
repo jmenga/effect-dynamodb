@@ -1,0 +1,408 @@
+/**
+ * `Aggregate.list`'s `within` (#305, `docs/designs/aggregate-list-ranges.md`): the route a list call
+ * takes, the plan its bounds compose on the list's unlabelled sort key, and the `Query` that reads it.
+ * A planned call runs `Query`'s own loop (probes, windows, adaptive sizing, cursors, `onRequest`), so
+ * nothing of it is a second copy. A call with no defined `within` key never reaches this module: it
+ * reads as it did before (`queryListPartition`).
+ *
+ * @internal
+ */
+
+import type { AttributeValue } from "@aws-sdk/client-dynamodb"
+import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
+import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
+import { KeyValueError } from "@effect-dynamodb/schema/internal/NumericKey.js"
+import type * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
+import { Effect } from "effect"
+import { fromAttributeMap } from "../Marshaller.js"
+import * as Query from "../Query.js"
+import { isRefusedValue } from "./Capacity.js"
+import { decode as decodeCursor } from "./Cursor.js"
+import type { Expr } from "./Expr.js"
+import { canonicalJson, displayKeyCondition } from "./RangePlanner.js"
+import * as WithinPlan from "./WithinPlan.js"
+
+/** The list config a plan reads (`Aggregate.make`'s `list`). */
+export interface ListShape {
+  readonly index: string
+  readonly name: string
+  readonly pk: { readonly field: string; readonly composite: ReadonlyArray<string> }
+  readonly sk: { readonly field: string; readonly composite: ReadonlyArray<string> }
+  readonly cardinality?: number | undefined
+}
+
+/** A `ValidationError` of a list call: the aggregate's name, `operation: "list"`. */
+export const listRefusal = (aggregateName: string, cause: unknown): ValidationError =>
+  new ValidationError({ entityType: aggregateName, operation: "list", cause })
+
+/**
+ * What a planned call refuses before anything else (§4.1, C2 to C4), in that order: a `maxSkips` that
+ * isn't a probe budget (`EDD-9095`), a plan on a sharded list (`EDD-9104`), `within` that isn't an
+ * object of bounds or comes with `prefix: true` (`EDD-9093`). `undefined` when none applies.
+ * Returns the `within` keys that are defined, which decide the route: none is the plain read.
+ */
+export const listRoute = (
+  aggregateName: string,
+  list: ListShape,
+  options:
+    | {
+        readonly maxSkips?: unknown
+        readonly within?: unknown
+        readonly prefix?: boolean | undefined
+      }
+    | undefined,
+):
+  | { readonly _tag: "refused"; readonly error: ValidationError }
+  | { readonly _tag: "plain" }
+  | { readonly _tag: "planned"; readonly within: Readonly<Record<string, unknown>> } => {
+  const refused = (cause: string) =>
+    ({ _tag: "refused", error: listRefusal(aggregateName, cause) }) as const
+  const maxSkips = options?.maxSkips
+  if (maxSkips !== undefined && !(Number.isInteger(maxSkips) && (maxSkips as number) >= 0)) {
+    return refused(
+      `[EDD-9095] Aggregate "${aggregateName}" list: maxSkips ${JSON.stringify(maxSkips)} is not a ` +
+        "probe budget: give a non-negative integer (0 never skips). Nothing was sent.",
+    )
+  }
+  const within = options?.within
+  if (within === undefined) return { _tag: "plain" }
+  if (typeof within !== "object" || within === null || Array.isArray(within)) {
+    return refused(
+      `[EDD-9093] Aggregate "${aggregateName}" list: within is not an object of bounds keyed by ` +
+        "sort key composite. Nothing was sent.",
+    )
+  }
+  const defined: Record<string, unknown> = {}
+  for (const [field, bound] of Object.entries(within)) {
+    if (bound !== undefined) defined[field] = bound
+  }
+  if (Object.keys(defined).length === 0) return { _tag: "plain" }
+  if (list.cardinality !== undefined && list.cardinality > 0) {
+    return refused(
+      `[EDD-9104] Aggregate "${aggregateName}" has a sharded list (list.cardinality = ` +
+        `${list.cardinality}): within plans one partition's reads, and a sharded list is read ` +
+        "partition by partition with no order across them. Give the sort key values in the key, " +
+        "or use filter for the rest. Nothing was sent.",
+    )
+  }
+  if (options?.prefix === true) {
+    return refused(
+      `[EDD-9093] Aggregate "${aggregateName}" list: prefix: true can't be combined with within, ` +
+        "which bounds whole values. Bound the composite with { gte, lt } instead, or drop within. " +
+        "Nothing was sent.",
+    )
+  }
+  return { _tag: "planned", within: defined }
+}
+
+/**
+ * A planned call's cursor, checked before the query is built (§7.1): only a cursor a planned call
+ * returned resumes one, and each carries a fingerprint. An empty string, a plain list's cursor or
+ * any other text is refused (`EDD-9094`), nothing sent.
+ */
+export const plannedCursorRefusal = (
+  aggregateName: string,
+  cursor: string | undefined,
+): ValidationError | undefined =>
+  cursor === undefined || (cursor !== "" && decodeCursor(cursor)?.f !== undefined)
+    ? undefined
+    : listRefusal(
+        aggregateName,
+        `[EDD-9094] Aggregate "${aggregateName}": the cursor is not one this list returned with ` +
+          "within. A cursor is opaque: pass back the text of a previous result's cursor, unchanged, " +
+          "to the same call. Nothing was sent.",
+      )
+
+/** What the planned path reads of the aggregate: its own key form, row reads and model. */
+export interface ListPlanContext {
+  readonly aggregateName: string
+  readonly schema: DynamoSchema.DynamoSchema
+  readonly list: ListShape
+  /** The list's partition key text (`composeCollectionKey` of its composites). */
+  readonly pkValue: string
+  /** A list key value in key form, as a pin takes it (`keyRecord`); `undefined` for none. */
+  readonly keyInput: (field: string, value: unknown) => unknown
+  /**
+   * A root row's value of `field` in the key form its list sort key was composed from (`create`'s
+   * key encoder, then `keyRecord`); `undefined` when the row holds no readable value for it.
+   */
+  readonly rowKeyForm: (row: Record<string, unknown>, field: string) => unknown
+  /** What a composite's key text can hold (`compositeValues` of the root model). */
+  readonly values: (field: string) => KeyComposer.CompositeValues
+}
+
+/** Can a composite's key text hold the delimiter, with `escapeKeys` off (§5.2)? */
+const canHoldDelimiter = (ctx: ListPlanContext, field: string): boolean => {
+  const values = ctx.values(field)
+  if (values === "open") return true
+  if (typeof values === "object") {
+    return values.values.some((value) =>
+      WithinPlan.valueText(ctx.schema, ctx.schema.casing, value).includes("#"),
+    )
+  }
+  return false
+}
+
+/**
+ * The plan of a call with `within` (§4.2, §7.2): the key's leading sort key values are pins, a key
+ * value after a gap is folded into the bounds as `{ eq }`, and the core composes the rest over the
+ * list's unlabelled key. Throws what the core throws (`EDD-9093`, a refused value), which
+ * {@link planListQuery} turns into the call's failure.
+ */
+const listPlanner = (
+  ctx: ListPlanContext,
+  /** The value the call's key gives for a field, as given; `undefined` for none. */
+  given: (field: string) => unknown,
+  within: Readonly<Record<string, unknown>>,
+  maxSkips: number | undefined,
+) => {
+  const { aggregateName, list, schema } = ctx
+  const sk = list.sk.composite
+  const head = `within on list "${list.name}" of aggregate "${aggregateName}"`
+  const refuse = (why: string): never => {
+    throw new Error(`[EDD-9093] ${head}: ${why}`)
+  }
+  // The key's sort key values in key form: leading ones are pins, the rest are folded.
+  const pins: Array<readonly [field: string, text: string]> = []
+  const folded: Record<string, unknown> = {}
+  let gap = false
+  for (const field of sk) {
+    const value = given(field)
+    const keyForm = value === undefined ? undefined : ctx.keyInput(field, value)
+    if (keyForm === undefined) {
+      gap = true
+      continue
+    }
+    if (!gap) pins.push([field, WithinPlan.valueText(schema, schema.casing, keyForm)])
+    else folded[field] = value
+  }
+  for (const field of Object.keys(within)) {
+    if (Object.hasOwn(folded, field) || pins.some(([pinned]) => pinned === field)) {
+      refuse(
+        `"${field}" is given in the key, so it can't also be bounded. Drop it from the key to ` +
+          "bound it here.",
+      )
+    }
+  }
+  const bounds: Record<string, unknown> = { ...within }
+  for (const [field, value] of Object.entries(folded)) bounds[field] = { eq: value }
+  // With `escapeKeys` off, a folded value whose key text can hold `#` keeps the exact check a gap
+  // value had (§4.2): a key condition through it admits a longer value imitating its segment.
+  const alwaysChecked = new Set(
+    schema.escapeKeys === true
+      ? []
+      : Object.keys(folded).filter((field) => canHoldDelimiter(ctx, field)),
+  )
+  const prefix0 = `${DynamoSchema.composeCollectionKey(
+    schema,
+    list.name,
+    pins.map(([, text]) => text),
+  )}#`
+  const shape = WithinPlan.listKeyShape(schema)
+  const site: WithinPlan.CompositeSite = {
+    refusalHead: head,
+    owner: aggregateName,
+    index: list.index,
+    pkField: list.pk.field,
+    pkValue: ctx.pkValue,
+    skField: list.sk.field,
+    pkComposites: list.pk.composite,
+    sk,
+    shape,
+    partitionComposite: (field) =>
+      `"${field}" is a partition key composite of the list: give it in the key.`,
+    pinned: (field) =>
+      `"${field}" is given in the key, so it can't also be bounded. Drop it from the key to ` +
+      "bound it here.",
+    notStored: () => undefined,
+    keyForm: (field, value, refuseBound) => {
+      if (value === undefined || value === null) {
+        return refuseBound(`a bound on "${field}" has no value.`)
+      }
+      const keyForm = ctx.keyInput(field, value)
+      if (keyForm === undefined) return refuseBound(`a bound on "${field}" has no value.`)
+      try {
+        WithinPlan.valueText(schema, schema.casing, keyForm)
+      } catch (error) {
+        if (isRefusedValue(error)) throw error
+        return refuseBound(
+          `the bound on "${field}" is ${JSON.stringify(String(value))} (${typeof value}), which ` +
+            "composes no key text for the composite.",
+        )
+      }
+      return keyForm
+    },
+    reader: (field) => ({
+      attribute: field,
+      read: (row: Record<string, AttributeValue>) => {
+        const stored = row[field]
+        const keyForm =
+          stored === undefined
+            ? undefined
+            : ctx.rowKeyForm(fromAttributeMap({ [field]: stored }), field)
+        if (keyForm == null) {
+          throw new KeyValueError({
+            value: stored,
+            reason: `the list index row holds no readable value for "${field}"`,
+            message:
+              `[EDD-9168] Aggregate "${aggregateName}" list: the list index row of a root item ` +
+              `holds no readable value for "${field}", a list sort key composite bounded by ` +
+              `within, so it has no key text to compare. Project "${field}" onto the list ` +
+              "index. Nothing was returned.",
+          })
+        }
+        return keyForm
+      },
+    }),
+    ineligible: (tupleFields) =>
+      schema.escapeKeys !== true && tupleFields.some((field) => canHoldDelimiter(ctx, field))
+        ? "escapeKeys off: a tuple composite's text can hold the delimiter"
+        : undefined,
+    fingerprint: ({ prefix, bounds: planned }) => ({
+      kind: "list",
+      aggregate: aggregateName,
+      list: list.name,
+      index: list.index,
+      pkField: list.pk.field,
+      skField: list.sk.field,
+      pk: ctx.pkValue,
+      casing: schema.casing,
+      escapeKeys: schema.escapeKeys === true,
+      prefix,
+      pins,
+      sk,
+      bounds: planned,
+    }),
+  }
+  return WithinPlan.compositeWithinPlan(site, pins.length, prefix0, bounds, {
+    maxSkips,
+    alwaysChecked,
+  })
+}
+
+/** What a planned call reads with, beside its plan (§7.1). */
+export interface ListQueryOptions {
+  readonly tableName: string
+  /** Index key and table key attribute names: a resume key. */
+  readonly keyFields: ReadonlyArray<string>
+  /** The caller's filter, already named and in stored form, as the plain read compiles it. */
+  readonly filter: Expr | undefined
+  readonly filterBy: ((rootItem: Record<string, unknown>) => boolean) | undefined
+  readonly limit: number | undefined
+  readonly pageSize: number | undefined
+  readonly reverse: boolean
+  readonly cursor: string | undefined
+  readonly maxSkips: number | undefined
+  readonly onRequest: ((event: Query.QueryRequestEvent) => Effect.Effect<void>) | undefined
+}
+
+/**
+ * The `Query` a planned call runs over the list index (§7.1): no ownership clause (the plain read
+ * sends none), the root row unmarshalled as `filterBy` receives it, the caller's options, and the
+ * plan. A refused bound fails with a `ValidationError` naming the list, nothing sent; anything else
+ * thrown is a defect.
+ */
+export const planListQuery = (
+  ctx: ListPlanContext,
+  given: (field: string) => unknown,
+  within: Readonly<Record<string, unknown>>,
+  options: ListQueryOptions,
+): Effect.Effect<Query.Query<Record<string, unknown>>, ValidationError> =>
+  Effect.suspend(() => {
+    let planned: ReturnType<typeof listPlanner>
+    try {
+      planned = listPlanner(ctx, given, within, options.maxSkips)
+    } catch (error) {
+      if (isRefusedValue(error)) return Effect.fail(listRefusal(ctx.aggregateName, error))
+      if (error instanceof Error && /^\[EDD-90(93|50|92)\]/.test(error.message)) {
+        return Effect.fail(listRefusal(ctx.aggregateName, `${error.message} Nothing was sent.`))
+      }
+      return Effect.die(error)
+    }
+    let query = Query.make<Record<string, unknown>>({
+      tableName: options.tableName,
+      indexName: ctx.list.index,
+      pkField: ctx.list.pk.field,
+      pkValue: ctx.pkValue,
+      skField: ctx.list.sk.field,
+      entityTypes: [],
+      decoder: (raw) => Effect.succeed(raw),
+      keyFields: options.keyFields,
+      operationTarget: ctx.aggregateName,
+      keyConditionDiagnosis: {
+        operation: "list",
+        label: `Aggregate "${ctx.aggregateName}" list`,
+      },
+    })
+    if (options.filter !== undefined) query = Query.filterExprStored(query, options.filter)
+    if (options.filterBy !== undefined) query = Query.filterBy(query, options.filterBy)
+    if (options.limit !== undefined) query = Query.limit(query, options.limit)
+    if (options.pageSize !== undefined) query = Query.pageSize(query, options.pageSize)
+    if (options.reverse) query = Query.reverse(query)
+    if (options.cursor !== undefined) query = Query.startFrom(query, options.cursor)
+    if (options.onRequest !== undefined) query = Query.onRequest(query, options.onRequest)
+    // Every planned call bounds something; `undefined` only when no bound is defined, which the
+    // route sends to the plain read.
+    if (planned !== undefined) query = Query.plan(query, planned)
+    return Effect.succeed(query)
+  })
+
+/**
+ * Every `ValidationError` leaving a planned call's query, named for the list (§7.3): the aggregate's
+ * name and `operation: "list"` (`"list.filter"` for a filter's), cause kept. `Capacity.delegate`
+ * names a refused value `Query.execute` / `Query.collect`, and a cursor refusal `query.startFrom`.
+ */
+export const asListErrors = <A, E, R>(
+  aggregateName: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.mapError(effect, (error) =>
+    error instanceof ValidationError
+      ? (new ValidationError({
+          entityType: aggregateName,
+          operation: error.operation.endsWith(".filter") ? "list.filter" : "list",
+          cause: error.cause,
+        }) as E)
+      : error,
+  )
+
+/** What a plain call's request is, described for {@link Query.QueryExplain} (§3.2). */
+export const plainExplain = (args: {
+  readonly list: ListShape
+  /** The sort key condition the plain read sends, if any. */
+  readonly condition: Query.SortKeyCondition | undefined
+  /** The gap conditions the list adds to the root filter (not the caller's). */
+  readonly gapFilter: string | undefined
+  /** The composites the gap match checks per row. */
+  readonly gapChecks: ReadonlyArray<string>
+  readonly limit: number | undefined
+  readonly pageSize: number | undefined
+  /** Something drops rows: a filter or a predicate. */
+  readonly drops: boolean
+}): Query.QueryExplain => {
+  const { list } = args
+  const [lower, upper] = displayKeyCondition(args.condition)
+  return {
+    index: list.index,
+    plan: "key",
+    reason:
+      list.cardinality !== undefined && list.cardinality > 0
+        ? `list key, ${list.cardinality} shards read in turn`
+        : "list key",
+    keyConditions:
+      args.condition === undefined
+        ? []
+        : [{ lower, upper, exact: args.gapChecks.length === 0 && args.gapFilter === undefined }],
+    filter: args.gapFilter,
+    rowChecks: args.gapChecks,
+    sizing:
+      args.pageSize !== undefined
+        ? "fixed"
+        : args.limit !== undefined && !args.drops
+          ? "budget"
+          : "natural",
+  }
+}
+
+/** The fingerprint text a list's plan would carry (tests only: the cursor holds its hash). */
+export const fingerprintText = (input: unknown): string => canonicalJson(input)

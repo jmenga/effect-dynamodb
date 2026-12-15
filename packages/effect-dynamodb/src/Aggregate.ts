@@ -138,8 +138,9 @@ import type { DynamoClient, DynamoClientError, DynamoClientService } from "./Dyn
 import { type EntityGet, fromDefinition as entityFromDefinition } from "./Entity.js"
 import * as AggregateWrite from "./internal/AggregateWrite.js"
 import * as BlobLedger from "./internal/BlobLedger.js"
-import { entityNaming } from "./internal/BoundQuery.js"
+import { entityNaming, type RangeBound, type SkOperand } from "./internal/BoundQuery.js"
 import * as Capacity from "./internal/Capacity.js"
+import { compositeValues } from "./internal/CompositeValues.js"
 import { decodeKeyCursor, encodeKeyCursor } from "./internal/Cursor.js"
 import { digest } from "./internal/Digest.js"
 import { offloaded as offloadedCombinator } from "./internal/EntityCombinators.js"
@@ -164,6 +165,7 @@ import {
 } from "./internal/ExpressionLimits.js"
 import * as GcSupport from "./internal/GcSupport.js"
 import { packRequests, transactWriteShape, transactWriteUnit } from "./internal/ItemSize.js"
+import * as ListPlan from "./internal/ListPlan.js"
 import { isBlobSource } from "./internal/OffloadInput.js"
 import * as OffloadRead from "./internal/OffloadRead.js"
 import { isBlobHandle, isOffloadedValue } from "./internal/OffloadValues.js"
@@ -177,6 +179,7 @@ import {
   withRegistry,
 } from "./internal/Packed.js"
 import { type PathBuilder, pathBuilderOf, type StoredBelow } from "./internal/PathBuilder.js"
+import { displayKeyCondition } from "./internal/RangePlanner.js"
 import * as Rekey from "./internal/Rekey.js"
 import { asRead, notReadBack, notStoredForm, readBackRefusal } from "./internal/RoundTrip.js"
 import {
@@ -212,6 +215,7 @@ import {
   type UnstorableValue,
   unstorableIn,
 } from "./Marshaller.js"
+import * as Query from "./Query.js"
 import { addTableKeyAttributes, resolvePrimaryKey, type Table, type TableConfig } from "./Table.js"
 
 export type {
@@ -487,7 +491,7 @@ interface ResolvedNode {
 // ---------------------------------------------------------------------------
 
 /**
- * Server-side predicate for {@link ListOptions.filter} — the same two forms
+ * Server-side predicate for {@link ListOptionsBase.filter} — the same two forms
  * `BoundQuery.filter()` takes, so there is one filter vocabulary in the library:
  *
  * - callback: `(t, { gt }) => gt(t.total, 100)`
@@ -497,13 +501,60 @@ export type ListFilter<Model> =
   | ((t: PathBuilder<Model, Model, never>, ops: ConditionOps<Model>) => Expr)
   | ConditionShorthand
 
-/** Options for paginated list queries */
-export interface ListOptions<Model = Record<string, unknown>> {
+/**
+ * Options for paginated list queries. `TList` is the aggregate's list config as declared: when it
+ * is known, the options take `within` (#305), bounds on the list's sort key composites.
+ */
+export type ListOptions<
+  Model = Record<string, unknown>,
+  TList = undefined,
+> = ListOptionsBase<Model> &
+  ([TList] extends [undefined]
+    ? unknown
+    : {
+        /**
+         * Bounds on the list's sort key (#305): each sort key composite the key doesn't give, with
+         * the bounds an entity accessor's `.within()` takes (`{ eq }`, `{ between: [low, high] }`,
+         * `{ gt | gte }` and / or `{ lt | lte }`). The list reads one key condition when the
+         * composites before the first bound are given in the key, and skip-scans the distinct values
+         * of those left out otherwise (`maxSkips`). Omitted, `{}`, or every key `undefined`: plans
+         * nothing, and the list is read as without it.
+         */
+        readonly within?: ListWithin<Model, TList> | undefined
+      })
+
+/** {@link ListWithin} for a list whose sort key composites aren't known: any model field. */
+type WideListWithin<Model> = {
+  readonly [F in keyof Model]?: RangeBound<SkOperand<Model[F]>> | undefined
+}
+
+/**
+ * `ListOptions.within` for list config `TList` (#305): a bound for each of its sort key composites,
+ * typed from the root model (a literal union takes any string operand, as an entity's composite
+ * `.within()` does). Which composites the key gives isn't known to the types: a `within` key the key
+ * also gives is refused when the list runs.
+ */
+export type ListWithin<Model, TList> = [TList] extends [
+  { readonly sk: { readonly composite: infer C extends ReadonlyArray<string> } },
+]
+  ? string extends C[number]
+    ? WideListWithin<Model>
+    : { readonly [F in C[number] & keyof Model]?: RangeBound<SkOperand<Model[F]>> | undefined }
+  : WideListWithin<Model>
+
+/** A list call's options as the runtime reads them: `within` whatever the list's type says. */
+type ListCallOptions = ListOptionsBase<any> & { readonly within?: unknown }
+
+/** The list config an aggregate's type carries: the literal one written, else `undefined`. */
+export type ListOf<TList> = undefined extends TList ? undefined : TList
+
+/** Options for paginated list queries, whatever the list (see {@link ListOptions}). */
+export interface ListOptionsBase<Model = Record<string, unknown>> {
   /**
    * Return at most this many aggregates — a contract on results, not on rows
-   * examined. Under {@link ListOptions.filter} the root query accumulates
+   * examined. Under {@link ListOptionsBase.filter} the root query accumulates
    * across as many requests as it takes to fill the page. Use
-   * {@link ListOptions.pageSize} to size the requests themselves.
+   * {@link ListOptionsBase.pageSize} to size the requests themselves.
    */
   readonly limit?: number
   /**
@@ -537,13 +588,13 @@ export interface ListOptions<Model = Record<string, unknown>> {
    * returned `data` instead breaks both: the page comes back short, and its
    * cursor points past aggregates the caller never saw.
    *
-   * It runs **before assembly**, for the same reason {@link ListOptions.filter}
+   * It runs **before assembly**, for the same reason {@link ListOptionsBase.filter}
    * is worth pushing server-side: a rejected root item never pays for its
    * partition read. That is also why it receives the root item as **stored** —
    * DynamoDB attribute names, wire-form values — rather than the assembled
    * aggregate, which does not exist yet at that point.
    *
-   * Prefer {@link ListOptions.filter} whenever DynamoDB can express the
+   * Prefer {@link ListOptionsBase.filter} whenever DynamoDB can express the
    * condition; a `FilterExpression` rejects rows before they cross the wire.
    * Reach for this when it cannot — case-insensitive matching being the usual
    * case, since DynamoDB has no `lower()`:
@@ -572,6 +623,20 @@ export interface ListOptions<Model = Record<string, unknown>> {
    * is matched whole, by its key text, as it would be in the key.
    */
   readonly prefix?: boolean
+  /**
+   * The skip-scan probe budget of a call with `within` (#305), as an entity's `.within()` takes it:
+   * at most this many `Limit: 1` probes find the distinct values of the composites before the first
+   * bound, after which the rest is one filtered range. Default 32; `0` never skips (the filter plan).
+   * Inert without `within`.
+   */
+  readonly maxSkips?: number | undefined
+  /**
+   * Called after each request the call sends to the list index (reads, and a planned call's probes;
+   * not the partition reads assembly sends), with the event `BoundQuery.onRequest` receives. Its
+   * failure is a defect; DynamoDB calls it makes are not charged to the list. It sends nothing of its
+   * own and changes no request.
+   */
+  readonly onRequest?: ((event: Query.QueryRequestEvent) => Effect.Effect<void>) | undefined
 }
 
 /** Result of a paginated list query */
@@ -705,6 +770,8 @@ export interface Aggregate<
   TBlobErrors = never,
   /** Whether it is `versioned` (#168): `update` takes an `expectedVersion` only then. */
   TVersioned extends boolean = boolean,
+  /** Its list config as declared (#305): `list` takes `within` only when it is known. */
+  TList = undefined,
 > {
   readonly [TypeId]: TypeId
   readonly _tag: "Aggregate"
@@ -897,12 +964,23 @@ export interface Aggregate<
    */
   readonly list: (
     filter?: Record<string, unknown>,
-    options?: ListOptions<Schema.Schema.Type<TSchema>>,
+    options?: ListOptions<Schema.Schema.Type<TSchema>, TList>,
   ) => Effect.Effect<
     ListResult<Schema.Schema.Type<TSchema>>,
     AggregateAssemblyError | DynamoClientError | ValidationError | TBlobErrors,
     DynamoClient | TableConfig
   >
+
+  /**
+   * What the same call to {@link Aggregate.list} would read from the list index (#305), described
+   * without sending anything: the plan, its key conditions, the bounds checked per row and how
+   * requests are sized. `cursor` and `onRequest` are ignored. Fails with the `ValidationError` `list`
+   * would fail with before sending anything.
+   */
+  readonly explainList: (
+    filter?: Record<string, unknown>,
+    options?: ListOptions<Schema.Schema.Type<TSchema>, TList>,
+  ) => Effect.Effect<Query.QueryExplain, ValidationError, TableConfig>
 
   /**
    * Derived input schema for `create()`.
@@ -950,6 +1028,8 @@ export interface BoundAggregate<
   TBlobErrors = never,
   /** {@link Aggregate}'s `TVersioned` (#168). */
   TVersioned extends boolean = boolean,
+  /** {@link Aggregate}'s `TList` (#305). */
+  TList = undefined,
 > {
   readonly schema: TSchema
 
@@ -981,12 +1061,18 @@ export interface BoundAggregate<
 
   readonly list: (
     filter?: Record<string, unknown>,
-    options?: ListOptions<Schema.Schema.Type<TSchema>>,
+    options?: ListOptions<Schema.Schema.Type<TSchema>, TList>,
   ) => Effect.Effect<
     ListResult<Schema.Schema.Type<TSchema>>,
     AggregateAssemblyError | DynamoClientError | ValidationError | TBlobErrors,
     never
   >
+
+  /** {@link Aggregate.explainList}, with its services resolved. */
+  readonly explainList: (
+    filter?: Record<string, unknown>,
+    options?: ListOptions<Schema.Schema.Type<TSchema>, TList>,
+  ) => Effect.Effect<Query.QueryExplain, ValidationError, never>
 
   readonly inputSchema: Schema.Codec<TInput>
 
@@ -1186,10 +1272,16 @@ export function make<
   const TPK extends ReadonlyArray<ModelFieldName<TSchema>>,
   const TTimestamps extends TimestampsConfig | undefined = undefined,
   const TVersioned extends AggregateVersioned | undefined = undefined,
+  // Last, so a call naming the earlier ones keeps compiling; its default is the constraint, never
+  // `undefined`, so the editor completes inside `list` from the model's fields (#305).
+  const TList extends ListCollectionConfig<ModelFieldName<TSchema>> | undefined =
+    | ListCollectionConfig<ModelFieldName<TSchema>>
+    | undefined,
 >(
   schema: TSchema,
   config: AggregateConfig<TSchema, TEdges, TPK> & {
     readonly edges: AggregateEdgesGuard<TSchema, TEdges>
+    readonly list?: TList
     readonly timestamps?: TTimestamps
     readonly versioned?: TVersioned
   },
@@ -1213,7 +1305,8 @@ export function make<
     AggregateVersionName<TVersioned>
   >,
   AggregateBlobErrors<TEdges>,
-  IsVersioned<TVersioned>
+  IsVersioned<TVersioned>,
+  ListOf<TList>
 >
 export function make<
   TSchema extends Schema.Top,
@@ -3147,6 +3240,247 @@ const makeAggregate = <TSchema extends Schema.Top>(
     const read = decodeRootKey(composites)
     return Option.isSome(read) ? { ...row, ...read.value } : row
   }
+
+  /**
+   * The plain list read's key and filter (1.50.1's), from the call's key and options: shared by
+   * `list` and `explainList`. Fails as `list` fails before sending anything.
+   */
+  const plainListCall = (
+    filter: Record<string, unknown> | undefined,
+    options: ListCallOptions | undefined,
+  ) =>
+    Effect.gen(function* () {
+      const listConfig = config.list!
+
+      // Root-item FilterExpression — the same two forms `BoundQuery.filter()` takes, through
+      // the same `Expr` compiler, so there is one filter vocabulary rather than a second dialect
+      // here. Compiled below, with the key's values after a gap.
+      const userFilter = yield* listFilterExpr(options?.filter, aggregateName, schema)
+
+      // Attribute names that make up a resume key on the list index: the index
+      // key plus the table key. A `LastEvaluatedKey` supplies them when there
+      // is one; this is the fallback for the case a filtered request over-reads
+      // on the LAST page, where the surplus still has to be re-read next time.
+      const listKeyFields = Array.from(
+        new Set([
+          tablePrimary?.pk ?? config.pk.field,
+          tablePrimary?.sk ?? "sk",
+          listConfig.pk.field,
+          listConfig.sk.field,
+        ]),
+      )
+
+      // Compose PK from filter values matching PK composites. The filter is a
+      // DOMAIN record, so it goes through the same key form the write side
+      // used — otherwise `list` composes a key `create` never wrote and
+      // silently returns nothing (#111).
+      const listPkComposites = yield* composeOrFail("list", () =>
+        keyCompositesOrThrow(
+          aggregateName,
+          AGGREGATE_KEY.listPartition,
+          config.schema,
+          listConfig.pk.composite,
+          keyRecord(filter ?? {}),
+        ),
+      )
+
+      // Build SK prefix from contiguous filter values matching SK composites.
+      // `keyValueText`, NOT `String(v)` — the write side encodes
+      // numerics, so `String(5)` would look for `5` where `0000000000000005`
+      // is stored, and escapes the key's text.
+      const skValues: string[] = []
+      const listSkFilter = keyRecord(filter ?? {})
+      for (const attr of listConfig.sk.composite) {
+        if (ownValue(listSkFilter, attr) !== undefined)
+          skValues.push(
+            KeyComposer.keyValueText(
+              config.schema,
+              ownValue(listSkFilter, attr),
+              config.schema.casing,
+            ),
+          )
+        else break // Stop at first gap (prefix matching)
+      }
+      const skComplete = skValues.length === listConfig.sk.composite.length
+      // A value for a composite after the first one not given can't be in the key condition,
+      // which holds only the leading values. It matches a row as it would there: where the key
+      // text composed from it is the text composed from the row's value for that composite
+      // (up to 1.42.1 it was dropped, and the list returned aggregates of every value there).
+      // Where comparing the stored attribute is that test (a casing that doesn't fold text, or
+      // a number, whose key text is a function of it), the value is compared in the root-item
+      // filter with what a write of it stores (`rootStoredValue`). Otherwise DynamoDB can't
+      // compare it: the root items read are matched on their key text (`gapMatch`), before
+      // any is assembled, which reads the same capacity as a filter.
+      const afterGap: Array<Expr> = []
+      const gapTexts: Array<readonly [attr: string, text: string]> = []
+      for (const attr of listConfig.sk.composite.slice(skValues.length)) {
+        const keyForm = ownValue(listSkFilter, attr)
+        if (keyForm === undefined) continue
+        const value = rootStoredValue(attr, givenEntry(filter ?? {}, attr)?.value)
+        if (
+          value !== undefined &&
+          (config.schema.casing === "preserve" || !KeyComposer.matchesTextPrefix(keyForm))
+        ) {
+          afterGap.push(parseSimpleShorthand({ [attr]: value.stored }))
+        } else {
+          gapTexts.push([
+            attr,
+            KeyComposer.keyValueText(config.schema, keyForm, config.schema.casing),
+          ])
+        }
+      }
+      const gapMatch = gapTexts.length === 0 ? undefined : listGapMatch(gapTexts)
+      const filterBy = options?.filterBy
+      const accept =
+        gapMatch === undefined || filterBy === undefined
+          ? (gapMatch ?? filterBy)
+          : (row: Record<string, unknown>) => gapMatch(row) && filterBy(row)
+      // A value no condition can compare (`NaN`) is refused as a filter's is, nothing sent.
+      const gapProblem = afterGap.length === 0 ? undefined : emptyPartProblem(andExpr(...afterGap))
+      if (gapProblem !== undefined) {
+        return yield* new ValidationError({
+          entityType: aggregateName,
+          operation: "list",
+          cause: `Aggregate "${aggregateName}" list key: ${gapProblem} Nothing was sent.`,
+        })
+      }
+      const rootFilter = compileListFilter(
+        afterGap,
+        userFilter,
+        rootStoredFormAt,
+        storedBelowFields(schemaFields),
+      )
+      // `prefix: true` matches the last value given as a prefix of its key text, unless it's a
+      // number, which has no text prefix and is matched whole (`matchesTextPrefix`, the rule
+      // an entity's `.where()` `beginsWith` follows), or it sits after a gap, where every value
+      // is matched whole.
+      const lastGiven = listConfig.sk.composite[skValues.length - 1]
+      const skPrefix =
+        options?.prefix === true &&
+        afterGap.length === 0 &&
+        gapTexts.length === 0 &&
+        lastGiven !== undefined &&
+        KeyComposer.matchesTextPrefix(ownValue(listSkFilter, lastGiven))
+
+      return {
+        listKeyFields,
+        listPkComposites,
+        skValues,
+        skComplete,
+        skPrefix,
+        rootFilter,
+        accept,
+        afterGap,
+        gapTexts,
+      }
+    })
+
+  /** What the planned path reads of the aggregate (#305): its key form, row reads and model. */
+  const listPlanContext = (pkValue: string): ListPlan.ListPlanContext => ({
+    aggregateName,
+    schema: config.schema,
+    list: config.list!,
+    pkValue,
+    keyInput: (field, value) => {
+      const given: Record<string, unknown> = {}
+      setOwn(given, field, value)
+      return ownValue(keyRecord(given), field)
+    },
+    rowKeyForm: (row, field) => {
+      const value = readListComposite(row, field)
+      if (value == null) return undefined
+      const encode = ownValue(keyAttrEncoders, field)
+      const keyed: Record<string, unknown> = {}
+      setOwn(keyed, field, encode !== undefined ? encode(value) : value)
+      return ownValue(keyRecord(keyed), field)
+    },
+    values: compositeValues(schema),
+  })
+
+  /**
+   * The `Query` a call with `within` runs over the list index (#305 §7): its partition key composed
+   * as the plain read composes it, the caller's filter named as the plain read names it, and the
+   * plan. Fails with the `ValidationError` the call fails with, nothing sent.
+   */
+  const plannedListQuery = (
+    filter: Record<string, unknown> | undefined,
+    options: ListCallOptions | undefined,
+    within: Readonly<Record<string, unknown>>,
+  ) =>
+    Effect.gen(function* () {
+      const listConfig = config.list!
+      const tableConfig: TableConfig = yield* config.table.Tag
+      const cursorRefusal = ListPlan.plannedCursorRefusal(aggregateName, options?.cursor)
+      if (cursorRefusal !== undefined) return yield* cursorRefusal
+      const userFilter = yield* listFilterExpr(options?.filter, aggregateName, schema)
+      const listPkComposites = yield* composeOrFail("list", () =>
+        keyCompositesOrThrow(
+          aggregateName,
+          AGGREGATE_KEY.listPartition,
+          config.schema,
+          listConfig.pk.composite,
+          keyRecord(filter ?? {}),
+        ),
+      )
+      const pkValue = composeCollectionKey(config.schema, listConfig.name, listPkComposites)
+      return yield* ListPlan.planListQuery(
+        listPlanContext(pkValue),
+        (field) => givenEntry(filter ?? {}, field)?.value,
+        within,
+        {
+          tableName: tableConfig.name,
+          keyFields: Array.from(
+            new Set([
+              tablePrimary?.pk ?? config.pk.field,
+              tablePrimary?.sk ?? "sk",
+              listConfig.pk.field,
+              listConfig.sk.field,
+            ]),
+          ),
+          filter: nameListFilter(userFilter, rootStoredFormAt, storedBelowFields(schemaFields)),
+          filterBy: options?.filterBy,
+          limit: options?.limit,
+          pageSize: options?.pageSize,
+          reverse: options?.reverse === true,
+          cursor: options?.cursor,
+          maxSkips: options?.maxSkips as number | undefined,
+          onRequest: options?.onRequest,
+        },
+      )
+    })
+
+  /** Each root row a list read returned, assembled from its partition, in order. */
+  const assembleListRoots = (rootItems: ReadonlyArray<Record<string, unknown>>) =>
+    Effect.gen(function* () {
+      // Extract PK composite values from each root item and assemble
+      const aggregates: Array<Schema.Schema.Type<TSchema>> = []
+      for (const rootItem of rootItems) {
+        const stored: Record<string, unknown> = {}
+        for (const composite of config.pk.composite) {
+          setOwn(stored, composite, ownValue(rootItem, composite))
+        }
+        // The key the root's values compose as a read takes them, as `create` composed it.
+        const key = rootKeyAsRead(stored)
+        const assembled = yield* Effect.gen(function* () {
+          const { allItems } = yield* fetchPartition(key, "list")
+          if (allItems.length === 0) return undefined
+
+          const result = yield* assembleAggregate(
+            assembly,
+            rootNode,
+            allItems,
+            contextFields,
+            key,
+            aggregateName,
+            systemAttrs,
+          )
+          return result as Schema.Schema.Type<TSchema>
+        })
+        if (assembled !== undefined) aggregates.push(assembled)
+      }
+
+      return aggregates
+    })
 
   /** The collection partition key `record`'s values compose under `under`. */
   const collectionPkUnder = (
@@ -6605,116 +6939,38 @@ const makeAggregate = <TSchema extends Schema.Top>(
           const limit = options?.limit
           const pageSize = options?.pageSize
 
-          // Root-item FilterExpression — the same two forms `BoundQuery.filter()` takes, through
-          // the same `Expr` compiler, so there is one filter vocabulary rather than a second dialect
-          // here. Compiled below, with the key's values after a gap.
-          const userFilter = yield* listFilterExpr(options?.filter, aggregateName, schema)
-
-          // Attribute names that make up a resume key on the list index: the index
-          // key plus the table key. A `LastEvaluatedKey` supplies them when there
-          // is one; this is the fallback for the case a filtered request over-reads
-          // on the LAST page, where the surplus still has to be re-read next time.
-          const listKeyFields = Array.from(
-            new Set([
-              tablePrimary?.pk ?? config.pk.field,
-              tablePrimary?.sk ?? "sk",
-              listConfig.pk.field,
-              listConfig.sk.field,
-            ]),
-          )
-
-          // Compose PK from filter values matching PK composites. The filter is a
-          // DOMAIN record, so it goes through the same key form the write side
-          // used — otherwise `list` composes a key `create` never wrote and
-          // silently returns nothing (#111).
-          const listPkComposites = yield* composeOrFail("list", () =>
-            keyCompositesOrThrow(
-              aggregateName,
-              AGGREGATE_KEY.listPartition,
-              config.schema,
-              listConfig.pk.composite,
-              keyRecord(filter ?? {}),
-            ),
-          )
-
-          // Build SK prefix from contiguous filter values matching SK composites.
-          // `keyValueText`, NOT `String(v)` — the write side encodes
-          // numerics, so `String(5)` would look for `5` where `0000000000000005`
-          // is stored, and escapes the key's text.
-          const skValues: string[] = []
-          const listSkFilter = keyRecord(filter ?? {})
-          for (const attr of listConfig.sk.composite) {
-            if (ownValue(listSkFilter, attr) !== undefined)
-              skValues.push(
-                KeyComposer.keyValueText(
-                  config.schema,
-                  ownValue(listSkFilter, attr),
-                  config.schema.casing,
-                ),
-              )
-            else break // Stop at first gap (prefix matching)
+          // `within` (#305): a call with a defined bound runs a plan over the list index through
+          // `Query`'s loop; any other call reads as it always did, below.
+          const route = ListPlan.listRoute(aggregateName, listConfig, options as ListCallOptions)
+          if (route._tag === "refused") return yield* route.error
+          if (route._tag === "planned") {
+            const query = yield* plannedListQuery(filter, options as ListCallOptions, route.within)
+            const page =
+              limit !== undefined
+                ? yield* ListPlan.asListErrors(aggregateName, Query.execute(query))
+                : {
+                    items: yield* ListPlan.asListErrors(aggregateName, Query.collect(query)),
+                    cursor: Option.none<string>(),
+                  }
+            return { data: yield* assembleListRoots(page.items), cursor: page.cursor }
           }
-          const skComplete = skValues.length === listConfig.sk.composite.length
-          // A value for a composite after the first one not given can't be in the key condition,
-          // which holds only the leading values. It matches a row as it would there: where the key
-          // text composed from it is the text composed from the row's value for that composite
-          // (up to 1.42.1 it was dropped, and the list returned aggregates of every value there).
-          // Where comparing the stored attribute is that test (a casing that doesn't fold text, or
-          // a number, whose key text is a function of it), the value is compared in the root-item
-          // filter with what a write of it stores (`rootStoredValue`). Otherwise DynamoDB can't
-          // compare it: the root items read are matched on their key text (`gapMatch`), before
-          // any is assembled, which reads the same capacity as a filter.
-          const afterGap: Array<Expr> = []
-          const gapTexts: Array<readonly [attr: string, text: string]> = []
-          for (const attr of listConfig.sk.composite.slice(skValues.length)) {
-            const keyForm = ownValue(listSkFilter, attr)
-            if (keyForm === undefined) continue
-            const value = rootStoredValue(attr, givenEntry(filter ?? {}, attr)?.value)
-            if (
-              value !== undefined &&
-              (config.schema.casing === "preserve" || !KeyComposer.matchesTextPrefix(keyForm))
-            ) {
-              afterGap.push(parseSimpleShorthand({ [attr]: value.stored }))
-            } else {
-              gapTexts.push([
-                attr,
-                KeyComposer.keyValueText(config.schema, keyForm, config.schema.casing),
-              ])
-            }
-          }
-          const gapMatch = gapTexts.length === 0 ? undefined : listGapMatch(gapTexts)
-          const filterBy = options?.filterBy
-          const accept =
-            gapMatch === undefined || filterBy === undefined
-              ? (gapMatch ?? filterBy)
-              : (row: Record<string, unknown>) => gapMatch(row) && filterBy(row)
-          // A value no condition can compare (`NaN`) is refused as a filter's is, nothing sent.
-          const gapProblem =
-            afterGap.length === 0 ? undefined : emptyPartProblem(andExpr(...afterGap))
-          if (gapProblem !== undefined) {
-            return yield* new ValidationError({
-              entityType: aggregateName,
-              operation: "list",
-              cause: `Aggregate "${aggregateName}" list key: ${gapProblem} Nothing was sent.`,
-            })
-          }
-          const rootFilter = compileListFilter(
-            afterGap,
-            userFilter,
-            rootStoredFormAt,
-            storedBelowFields(schemaFields),
-          )
-          // `prefix: true` matches the last value given as a prefix of its key text, unless it's a
-          // number, which has no text prefix and is matched whole (`matchesTextPrefix`, the rule
-          // an entity's `.where()` `beginsWith` follows), or it sits after a gap, where every value
-          // is matched whole.
-          const lastGiven = listConfig.sk.composite[skValues.length - 1]
-          const skPrefix =
-            options?.prefix === true &&
-            afterGap.length === 0 &&
-            gapTexts.length === 0 &&
-            lastGiven !== undefined &&
-            KeyComposer.matchesTextPrefix(ownValue(listSkFilter, lastGiven))
+
+          const {
+            listKeyFields,
+            listPkComposites,
+            skValues,
+            skComplete,
+            skPrefix,
+            rootFilter,
+            accept,
+          } = yield* plainListCall(filter, options as ListCallOptions)
+          // Each request the plain read sends is reported to `onRequest` (#305), numbered across
+          // shards in the order they're sent. The requests are unchanged.
+          let requests = 0
+          const observe =
+            options?.onRequest === undefined
+              ? undefined
+              : { observers: [options.onRequest], next: () => ++requests }
 
           let rootItems: Array<Record<string, unknown>>
           let nextKey: Record<string, AttributeValue> | undefined
@@ -6763,6 +7019,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
                   accept,
                   reverse: options?.reverse === true,
                   keyFields: listKeyFields,
+                  observe,
                 },
                 aggregateName,
               ),
@@ -6805,6 +7062,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
                 accept,
                 reverse: options?.reverse === true,
                 keyFields: listKeyFields,
+                observe,
               },
               aggregateName,
             )
@@ -6812,36 +7070,50 @@ const makeAggregate = <TSchema extends Schema.Top>(
             nextKey = result.lastKey
           }
 
-          // Extract PK composite values from each root item and assemble
-          const aggregates: Array<Schema.Schema.Type<TSchema>> = []
-          for (const rootItem of rootItems) {
-            const stored: Record<string, unknown> = {}
-            for (const composite of config.pk.composite) {
-              setOwn(stored, composite, ownValue(rootItem, composite))
-            }
-            // The key the root's values compose as a read takes them, as `create` composed it.
-            const key = rootKeyAsRead(stored)
-            const assembled = yield* Effect.gen(function* () {
-              const { allItems } = yield* fetchPartition(key, "list")
-              if (allItems.length === 0) return undefined
-
-              const result = yield* assembleAggregate(
-                assembly,
-                rootNode,
-                allItems,
-                contextFields,
-                key,
-                aggregateName,
-                systemAttrs,
-              )
-              return result as Schema.Schema.Type<TSchema>
-            })
-            if (assembled !== undefined) aggregates.push(assembled)
-          }
-
+          const aggregates = yield* assembleListRoots(rootItems)
           const cursor = nextKey ? Option.some(encodeKeyCursor(nextKey)) : Option.none()
 
           return { data: aggregates, cursor }
+        }),
+      explainList: (filter, options) =>
+        Effect.gen(function* () {
+          if (!config.list) {
+            return yield* new ValidationError({
+              entityType: aggregateName,
+              operation: "list",
+              cause:
+                "Aggregate.list() requires a `list` collection config. " +
+                "Define `list: { index, name, pk, sk }` in your aggregate config.",
+            })
+          }
+          const listConfig = config.list
+          // `cursor` and `onRequest` are ignored: the plan is described from its start.
+          const described = Object.fromEntries(
+            Object.entries(options ?? {}).filter(
+              ([name]) => name !== "cursor" && name !== "onRequest",
+            ),
+          ) as ListCallOptions
+          const route = ListPlan.listRoute(aggregateName, listConfig, described)
+          if (route._tag === "refused") return yield* route.error
+          if (route._tag === "planned") {
+            return yield* Query.explain(yield* plannedListQuery(filter, described, route.within))
+          }
+          const plain = yield* plainListCall(filter, described)
+          const gapFilter = compileListFilter(
+            plain.afterGap,
+            undefined,
+            rootStoredFormAt,
+            storedBelowFields(schemaFields),
+          )
+          return ListPlan.plainExplain({
+            list: listConfig,
+            condition: plainSortKeyCondition(config.schema, listConfig, plain),
+            gapFilter: gapFilter?.expression,
+            gapChecks: plain.gapTexts.map(([attr]) => attr),
+            limit: options?.limit,
+            pageSize: options?.pageSize,
+            drops: plain.rootFilter !== undefined || plain.accept !== undefined,
+          })
         }),
     }),
   )
@@ -6896,10 +7168,11 @@ export const bind = <
   TCreate,
   TBlobErrors = never,
   TVersioned extends boolean = boolean,
+  TList = undefined,
 >(
-  aggregate: Aggregate<TSchema, TKey, TInput, TCreate, TBlobErrors, TVersioned>,
+  aggregate: Aggregate<TSchema, TKey, TInput, TCreate, TBlobErrors, TVersioned, TList>,
 ): Effect.Effect<
-  BoundAggregate<TSchema, TKey, TInput, TCreate, TBlobErrors, TVersioned>,
+  BoundAggregate<TSchema, TKey, TInput, TCreate, TBlobErrors, TVersioned, TList>,
   never,
   DynamoClient | TableConfig
 > =>
@@ -6947,13 +7220,17 @@ export const bind = <
       delete: (key: TKey) => provide(aggregate.delete(key)),
       list: (
         filter?: Record<string, unknown>,
-        options?: ListOptions<Schema.Schema.Type<TSchema>>,
+        options?: ListOptions<Schema.Schema.Type<TSchema>, TList>,
       ) => provide(aggregate.list(filter, options)),
+      explainList: (
+        filter?: Record<string, unknown>,
+        options?: ListOptions<Schema.Schema.Type<TSchema>, TList>,
+      ) => provide(aggregate.explainList(filter, options)),
       inputSchema: aggregate.inputSchema,
       createSchema: aggregate.createSchema,
       updateSchema: aggregate.updateSchema,
       provide,
-    } as BoundAggregate<TSchema, TKey, TInput, TCreate, TBlobErrors, TVersioned>
+    } as BoundAggregate<TSchema, TKey, TInput, TCreate, TBlobErrors, TVersioned, TList>
   })
 
 // ---------------------------------------------------------------------------
@@ -11172,13 +11449,41 @@ const compileListFilter = (
   storedAt: StoredFormAt,
   below: StoredBelow,
 ): CompileResult | undefined => {
-  const named =
-    filter === undefined
-      ? undefined
-      : (entityNaming(undefined, storedAt, undefined, below).renameExpr?.(filter) ?? filter)
+  const named = nameListFilter(filter, storedAt, below)
   const parts = named === undefined ? keyParts : [...keyParts, named]
   if (parts.length === 0) return undefined
   return compileExpr(parts.length === 1 ? parts[0]! : andExpr(...parts))
+}
+
+/**
+ * @internal A list's own `filter` with its paths named and its operands in the form the root row
+ * holds them (#238, #242): what {@link compileListFilter} compiles, and what a planned call (#305)
+ * hands its query.
+ */
+const nameListFilter = (
+  filter: Expr | undefined,
+  storedAt: StoredFormAt,
+  below: StoredBelow,
+): Expr | undefined =>
+  filter === undefined
+    ? undefined
+    : (entityNaming(undefined, storedAt, undefined, below).renameExpr?.(filter) ?? filter)
+
+/**
+ * @internal The sort key condition the plain list read sends, as a condition (#305: `explainList`
+ * and `onRequest` describe it): a complete key with `=`, a partial one with `begins_with` on the
+ * prefix and the delimiter, `prefix: true` a bare `begins_with`; none without a sort key value.
+ */
+const plainSortKeyCondition = (
+  schema: DynamoSchemaModule.DynamoSchema,
+  listConfig: ListCollectionConfig,
+  options: Pick<ListPartitionOptions, "skValues" | "skComplete" | "skPrefix">,
+): Query.SortKeyCondition | undefined => {
+  if (options.skValues.length === 0) return undefined
+  const skText = composeCollectionKey(schema, listConfig.name, options.skValues)
+  if (options.skPrefix) return { beginsWith: skText }
+  if (options.skComplete) return { eq: skText }
+  return { beginsWith: `${skText}${KEY_DELIMITER}` }
 }
 
 // ---------------------------------------------------------------------------
@@ -11231,6 +11536,16 @@ interface ListPartitionOptions {
   readonly reverse?: boolean | undefined
   /** Attribute names forming a resume key, when there is no LastEvaluatedKey. */
   readonly keyFields: ReadonlyArray<string>
+  /**
+   * `ListOptions.onRequest` (#305): its observers, told of each request after its rows are
+   * examined, and the call's request counter (shared by a sharded list's partitions).
+   */
+  readonly observe?:
+    | {
+        readonly observers: ReadonlyArray<(event: Query.QueryRequestEvent) => Effect.Effect<void>>
+        readonly next: () => number
+      }
+    | undefined
 }
 
 /**
@@ -11363,6 +11678,7 @@ const queryListPartition = (
 
       /** Index of the last row examined when the limit was reached, else -1. */
       let stoppedAt = -1
+      const before = items.length
       for (let i = 0; i < take; i++) {
         const item = fromAttributeMap(returned[i]!)
         if (accept !== undefined && !accept(item)) continue
@@ -11371,6 +11687,22 @@ const queryListPartition = (
           stoppedAt = i
           break
         }
+      }
+      if (options.observe !== undefined) {
+        const [lower, upper] = displayKeyCondition(
+          plainSortKeyCondition(schema, listConfig, options),
+        )
+        yield* Query.observeRequest(options.observe.observers, {
+          kind: "read",
+          request: options.observe.next(),
+          lower,
+          upper,
+          limit: requestLimit,
+          scannedCount: result.ScannedCount ?? returned.length,
+          count: result.Count ?? returned.length,
+          accepted: items.length - before,
+          discarded: false,
+        })
       }
 
       // Over-read — a filtered request returns whatever survives the filter, not

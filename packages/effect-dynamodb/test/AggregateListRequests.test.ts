@@ -10,6 +10,7 @@
 import { readFileSync } from "node:fs"
 import { describe, expect, it } from "@effect/vitest"
 import { Effect } from "effect"
+import type { QueryRequestEvent } from "../src/Query.js"
 import { type Recorded, run, SCENARIOS } from "./helpers/AggregateListRequestScenarios.js"
 
 const fixture = JSON.parse(
@@ -27,6 +28,46 @@ describe("Aggregate.list sends 1.50.1's requests", () => {
           expect(yield* run(escape, scenario)).toStrictEqual(expected)
         }),
       )
+    }
+  }
+
+  // Options that plan nothing (#305 §9): `within` with no defined key, `maxSkips` and an observer
+  // leave every request as it was.
+  const observed: Array<QueryRequestEvent> = []
+  const variants: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+    ["within: {}", { within: {} }],
+    ["within: { seq: undefined }", { within: { seq: undefined, region: undefined } }],
+    ["maxSkips: 8", { maxSkips: 8 }],
+    [
+      "onRequest",
+      { onRequest: (event: QueryRequestEvent) => Effect.sync(() => observed.push(event)) },
+    ],
+  ]
+  for (const [label, extra] of variants) {
+    for (const escape of ["off", "on"] as const) {
+      for (const scenario of SCENARIOS) {
+        const name = `escapeKeys ${escape}: ${scenario.name}`
+        it.effect(`${name}, with ${label}`, () =>
+          Effect.gen(function* () {
+            observed.length = 0
+            const recorded = yield* run(escape, scenario, extra)
+            expect(recorded).toStrictEqual(fixture.cases[name])
+            if (label === "onRequest") {
+              // One event per list index request, each numbered in send order within its call.
+              const indexReads = recorded.flatMap((step) =>
+                step.requests.filter(
+                  (request) =>
+                    typeof (request.input as { IndexName?: unknown }).IndexName === "string",
+                ),
+              )
+              expect(observed.length).toBe(indexReads.length)
+              expect(observed.every((event) => event.kind === "read" && !event.discarded)).toBe(
+                true,
+              )
+            }
+          }),
+        )
+      }
     }
   }
 

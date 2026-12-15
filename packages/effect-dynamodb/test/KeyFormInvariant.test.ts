@@ -41,6 +41,8 @@ const SOURCES = [
   "../src/internal/TransactableOps.ts",
   "../src/internal/TransactWriteOps.ts",
   "../src/internal/BoundVectorQuery.ts",
+  "../src/internal/ListPlan.ts",
+  "../src/internal/WithinPlan.ts",
   "../../effect-dynamodb-geo/src/GeoSearch.ts",
 ].map((rel) => ({ rel, path: fileURLToPath(new URL(rel, import.meta.url)) }))
 

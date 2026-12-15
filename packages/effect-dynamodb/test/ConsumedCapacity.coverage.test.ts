@@ -357,6 +357,29 @@ class PurchaseOrder extends Schema.Class<PurchaseOrder>("PurchaseOrder")({
   lines: Schema.Array(Line),
 }) {}
 
+class Listing extends Schema.Class<Listing>("CapacityListing")({
+  listingId: Schema.String,
+  // A literal: its key text holds no `#`, so it is skip-scanned with `escapeKeys` off.
+  region: Schema.Literals(["eu", "us"]),
+  day: Schema.String,
+}) {}
+
+/** An aggregate with a list (#305): a call with `within` plans its reads. */
+const Listings = Aggregate.make(Listing, {
+  table: MainTable,
+  schema: AppSchema,
+  pk: { field: "pk", composite: ["listingId"] },
+  collection: { name: "listing" },
+  list: {
+    index: "gsiList",
+    name: "listings",
+    pk: { field: "gsiListPk", composite: [] },
+    sk: { field: "gsiListSk", composite: ["region", "day"] },
+  },
+  root: { entityType: "ListingItem" },
+  edges: {},
+})
+
 const PurchaseOrders = Aggregate.make(PurchaseOrder, {
   table: MainTable,
   schema: AppSchema,
@@ -870,6 +893,7 @@ tableIndexes.set("shop-table", {
   // The aggregate's collection index (the aggregate isn't registered on this table, so the table's
   // definition doesn't hold it) and the stream's index (`EventStore.indexDefinitions` emits it).
   lsi1: { pk: "pk", sk: "lsi1sk" },
+  gsiList: { pk: "gsiListPk", sk: "gsiListSk" },
 })
 beforeEach(() => {
   resetStore()
@@ -966,6 +990,36 @@ describe("consumed-capacity targets", () => {
       ])
       expect(reports[0]!.requestsByCommand).toEqual({ Query: 3 })
     }),
+  )
+
+  it.effect(
+    "a planned list's probes, reads and assembly are one Aggregate.list report (#305)",
+    () =>
+      Effect.gen(function* () {
+        const layer = baseLayer()
+        yield* Effect.forEach(
+          [
+            ["l-1", "eu", "a"],
+            ["l-2", "eu", "c"],
+            ["l-3", "us", "c"],
+          ] as const,
+          ([listingId, region, day]) => Listings.create({ listingId, region, day }),
+        ).pipe(Effect.provide(layer), Effect.orDie)
+        const { reports, onOperation } = collectReports()
+        const run = <A, E>(effect: Effect.Effect<A, E, DynamoClient | Table.TableConfig>) =>
+          effect.pipe(
+            Effect.provide(ConsumedCapacity.layer({ onOperation })),
+            Effect.provide(layer),
+          )
+        const options = { within: { day: { gte: "b" } } }
+        // `explainList` sends nothing, so it reports nothing.
+        expect((yield* run(Listings.explainList(undefined, options))).plan).toBe("skip-scan")
+        const result = yield* run(Listings.list(undefined, options))
+        expect(result.data.map((listing) => listing.listingId)).toEqual(["l-2", "l-3"])
+        expect(reports.map((report) => report.operation)).toEqual(["Aggregate.list"])
+        // Probe eu, read it, probe us, read it, a probe that finds none; then two assembly reads.
+        expect(reports[0]!.requestsByCommand).toEqual({ Query: 7 })
+      }),
   )
 
   it.effect("a Z-order plan's concurrent range reads are one Entity.query report (#171)", () =>

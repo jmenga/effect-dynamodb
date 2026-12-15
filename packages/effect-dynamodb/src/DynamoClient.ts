@@ -1750,9 +1750,10 @@ export type TypedClient<
       infer TInput,
       infer TCreate,
       infer TBlobErrors,
-      infer TVersioned
+      infer TVersioned,
+      infer TList
     >
-      ? BoundAggregate<S, TKey, TInput, TCreate, TBlobErrors, TVersioned>
+      ? BoundAggregate<S, TKey, TInput, TCreate, TBlobErrors, TVersioned, TList>
       : never
   }
 
