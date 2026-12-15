@@ -962,11 +962,17 @@ shapes it changes in three ways, and removes nothing:
 
 An in-place rewrite composes a Z-order list's date dimensions from the root **as read** (the
 attribute it holds, ISO text with its milliseconds included), not from the value re-encoded, so
-the key places the instant the row persists (B27), and a second run rewrites nothing. A list key
+the key places the instant the row persists (B27), and a second run rewrites nothing. That holds
+for a stamp too, generated or renamed: the row's own attribute comes before the stamp the run
+keeps (`inStampForm` writes a kept ISO `createdAt` as whole seconds under an epoch-seconds
+field), while a root `rekey` moves (a real `Put`, which stores the stamp it composes from) keeps
+the write's precedence, the stamp first. A list key
 over a stamp (`createdAt` / `updatedAt`) the root doesn't hold (a root written before
 `timestamps`) is not written: the stamp `rekey` makes up isn't stored by an in-place rewrite,
 so the key would place a value no row holds and move on every run. The root stays out of the list,
-as the sparse rule leaves it, until a write stores the stamp and its key together.
+as the sparse rule leaves it, until a write stores the stamp and its key together. A list key such
+a root already holds (1.50.1's `rekey` wrote one over the stamp it made up) is therefore one its
+values don't compose: counted in `listKeysLeft`, in a dry run and a run alike, and left (item 2).
 
 A root whose stored values no dimension can place (a literal no longer listed) is reported as a
 conflict `uncomposable` naming the root's key and the list, and the aggregate is left as it is (its
@@ -1421,3 +1427,17 @@ anything changed; each fix has a regression test that fails without it.
 | I10: a plain list call (a pin, a value after a gap, `prefix`) over a date keyed through its encoder (an epoch `storedAs`, a `DateTime.Zoned`), and any call over such a date in the list partition key, composed the date's UTC ISO text and found nothing (1.50.1's; left as a named limit by the first round) | major | **Fixed.** Every list call puts a list key date through the field's key encoder (§4.3). Requests change for that case only (§9, B1, which lists the calls; round 2 below): each found nothing and now finds the root; no call that found it sends another request. A value after a gap is still matched as 1.50.1 matched it, so a stored epoch-seconds value on a `Schema.optional` date with `storedAs` there (read as milliseconds) still misses: a named limit (§17). |
 | I11: an entity's Z-order range over `Schema.optional(Schema.NumberFromString)` or `BigIntFromString` was refused at `Entity.make` (`EDD-9088`), the list twin of I7 (1.50.1's; left as a named limit by the first round) | major | **Fixed.** A range over such a field binds to the number it holds (§6.1): the stored text its key form holds is read through the field (a codec of its own included, never parsed), for levels and row checks, and a bound takes the key form of the number. A byte width or literals entry over it binds as on 1.50.1, and no other entity request moves (`EntityZOrderPin` / `EntityWithinPin` unchanged). |
 
+### Round 2
+
+A second review of the fixes (correctness) reported seven findings. Each was reproduced with a
+failing test before anything changed, under `escapeKeys` off and on.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| 1: `rekey`'s in-place rewrite of a date dimension over a stamp took the stamp the run keeps before the root as read. `inStampForm` writes a kept ISO `createdAt` as whole seconds under an epoch-seconds field, so a root written before #241 with milliseconds was placed at whole seconds and an `eq` on its instant missed it (I2's remainder) | blocking | **Fixed.** An in-place rewrite takes every date dimension from the root as read first, a declared, renamed or generated stamp included, then the stamp; a root `Put` (a write, or a `rekey` move) keeps the stamp first (§10.2). |
+| 2: with `escapeKeys` off, a folded value whose own key text can't hold `#` (a literal) had no row check, so an earlier composite holding `#` imitated its segment: `list({ status: "paid" }, { within: { channel: { eq: "web" } } })` returned a root stored `channel: "web#paid", status: "open"`, and `explainList` named no row check | blocking | **Fixed.** With `escapeKeys` off every folded value keeps the exact row check (§4.2, B4), and `explainList` names it in `rowChecks`. Nothing changes with `escapeKeys` on. |
+| 3: a Z-order date dimension over `Schema.DateTimeUtcFromMillis` or `Schema.DateFromMillis` failed `create` with `EDD-9050`, and `rekey` counted a root written before the list as `unrecognizedKey` (a native `Schema.Date` too): the dimension went through the composite key form, whose transformation can't take the ISO text the aggregate stores | blocking | **Fixed.** A Z-order date dimension is never put into the composite key form: its level is the instant the root row persists (§6.2), so `create`, `rekey`'s partition recognition and its backfill place it. Create and migration tests for both millisecond transforms and `Schema.Date`. A composite (not Z-order) list sort key over a millisecond transform still fails `create` with `EDD-9050`, as on 1.51.0: not this finding, reported for a follow-up. |
+| 4: a plain call over a `Schema.DateTimeZoned` list composite sends other requests (I10), beyond the epoch `storedAs` exception, while the upgrading guide promised unchanged requests without `within` | blocking | **Accepted** as a correctness fix: every call that changes returned nothing on 1.50.1 and now finds the root. Recorded on `3639155a` and on the fix under both settings: a date a write keys through its encoder (an epoch `storedAs`, a `Schema.DateTimeZoned`) as a partition key value, a sort key value, with `prefix`, or after a gap (an epoch compared in the filter); a UTC ISO date sends what it did. The upgrading and aggregates guides, the changeset, the rules and §9 name exactly those calls. |
+| 5: `rekey` left a list key 1.50.1's `rekey` wrote over a stamp the root doesn't hold unreported: `listKeysLeft` was computed against a built row holding the made-up stamp's key | major | **Fixed.** The missing-stamp exclusion is decided once, before the expected list attributes and `listKeysLeft`: such a key is counted in `listKeysLeft`, in a dry run and a run, and left (B20, §10.2). |
+| 6: a timestamp the model doesn't declare, with the default ISO encoding (`timestamps: true`), was refused as a Z-order dimension or prefix (`EDD-9088`): membership read its encoding, which is `null` for the default | major | **Fixed.** Membership is decided from the resolved stamp names; an undeclared stamp with no explicit encoding binds as ISO text. Both `Aggregate.make`s. |
+| 7: `explainList` reported `adaptive` sizing for a jump inside a skip-scan with `zorder.pageSize` (round 1 checked only an outer `jump` plan) | minor | **Fixed** in the Z-order planner's `explain`, from the resolved strategy: a jump read, inside a skip tuple too, reports `fixed`; a filter plan reads no jump. Round 1's override in `Query.explain` is folded into it. Requests unchanged (pinned: `Limit`s 1, 2, 2, 2). |
