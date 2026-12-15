@@ -6,12 +6,14 @@
  */
 
 import { describe, expect, it } from "@effect/vitest"
+import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
-import { DateTime, Effect, Layer, Option } from "effect"
+import { DateTime, Effect, Layer, Option, Schema } from "effect"
 import { DynamoClient } from "../src/DynamoClient.js"
 import { decode as decodeCursor, encodeV2 } from "../src/internal/Cursor.js"
 import type { QueryRequestEvent } from "../src/Query.js"
 import * as Table from "../src/Table.js"
+import { mini } from "./helpers/AggregateListMini.js"
 import {
   type Escape,
   idsInKeyOrder,
@@ -807,3 +809,71 @@ for (const escape of ["off", "on"] as const) {
     )
   })
 }
+
+describe("a date stored as an epoch in a list key", () => {
+  const AT = DateTime.makeUnsafe("2026-01-01T00:00:01.000Z")
+  for (const escape of ["off", "on"] as const) {
+    for (const [unit, codec, stored] of [
+      ["DateEpochMs", DynamoModel.DateEpochMs, DateTime.toEpochMillis(AT)],
+      ["DateEpochSeconds", DynamoModel.DateEpochSeconds, DateTime.toEpochMillis(AT) / 1000],
+    ] as const) {
+      const model = Schema.Struct({
+        id: Schema.String,
+        t: Schema.String,
+        group: Schema.String,
+        n: Schema.Number,
+        at: Schema.DateTimeUtc.pipe(DynamoModel.storedAs(codec)),
+      })
+      it.effect(`${escape}, ${unit}: bounds and folded values find the key a write composed`, () =>
+        Effect.gen(function* () {
+          const m = mini(escape, model, {
+            index: "gsi1",
+            name: "dated",
+            pk: { field: "gsi1pk", composite: ["t"] },
+            sk: { field: "gsi1sk", composite: ["group", "at"] },
+          })
+          yield* Effect.gen(function* () {
+            const Minis = (yield* m.client).aggregates.Minis
+            yield* Minis.create({ id: "one", t: "x", group: "eu", n: 1, at: AT })
+            for (const at of [AT, stored]) {
+              for (const bound of [{ gte: at }, { eq: at }, { lte: at }]) {
+                const found = yield* Minis.list({ t: "x" }, { within: { at: bound } })
+                expect(ids(found)).toStrictEqual(["one"])
+              }
+              const folded = yield* Minis.list({ t: "x", at }, { within: { group: { gte: "a" } } })
+              expect(ids(folded)).toStrictEqual(["one"])
+              const pinned = yield* Minis.list(
+                { t: "x", group: "eu" },
+                { within: { at: { eq: at } } },
+              )
+              expect(ids(pinned)).toStrictEqual(["one"])
+            }
+            expect(
+              ids(yield* Minis.list({ t: "x" }, { within: { at: { gt: AT } } })),
+            ).toStrictEqual([])
+          }).pipe(Effect.provide(m.layer))
+        }),
+      )
+
+      it.effect(`${escape}, ${unit}: a Z-order prefix value finds the key a write composed`, () =>
+        Effect.gen(function* () {
+          const m = mini(escape, model, {
+            index: "gsi1",
+            name: "dated",
+            pk: { field: "gsi1pk", composite: ["t"] },
+            sk: { field: "gsi1sk", prefix: ["at"], zorder: [{ field: "n", min: 0, max: 8 }] },
+          })
+          yield* Effect.gen(function* () {
+            const Minis = (yield* m.client).aggregates.Minis
+            yield* Minis.create({ id: "one", t: "x", group: "eu", n: 1, at: AT })
+            for (const at of [AT, stored]) {
+              const bounded = yield* Minis.list({ t: "x" }, { within: { at, n: { gte: 0 } } })
+              expect(ids(bounded)).toStrictEqual(["one"])
+              expect(ids(yield* Minis.list({ t: "x", at }))).toStrictEqual(["one"])
+            }
+          }).pipe(Effect.provide(m.layer))
+        }),
+      )
+    }
+  }
+})

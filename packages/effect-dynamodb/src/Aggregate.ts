@@ -3475,6 +3475,24 @@ const makeAggregate = <TSchema extends Schema.Top>(
       ? WithinPlan.makeZOrderPlans(config.list.sk.zorderHalf.layout)
       : undefined
 
+  // A list sort key composite that is a date takes its key encoder on a planned call's values
+  // (#305): a write composes its key text from the date's encoded form (an epoch, under
+  // `storedAs`), so a bound or pin of the date composes that text too. The encoder refuses its own
+  // output, so a value given in the stored form is kept as it is. No other transformation: a value
+  // whose encoding takes its own output is given in its stored form (B22).
+  const listDateKeyEncoders: AttrEncoders = {}
+  for (const field of config.list?.sk.composite ?? []) {
+    const fieldSchema = ownValue(schemaFields, field)
+    const encode = ownValue(keyAttrEncoders, field)
+    if (
+      fieldSchema !== undefined &&
+      encode !== undefined &&
+      dateAttrEncoder(fieldSchema, { mixedUnions: true, keyText: true }) !== undefined
+    ) {
+      setOwn(listDateKeyEncoders, field, encode)
+    }
+  }
+
   /** What the planned path reads of the aggregate (#305): its key form, row reads and model. */
   const listPlanContext = (pkValue: string): ListPlan.ListPlanContext => ({
     aggregateName,
@@ -3483,7 +3501,8 @@ const makeAggregate = <TSchema extends Schema.Top>(
     pkValue,
     keyInput: (field, value) => {
       const given: Record<string, unknown> = {}
-      setOwn(given, field, value)
+      const encode = ownValue(listDateKeyEncoders, field)
+      setOwn(given, field, encode !== undefined ? encode(value) : value)
       return ownValue(keyRecord(given), field)
     },
     rowKeyForm: (row, field) => {
