@@ -6276,7 +6276,24 @@ const makeAggregate = <TSchema extends Schema.Top>(
           }
           if (row.placement !== "current" || row.atCurrent === undefined) continue
           const item = itemOf(r)
-          const stale = staleIndexFields(item, row.atCurrent)
+          // A list key over a stamp the root doesn't hold is composed from the stamp this run made
+          // up, which an in-place rewrite doesn't store: the root stays out of the list, as the
+          // sparse rule leaves it, until a write stores the stamp and its key together.
+          const listOverMadeUpStamp =
+            config.list !== undefined &&
+            item.sk?.S === rootSortKey &&
+            item.__edd_e__?.S === config.root.entityType &&
+            [createdField, updatedField].some(
+              (stamp) =>
+                stamp !== null &&
+                [...config.list!.pk.composite, ...config.list!.sk.composite].includes(stamp) &&
+                ownValue(row.atCurrent!, stamp) === undefined,
+            )
+          const stale = staleIndexFields(item, row.atCurrent).filter(
+            (field) =>
+              !listOverMadeUpStamp ||
+              (field !== config.list!.pk.field && field !== config.list!.sk.field),
+          )
           if (stale.length === 0) continue
           const guard = guardOf(row.current, r)
           const rewriteGap = gapAt.get(positionOf(row.current.pk, row.current.sk))

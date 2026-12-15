@@ -16,13 +16,14 @@ import { describe, expect, it } from "@effect/vitest"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
 import { DateTime, Effect, Layer, Option, Schema } from "effect"
+import { TestClock } from "effect/testing"
 import * as Aggregate from "../src/Aggregate.js"
 import { DynamoClient } from "../src/DynamoClient.js"
 import * as Entity from "../src/Entity.js"
 import { decode as decodeCursor, encodeV2 } from "../src/internal/Cursor.js"
 import type { QueryRequestEvent } from "../src/Query.js"
 import * as Table from "../src/Table.js"
-import { mini } from "./helpers/AggregateListMini.js"
+import { mini, miniRoot } from "./helpers/AggregateListMini.js"
 import {
   type Escape,
   ORDERS,
@@ -881,4 +882,64 @@ describe("Z-order list keys from what the root row persists", () => {
       }).pipe(Effect.provide(m.layer))
     }),
   )
+
+  for (const escape of ["off", "on"] as const) {
+    for (const [shape, sk] of [
+      [
+        "Z-order",
+        {
+          field: "gsi1sk",
+          zorder: [{ field: "createdAt", from: "1970-01-01", unit: "milliseconds", bits: 48 }],
+        },
+      ],
+      ["composite", { field: "gsi1sk", composite: ["createdAt"] }],
+    ] as const) {
+      it.effect(
+        `${escape}, ${shape}: rekey leaves a root without its stamp out of a list over it`,
+        () =>
+          Effect.gen(function* () {
+            const m = mini(
+              escape,
+              Schema.Struct({
+                id: Schema.String,
+                t: Schema.String,
+                note: Schema.String,
+                createdAt: Schema.optionalKey(Schema.DateTimeUtc),
+              }),
+              { index: "gsi1", name: "stamped", pk: { field: "gsi1pk", composite: ["t"] }, sk },
+              { timestamps: true },
+            )
+            yield* Effect.gen(function* () {
+              const db = yield* m.client
+              // A root written before timestamps: no stamps, no list key.
+              yield* db.aggregates.Minis.create({ id: "old", t: "x", note: "a" })
+              const raw = yield* DynamoClient
+              const root = yield* miniRoot("old")
+              const { createdAt: _c, updatedAt: _u, gsi1pk: _p, gsi1sk: _s, ...before } = root
+              yield* raw.putItem({ TableName: "list-zorder-mini", Item: before })
+              for (let run = 0; run < 2; run++) {
+                yield* TestClock.adjust("10 millis")
+                const report = yield* db.tables.MainTable.rekey()
+                expect(report.indexKeysRewritten).toBe(0)
+                const after = yield* miniRoot("old")
+                expect(after.createdAt).toBeUndefined()
+                expect(after.gsi1sk).toBeUndefined()
+              }
+              expect(ids(yield* db.aggregates.Minis.list({ t: "x" }))).toStrictEqual([])
+              // A write stores the stamp and its key together.
+              yield* db.aggregates.Minis.update({ id: "old" }, ({ state }: { state: object }) => ({
+                ...state,
+                note: "b",
+              }))
+              const written = yield* miniRoot("old")
+              expect(written.createdAt).toBeDefined()
+              expect(written.gsi1sk).toBeDefined()
+              expect(ids(yield* db.aggregates.Minis.list({ t: "x" }))).toStrictEqual(["old"])
+              yield* TestClock.adjust("10 millis")
+              expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(0)
+            }).pipe(Effect.provide(m.layer))
+          }),
+      )
+    }
+  }
 })
