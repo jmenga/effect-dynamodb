@@ -50,11 +50,17 @@ export type Activation = {
   readonly reason: Reason
   /** True while a cooperative cancellation is pending or delivering. Park is still honoured. */
   readonly cancelling: boolean
-  /** True when a resume or cooperative interrupt arrived while the predecessor ran. Park is then overridden once. */
+  /**
+   * True when a resume or cooperative interrupt arrived while the predecessor ran. Park is then
+   * overridden once: the body runs, and the park's `writes` commit with the claim.
+   */
   readonly resumeRequested: boolean
   /** Monotonic journal-progress marker as of this claim. */
   readonly journal: number
-  /** Claims since the last progress, counting this claim's predecessor, by kind. */
+  /**
+   * Predecessors that died, and timed yields without a journal entry, counting this claim's.
+   * Journal progress resets both, except that a death always adds to `deaths`.
+   */
   readonly stalls: { readonly deaths: number; readonly idleYields: number }
   readonly predecessor: Option.Option<Predecessor>
 }

@@ -26,6 +26,7 @@ import {
   Table,
   type TableConfig,
   Transaction,
+  ValidationError,
 } from "effect-dynamodb"
 import { describe, expect } from "vitest"
 import { classifyError } from "../../effect-dynamodb/src/DynamoClient.js"
@@ -610,6 +611,15 @@ describe("a hook that fails or is refused defers the ticket and claims nothing",
       ActivationHook.Continue({ writes: [Undeclared.put({ id: "x" }) as never] }),
     ],
     ["a park reason over 1,024 bytes", ActivationHook.Park({ reason: "é".repeat(513) })],
+    [
+      "a decision that throws when read",
+      {
+        _tag: "Continue",
+        get writes(): never {
+          throw new Error("unreadable")
+        },
+      },
+    ],
   ] as const) {
     it.effect(`refuses ${problem}`, () =>
       deferredBy(() => Effect.succeed(decision)).pipe(
@@ -1039,6 +1049,28 @@ describe("attributing a cancelled claim that carries caller items", () => {
           expect(result.ticket.delay).toBeGreaterThanOrEqual(5000)
         }),
       ),
+  )
+
+  it.effect("defers an invalid item of an application entity whose type starts with Wf1", () =>
+    deferredBy(account, {}, undefined, (env) => {
+      env.faults.beforeTransaction = (input) =>
+        (input.TransactItems ?? []).some(({ Put }) => entity(Put?.Item) === "Displaced")
+          ? Effect.fail(
+              new ValidationError({
+                entityType: "Wf1Report",
+                operation: "put",
+                cause: "invalid",
+              }) as never,
+            )
+          : Effect.void
+    }).pipe(
+      verify((result) => {
+        expect(result.outcome).toBe("yielded")
+        expect(result.calls).toBe(1)
+        expect(result.bodies).toBe(0)
+        expect(result.ticket.delay).toBeGreaterThanOrEqual(5000)
+      }),
+    ),
   )
 
   it.effect("defers an update of a caller row that doesn't exist at once", () =>
@@ -2058,6 +2090,60 @@ describe("a claim's deadlines around its commit and its retries", () => {
       expect(bodies).toBe(1)
       expect(env.run(id).state?.S).not.toBe("running")
     }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  })
+
+  it.effect("doesn't let the drive's first deadline interrupt a claim whose reply was lost", () => {
+    let bodies = 0
+    const env = hooked(roomy, () => Effect.sleep(4000).pipe(Effect.as(ActivationHook.Continue())))
+    const live = Flow.toLayer(() =>
+      Effect.sync(() => {
+        bodies++
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "lost-reply" }, { discard: true })
+      // The claim's snapshot takes 17 s and the hook 4 s, so the claim is sent at 21 s. It commits
+      // but its reply is lost, and the read that finds it committed takes 11 s, past the drive's
+      // first 30 s cap.
+      let read = false
+      let reconciled = false
+      env.faults.beforeSnapshot = (input) => {
+        if (!read && input.TransactItems?.length === 2) {
+          read = true
+          return Effect.sleep(17_000)
+        }
+        if (!reconciled && env.run(id).state?.S === "running") {
+          reconciled = true
+          return Effect.sleep(11_000)
+        }
+        return Effect.void
+      }
+      env.faults.afterWrite = (items) =>
+        items.some((item) => entity(item) === "Wf1Execution" && item.state?.S === "running")
+      const fiber = yield* driver.drive(env.ticket("run", id)).pipe(Effect.exit, Effect.forkScoped)
+      yield* tick(fiber, 40_000)
+      const result = yield* Fiber.join(fiber)
+      expect(env.faults.afterWrite).toBeUndefined()
+      expect(read && reconciled).toBe(true)
+      expect(result).toMatchObject({ _tag: "Success", value: "advanced" })
+      expect(bodies).toBe(1)
+      expect(env.run(id).state?.S).not.toBe("running")
+      expect(yield* Metric.snapshot).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "effect_dynamodb.workflow.events",
+            attributes: { operation: "Claim", outcome: "reconciled" },
+            state: expect.objectContaining({ count: 1 }),
+          }),
+        ]),
+      )
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+      Effect.provideService(Metric.MetricRegistry, new Map()),
+    )
   })
 
   it.effect("retries one transient caller conflict when the first backoff fits the budget", () => {

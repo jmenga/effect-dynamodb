@@ -94,8 +94,9 @@ export type ClaimRun = {
   readonly deferBudget: Effect.Effect<void, WorkflowDeadline>
   readonly snapshotBudget: Effect.Effect<number>
   /**
-   * Restarts the drive's own cap at monotonic time `at`: called the moment a claim that runs a body
-   * commits, before its ownership is read back, so the old cap can't interrupt it (#302 §9).
+   * Restarts the drive's own cap at monotonic time `at`, so the old cap can't interrupt a committed
+   * claim that runs a body: called as each of its requests is sent, since the claim may commit and
+   * lose its reply, and again at the commit, before its ownership is read back (#302 §9).
    */
   readonly restartAt?: (at: bigint) => void
   readonly activate: (claim: Claim) => Effect.Effect<Disposition, DriverError>
@@ -640,7 +641,9 @@ export function execution(storage: Storage, hook?: HookInternals) {
             readonly entityType?: string
             readonly operation?: string
           }
-          return !entityType?.startsWith("Wf1") || operation === "transactWrite"
+          return entityType === undefined ||
+            !storeTypes.has(entityType) ||
+            operation === "transactWrite"
             ? "terminal"
             : undefined
         }
@@ -680,6 +683,9 @@ export function execution(storage: Storage, hook?: HookInternals) {
     }
   }
   const storeEntities: ReadonlySet<unknown> = new Set(Object.values(storage.table.entities))
+  const storeTypes: ReadonlySet<string> = new Set(
+    Object.values(storage.table.entities).map((entity) => entity.entityType),
+  )
 
   const claim = Effect.fnUntraced(function* (candidate: Ticket, key: ExecutionKey, run: ClaimRun) {
     const { registered, sendBudget, deferBudget, snapshotBudget, activate } = run
@@ -795,7 +801,11 @@ export function execution(storage: Storage, hook?: HookInternals) {
                 : "HookInterrupted",
           )
         }
-        const checked = checkDecision(exit.value, hook!.tableKeys)
+        // The decision is the application's value, so reading it can throw.
+        const checked = yield* Effect.try({
+          try: () => checkDecision(exit.value, hook!.tableKeys),
+          catch: () => "decision" as const,
+        }).pipe(Effect.catch((problem) => Effect.succeed(problem)))
         if (typeof checked === "string") {
           yield* Effect.annotateCurrentSpan({ "workflow.hook.decision": "refused" })
           yield* signalMetrics("Activate", "hook-refused")
@@ -966,10 +976,13 @@ export function execution(storage: Storage, hook?: HookInternals) {
               ]
             : [headerWrite, storage.tmove(current, recovery, now)]
           yield* sendBudget
+          // A claim whose reply is lost has committed before `commit` returns, and is only found
+          // out by a read, so the drive's cap restarts from the send.
+          const restartCap = Effect.map(Clock.monotonicTimeNanos, (at) => run.restartAt?.(at))
           const attribution: { loss?: Exclude<Loss, "conflict"> } = {}
           const callers = decided.writes
           const committed = yield* commit("Claim", id, [...engine, ...callers], {
-            requireBudget: sendBudget,
+            requireBudget: park ? sendBudget : Effect.andThen(sendBudget, restartCap),
             ...(callers.length > 0 && {
               attribute: attribute(engine.length),
               attribution,
