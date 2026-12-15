@@ -96,7 +96,7 @@ describe("deriving the predecessor and the no-progress counts from the claim ima
       predecessor: Option.some({ owner: "dead", epoch: 4, disposition: "ownerDeath", journal: 0 }),
       stalls: { deaths: 1, idleYields: 0 },
     })
-    // The marker isn't consulted on death: progress since the claim still counts it.
+    // Deaths count whatever the marker says; progress it does show still ends the idle yields.
     expect(
       derive({
         state: "running",
@@ -110,8 +110,19 @@ describe("deriving the predecessor and the no-progress counts from the claim ima
     ).toEqual({
       journal: 7,
       predecessor: Option.some({ owner: "dead", epoch: 4, disposition: "ownerDeath", journal: 5 }),
-      stalls: { deaths: 3, idleYields: 3 },
+      stalls: { deaths: 3, idleYields: 0 },
     })
+    expect(
+      derive({
+        state: "running",
+        owner: "dead",
+        leaseUntil: 10,
+        claimJournal: 5,
+        journal: 5,
+        stallDeaths: 2,
+        stallYields: 3,
+      }).stalls,
+    ).toEqual({ deaths: 3, idleYields: 3 })
   })
 
   it("counts an idle timed yield, and progress, a suspension, a park or a block resets both", () => {
@@ -132,17 +143,18 @@ describe("deriving the predecessor and the no-progress counts from the claim ima
     }
   })
 
-  it("leaves both counts after an interrupt, which says nothing about the body", () => {
-    const derived = derive({
+  it("leaves both counts after an interrupt without progress, and resets both after one with it", () => {
+    const interrupted = {
       lastOwner: "prev",
       lastEnd: "interrupt",
       claimJournal: 5,
-      journal: 5,
       stallDeaths: 2,
       stallYields: 3,
-    })
+    }
+    const derived = derive({ ...interrupted, journal: 5 })
     expect(Option.map(derived.predecessor, (p) => p.disposition)).toEqual(Option.some("interrupt"))
     expect(derived.stalls).toEqual({ deaths: 2, idleYields: 3 })
+    expect(derive({ ...interrupted, journal: 6 }).stalls).toEqual({ deaths: 0, idleYields: 0 })
   })
 
   it("reads an ending from a later release, or one without its owner, as no predecessor", () => {

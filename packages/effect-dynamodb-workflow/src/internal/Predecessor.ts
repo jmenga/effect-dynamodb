@@ -41,7 +41,7 @@ export type Lineage = {
   /** The journal marker as of this claim. */
   readonly journal: number
   readonly predecessor: Option.Option<Predecessor>
-  /** Claims since the last progress, counting this claim's predecessor. */
+  /** Owner deaths and idle yields since the last progress, counting this claim's predecessor. */
   readonly stalls: Stalls
 }
 
@@ -64,18 +64,24 @@ export const lineageOf = Effect.fnUntraced(function* (h: ActiveHeader) {
   const idleYields = h.stallYields ?? 0
   let stalls = reset
   if (Option.isSome(predecessor)) {
+    const progressed = journal > predecessor.value.journal
     switch (predecessor.value.disposition) {
       // The marker lags on death, and repeated deaths count as no progress by themselves.
+      // Progress it does show still ends the run of idle yields.
       case "ownerDeath":
-        stalls = { deaths: yield* checkedInt(deaths + 1, "stallDeaths"), idleYields }
+        stalls = {
+          deaths: yield* checkedInt(deaths + 1, "stallDeaths"),
+          idleYields: progressed ? 0 : idleYields,
+        }
         break
       case "timedYield":
-        if (journal === predecessor.value.journal)
+        if (!progressed)
           stalls = { deaths, idleYields: yield* checkedInt(idleYields + 1, "stallYields") }
         break
-      // A withdrawal, a shutdown or a starved deadline handoff says nothing about the body.
+      // A withdrawal, a shutdown or a starved deadline handoff says nothing about the body
+      // unless it wrote to the journal first.
       case "interrupt":
-        stalls = { deaths, idleYields }
+        if (!progressed) stalls = { deaths, idleYields }
         break
     }
   }
