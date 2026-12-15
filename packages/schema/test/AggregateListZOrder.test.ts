@@ -7,6 +7,7 @@
 import { Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import * as Aggregate from "../src/Aggregate.js"
+import * as DynamoModel from "../src/DynamoModel.js"
 import * as DynamoSchema from "../src/DynamoSchema.js"
 import * as Entity from "../src/Entity.js"
 
@@ -145,4 +146,46 @@ describe("a Z-order dimension over an optional transformed number", () => {
       expect(definition.listIndex.sk).toStrictEqual({ field: "gsi1sk", type: "B" })
     })
   }
+})
+
+describe("a Z-order prefix date", () => {
+  const define = (at: Schema.Top) => {
+    class Dated extends Schema.Class<Dated>("ZListDated")({
+      id: Schema.String,
+      at,
+      n: Schema.Number,
+    }) {}
+    return () =>
+      (Aggregate.make as (schema: unknown, config: unknown) => any)(Dated, {
+        table,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { index: "lsi1", name: "dated", sk: { field: "lsi1sk", composite: [] } },
+        root: { entityType: "DatedRoot" },
+        edges: {},
+        list: {
+          index: "gsi1",
+          name: "dates",
+          pk: { field: "gsi1pk", composite: [] },
+          sk: { field: "gsi1sk", prefix: ["at"], zorder: [{ field: "n", min: 0, max: 8 }] },
+        },
+      })
+  }
+
+  it("whose stored form drops the milliseconds its key text holds is refused (EDD-9088)", () => {
+    expect(define(Schema.optional(DynamoModel.DateEpochSeconds))).toThrow(
+      /\[EDD-9088\] Aggregate "DatedRoot" list "dates": prefix composite "at"/,
+    )
+  })
+
+  it("whose key text is its stored form loads", () => {
+    for (const at of [
+      Schema.optionalKey(DynamoModel.DateEpochSeconds),
+      Schema.DateTimeUtc.pipe(DynamoModel.storedAs(DynamoModel.DateEpochSeconds)),
+      Schema.optional(DynamoModel.DateEpochMs),
+      Schema.optional(Schema.DateTimeUtc),
+    ]) {
+      expect(define(at)().listIndex.sk).toStrictEqual({ field: "gsi1sk", type: "B" })
+    }
+  })
 })

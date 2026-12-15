@@ -9,6 +9,7 @@
  */
 
 import { Schema } from "effect"
+import { getEncoding } from "../DynamoModel.js"
 import {
   type IndexDefinition,
   isZOrderHalf,
@@ -151,6 +152,27 @@ export const bindListIndex = (
     return { schema: Schema.DateTimeUtc, encoding: stampEncoding(field) ?? undefined }
   }
   const half = list.sk
+  // A prefix date whose stored form drops what its key text holds (`Schema.optional` of an
+  // epoch-seconds date: key text is ISO text with milliseconds, the row whole seconds) composes a
+  // prefix no read of the row composes again, so a write, a bound and `rekey` would disagree.
+  for (const part of half.zorderHalf.prefix) {
+    const declared = rootFields === undefined ? undefined : ownValue(rootFields, part.field)
+    const optional = declared === undefined ? undefined : optionalField(declared)
+    if (
+      declared !== undefined &&
+      getEncoding(declared) === undefined &&
+      optional !== undefined &&
+      optional.union === undefined &&
+      getEncoding(optional.inner)?.storage === "epochSeconds"
+    ) {
+      throw new Error(
+        `[EDD-9088] ${owner}: prefix composite "${part.field}" is a date the root row stores as ` +
+          "whole epoch seconds while its key text holds milliseconds (Schema.optional hides the " +
+          "encoding from key text), so the prefix a write composes isn't the one its row reads " +
+          "back. Declare it Schema.optionalKey, or bound it as a dimension.",
+      )
+    }
+  }
   const sk = naming(owner, () => bindZOrderHalf(aggregate, list.index, half, fieldOf, owner))
   return {
     index: list.index,
