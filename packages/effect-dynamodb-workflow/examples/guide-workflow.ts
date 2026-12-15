@@ -8,7 +8,7 @@ import { Cause, Clock, Config, ConfigProvider, Console, Data, Effect, Exit, Laye
 import { FetchHttpClient } from "effect/http"
 import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
-import { DynamoClient, DynamoSchema, Entity, EventStore, Expression, Table, Transaction } from "effect-dynamodb"
+import { DynamoClient, DynamoSchema, Entity, EventStore, Expression, Table, Transaction, TransactionCancelled } from "effect-dynamodb"
 import {
   ActivationHook,
   type Deadline,
@@ -448,22 +448,21 @@ const recordLosses = Layer.unwrap(
 // #endregion
 
 // #region fenced-activity
+const retryConflict = Effect.retry({
+  while: (error: unknown) =>
+    error instanceof TransactionCancelled &&
+    error.reasons.some((reason) => reason.code === "TransactionConflict"),
+  schedule: Schedule.exponential("20 millis").pipe(Schedule.jittered),
+  times: 4,
+})
+
 const saveReport = (executionId: string, rows: number) =>
   Activity.make({
     name: "save-report",
     execute: Effect.gen(function* () {
       const fence = yield* DynamoWorkflow.activationFence
       yield* Transaction.transactWrite([fence, Reports.put({ executionId, rows })])
-    }).pipe(
-      Effect.retry({
-        while: (error) =>
-          error._tag === "TransactionCancelled" &&
-          error.reasons.some((reason) => reason.code === "TransactionConflict"),
-        schedule: Schedule.exponential("20 millis").pipe(Schedule.jittered),
-        times: 4,
-      }),
-      Effect.orDie,
-    ),
+    }).pipe(retryConflict, Effect.orDie),
   })
 // #endregion
 
@@ -479,7 +478,7 @@ const handle = EventStore.commandHandler(importRun, ImportRuns, { retry: 3 })
 const recordFile = (executionId: string, key: string) =>
   handle({ executionId }, { key }, {
     additionalItems: () => Effect.map(DynamoWorkflow.activationFence, (fence) => [fence]),
-  })
+  }).pipe(retryConflict)
 
 const Publish = Workflow.make("Publish", {
   payload: { key: Schema.String, rows: Schema.Number },

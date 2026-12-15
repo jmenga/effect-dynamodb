@@ -114,12 +114,12 @@ const tableError = new WorkflowConfigError({
 
 /**
  * Builds the hook. The handler runs with the context the layer was built in.
- * The items it returns are sent by the workflow's client, and each item's
- * table is resolved from the context of that send, so every table an item may
- * write is declared in `tables`: the layer reads each declared table's
- * service when it is built (failing with `WorkflowConfigError` `EDD-9187`,
- * setting `activation.tables`, when one is missing), captures it and
- * provides it when the claim transaction is sent.
+ * The handler and its unbound items get `BlobStore`, `Compression` and
+ * `ShardLayouts` from this layer, never from whoever calls the driver.
+ * Declare every table the hook may write in `tables`. The layer captures
+ * those table services for the workflow client's transaction. A missing
+ * service fails the layer with `WorkflowConfigError` (`EDD-9187`, setting
+ * `activation.tables`). A bound stream keeps its physical table name.
  */
 export const layer = <E, R>(
   onActivation: (activation: Activation) => Effect.Effect<Decision, E, R>,

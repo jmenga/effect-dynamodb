@@ -2420,6 +2420,24 @@ describe("stream appends in activation writes", () => {
     leaseMs: 40000,
     activation: { retryMs: 5000 },
   }
+  const Devices = Entity.make({
+    model: Schema.Struct({ id: Schema.String, tenant: Schema.String, group: Schema.String }),
+    entityType: "Device",
+    primaryKey: { pk: { field: "pk", composite: ["id"] }, sk: { field: "sk", composite: [] } },
+    indexes: {
+      byTenant: {
+        name: "gsi1",
+        pk: { field: "gsi1pk", composite: ["tenant"] },
+        sk: { field: "gsi1sk", composite: ["group", "id"] },
+        shards: { by: ["group"], layouts: "provided" },
+      },
+    },
+  })
+  const DeviceTable = Table.make({
+    schema: DynamoSchema.make({ name: "devices", version: 1 }),
+    entities: { Devices },
+  })
+  const layouts = ShardLayouts.layer([ShardLayouts.of(Devices, { byTenant: { default: 4 } })])
   type Memory = ReturnType<typeof memory>
   const run = (
     decide: (
@@ -2432,6 +2450,7 @@ describe("stream appends in activation writes", () => {
         id: string,
       ) => Effect.Effect<unknown, unknown, DynamoClient | TableConfig>
       undeclared?: boolean
+      shards?: "hook" | "driver" | "none" | "bound"
       blobs?: ReturnType<typeof BlobStore.memory>
       remainingMillis?: () => number
     } = {},
@@ -2441,6 +2460,8 @@ describe("stream appends in activation writes", () => {
       env.layer,
       AppTable.layer({ name: "app" }),
       Files.layer({ name: "files" }),
+      DeviceTable.layer({ name: "devices" }),
+      setup.shards === "hook" ? layouts : Layer.empty,
     )
     const services = setup.blobs ? Layer.merge(tables, BlobStore.layer(setup.blobs)) : tables
     const seen: ActivationHook.Activation[] = []
@@ -2450,7 +2471,7 @@ describe("stream appends in activation writes", () => {
         seen.push(a)
         return decide(a, env)
       },
-      { tables: setup.undeclared ? [] : [AppTable, Files] },
+      { tables: setup.undeclared ? [] : [AppTable, Files, DeviceTable] },
     ).pipe(Layer.provide(services))
     const backend = env.store.layer(options).pipe(Layer.provide(hook), Layer.provide(env.layer))
     const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(backend))
@@ -2471,7 +2492,11 @@ describe("stream appends in activation writes", () => {
           Effect.provide([
             BlobStore.layer(other),
             Compression.layer([ZlibCompression.gzip()]),
-            ShardLayouts.layer([]),
+            setup.shards === "driver"
+              ? layouts
+              : setup.shards
+                ? Layer.empty
+                : ShardLayouts.layer([]),
             Offload.layerObserver({
               onUnsettled: (upload) =>
                 Effect.sync(() => {
@@ -2741,6 +2766,129 @@ describe("stream appends in activation writes", () => {
     streamId: { composite: ["id"] },
     storedAs: { data: DynamoModel.Packed({ format: "json", compression: { codec: "gzip" } }) },
   })
+  it.effect(
+    "sends the validated writes even if the hook changes its array during a service check",
+    () =>
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const op = Archive.appendOp(key, [event], 0)
+        const writes: ActivationHook.Write[] = [
+          {
+            ...op,
+            _check: Effect.gen(function* () {
+              yield* Deferred.succeed(checking, undefined)
+              yield* Deferred.await(release)
+              yield* op._check!
+            }),
+          },
+          append(),
+        ]
+        const fiber = yield* run(() => Effect.succeed(ActivationHook.Continue({ writes })), {
+          blobs: BlobStore.memory(),
+        }).pipe(Effect.forkScoped)
+        yield* Deferred.await(checking)
+        writes.splice(1, 1, document())
+        yield* Deferred.succeed(release, undefined)
+        const result = yield* Fiber.join(fiber)
+        together(result, "running")
+        expect([...result.env.table.items.values()].some((row) => entity(row) === "Document")).toBe(
+          false,
+        )
+      }).pipe(Effect.scoped),
+  )
+
+  for (const [shards, title] of [
+    ["none", "defers an unbound item missing its shard layouts"],
+    ["driver", "defers an unbound item when only the driver has shard layouts"],
+    ["hook", "uses the hook layer's shard layouts for an unbound item"],
+    ["bound", "uses a bound item's shard layouts without requiring them on the hook layer"],
+  ] as const) {
+    it.effect(title, () =>
+      Effect.gen(function* () {
+        const device = { id: "one", tenant: "a", group: "g" }
+        const result = yield* run(
+          () =>
+            Effect.gen(function* () {
+              const devices =
+                shards === "bound"
+                  ? (yield* DynamoClient.make({
+                      entities: { Devices },
+                      tables: { DeviceTable },
+                    }).pipe(Effect.provide(layouts))).entities.Devices
+                  : Devices
+              return ActivationHook.Continue({ writes: [devices.put(device)] })
+            }),
+          { shards },
+        )
+        const rows = [...result.env.table.items.values()].filter((row) => entity(row) === "Device")
+        if (shards === "none" || shards === "driver") {
+          deferred(result, { "workflow.cause": "HookDefect", "workflow.defect": "EDD-9181" })
+          expect(rows).toHaveLength(0)
+          expect(result.requests.map((r) => r.command)).toEqual([
+            "TransactGetItems",
+            "TransactGetItems",
+            "TransactWriteItems",
+          ])
+        } else {
+          expect(result.outcome).toBe("advanced")
+          expect(rows).toHaveLength(1)
+          expect(rows[0]?.gsi1pk?.S).toBeDefined()
+        }
+      }),
+    )
+  }
+
+  for (const decision of ["Continue", "Park"] as const) {
+    it.effect(`keeps the engine's uploads in the workflow store on ${decision}`, () => {
+      const engine = BlobStore.memory()
+      const hookStore = BlobStore.memory()
+      const caller = BlobStore.memory()
+      const env = memory(options)
+      const store = DynamoWorkflow.makeStore({ shards: 1, slices: 1, external: { threshold: 0 } })
+      const hookServices = Layer.mergeAll(
+        env.layer,
+        Files.layer({ name: "files" }),
+        BlobStore.layer(hookStore),
+      )
+      const hook = ActivationHook.layer(
+        () =>
+          Effect.succeed(
+            ActivationHook[decision]({
+              writes: [document(), Archive.appendOp(key, [event], 0)],
+            }),
+          ),
+        { tables: [Files] },
+      ).pipe(Layer.provide(hookServices))
+      const backend = store
+        .layer(options)
+        .pipe(
+          Layer.provide(hook),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(DynamoClient, env.client),
+              store.table.layer({ name: "workflow" }),
+              BlobStore.layer(engine),
+            ),
+          ),
+        )
+      const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "stores" }, { discard: true })
+        const before = engine.inspect().calls.put
+        const outcome = yield* driver
+          .drive(env.ticket("run", id))
+          .pipe(Effect.provideService(BlobStore, caller))
+        expect(outcome).toBe("advanced")
+        expect(env.run(id).state?.S).toBe(decision === "Continue" ? "terminal" : "parked")
+        expect(engine.inspect().calls.put).toBeGreaterThan(before)
+        expect(hookStore.inspect().calls.put).toBe(2)
+        expect(caller.inspect().calls.put).toBe(0)
+      }).pipe(Effect.provide(live, { local: true }))
+    })
+  }
+
   it.effect("uses the hook's store for unbound items and binding in the handler", () =>
     Effect.gen(function* () {
       const blobs = BlobStore.memory()

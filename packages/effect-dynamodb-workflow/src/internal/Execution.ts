@@ -669,14 +669,16 @@ export function execution(storage: Storage, hook?: HookInternals) {
       readonly reason?: unknown
     }
     if (decision._tag !== "Continue" && decision._tag !== "Park") return "decision"
-    if (decision.writes !== undefined && !Array.isArray(decision.writes)) return "decision"
+    const supplied = decision.writes
+    if (supplied !== undefined && !Array.isArray(supplied)) return "decision"
+    // Service checks may suspend. Send exactly the entries validated here.
+    const writes: readonly unknown[] = supplied === undefined ? [] : [...supplied]
     const reason = decision._tag === "Park" ? decision.reason : undefined
     if (
       reason !== undefined &&
       (typeof reason !== "string" || utf8.encode(reason).byteLength > maxReasonBytes)
     )
       return "reason"
-    const writes = (decision.writes ?? []) as readonly unknown[]
     for (const write of writes) {
       const owner = entityOf(write)
       if (owner === undefined) return "write"
@@ -830,9 +832,19 @@ export function execution(storage: Storage, hook?: HookInternals) {
             problem: checked,
           })
         }
-        for (const write of checked.writes) {
-          if (!isAppend(write) || !write._check) continue
-          const check = yield* write._check.pipe(
+        if (checked.writes.length > 0) {
+          const check = yield* Effect.gen(function* () {
+            for (const write of checked.writes) {
+              if (isAppend(write)) {
+                if (write._check) yield* write._check
+              } else {
+                const info = Entity.extractTransactable(write)
+                // A bound item uses the shard tables captured with its client.
+                if (info && info.captured === undefined)
+                  info.entity._requireShardTables?.("ActivationHook")
+              }
+            }
+          }).pipe(
             Effect.updateContext<never, never>(() => hook!.services),
             Effect.exit,
           )

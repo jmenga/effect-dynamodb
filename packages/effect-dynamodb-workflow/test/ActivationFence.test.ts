@@ -116,6 +116,24 @@ describe("activationFence", () => {
     )
   })
 
+  it.effect("fails before sending a fence from a separate runtime", () => {
+    const env = setup()
+    return env.runJob(
+      Effect.gen(function* () {
+        const fence = yield* DynamoWorkflow.activationFence
+        const before = env.table.requests.length
+        const exit = yield* Effect.promise(() =>
+          Effect.runPromiseExit(write(fence, "outside").pipe(Effect.provide(env.app))),
+        )
+        if (Exit.isSuccess(exit)) expect.fail("expected a missing workflow table")
+        expect(Cause.hasDies(exit.cause)).toBe(true)
+        expect(Cause.pretty(exit.cause)).toContain(env.store.table.Tag.key)
+        expect(env.table.requests).toHaveLength(before)
+        expect(env.reports()).toEqual([])
+      }),
+    )
+  })
+
   it.effect("commits through transactWrite, bound append and both command item forms", () => {
     const env = setup()
     return Effect.gen(function* () {

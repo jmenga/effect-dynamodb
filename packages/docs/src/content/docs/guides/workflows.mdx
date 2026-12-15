@@ -242,7 +242,13 @@ The adapters accept AWS-managed event structures and cap each batch at 10,000 re
 
 Use a dedicated workflow table and bucket. Apply each IAM policy statement set to the role described below. The ARNs are examples for account `123456789012`, region `us-east-1`, table `workflows`, and the `workflow/` object prefix. Replace them with your exact resources. Assign the public callback endpoint an application identity that can invoke only the trusted callback service.
 
-**Application writes.** Grant the role that sends a [fenced transaction](#fencing-your-own-writes) `dynamodb:ConditionCheckItem` on the workflow table, even when a different role runs the driver. Grant the workflow role the item actions needed for any application tables its activation hook writes.
+**Application writes.** Grant the role that sends a [fenced transaction](#fencing-your-own-writes) `dynamodb:ConditionCheckItem` on the workflow table, even when a different role runs the driver.
+
+For an activation hook, grant the workflow role the permissions it needs on application tables.
+
+- Grant `dynamodb:GetItem` and `dynamodb:Query` for reads, including reads needed to plan a write. Include the ARNs of any indexes the hook queries.
+- Grant `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:DeleteItem` and `dynamodb:ConditionCheckItem` as the hook's transaction items require.
+- If items offload data, grant the required S3 permissions on the bucket used by the hook layer's own `BlobStore` and KMS permissions on its encryption key if it uses one.
 
 **Workflow workers and sweepers.** Grant these table item operations and queries. DynamoDB authorizes transactional requests through their component item actions. [DynamoDB transaction IAM](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
 
@@ -401,7 +407,9 @@ export const stallGuard = ActivationHook.layer((activation) =>
 )
 ```
 
-Items may write the application's own tables. Declare every table they write in `ActivationHook.layer(…, { tables })` and provide those tables' layers to the hook's layer. A missing table layer fails the hook's layer with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when it is built; the compiler can't catch it. This hook keeps an audit row for each activation that died or yielded idle, a timed yield whose journal marker didn't move, and parks every `Import` execution while an operator hold row exists. Its check on the hold row commits the claim or the park only while the hold is as the hook read it, so a hold placed or lifted in between cancels the transaction and the hook runs again. Every claim then carries a check on that one row, so claims of different executions sent at the same moment may cancel each other with a transaction conflict on it. Each such loss runs the hook again, and a claim whose remaining time can't pay for another try defers by `retryMs`, so on a busy workflow keep holds on rows that fewer claims share.
+Items may write the application's own tables. Declare every table they write in `ActivationHook.layer(…, { tables })` and provide those tables' layers to the hook's layer. A missing table layer fails the hook's layer with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when it is built; the compiler can't catch it. The `tables` list names table definitions. A bound stream writes to the physical table it was bound to, even if the hook layer supplies a different name for that definition.
+
+This hook keeps an audit row for each activation that died or yielded idle, a timed yield whose journal marker didn't move, and parks every `Import` execution while an operator hold row exists. Its check on the hold row commits the claim or the park only while the hold is as the hook read it, so a hold placed or lifted in between cancels the transaction and the hook runs again. Every claim then carries a check on that one row, so claims of different executions sent at the same moment may cancel each other with a transaction conflict on it. Each such loss runs the hook again, and a claim whose remaining time can't pay for another try defers by `retryMs`, so on a busy workflow keep holds on rows that fewer claims share.
 
 ```typescript region="activation-tables" example="guide-workflow.ts"
 class Hold extends Schema.Class<Hold>("Hold")({
@@ -570,11 +578,15 @@ const recordLosses = Layer.unwrap(
 )
 ```
 
+After this hook parks and seals the stream, the run is over. If you resume it, the body calls `recordFile` on the sealed stream and the execution fails with `StreamSealed`. End it with `engine.interruptUnsafe(Publish, executionId)` to skip replay and compensation.
+
 Provide `recordLosses` in place of `guardedActivation` above. Declare the stream's table even for a bound stream. The workflow client sends the whole transaction.
 
 The hook handler and unbound items use the `BlobStore`, `Compression` and `ShardLayouts` services you supply when building the hook layer. A bound client or stream keeps the services it was bound with. The engine uses the services supplied to the workflow store.
 
-Bind the stream while building the layer so a missing `BlobStore` (`EDD-9115`) or compressor (`EDD-9078`) stops startup. If you bind inside the handler or return an unbound append, the driver discovers the missing service on use and defers the ticket with `HookDefect`. An offloaded entity put without a store defers with `CallerItemsRefused`. If you supplied a store but its bucket doesn't exist or denies access, the upload fails. Then `drive` returns a retryable `WorkflowStorageError` and the ticket stays due.
+Bind the stream while building the layer so a missing `BlobStore` (`EDD-9115`) or compressor (`EDD-9078`) stops startup. If you bind inside the handler or return an unbound append, the driver discovers the missing service on use and defers the ticket with `HookDefect`. An unbound entity item that needs `ShardLayouts` also defers with `HookDefect` if the hook layer lacks the required layouts. The warning includes `workflow.defect` set to `EDD-9181`.
+
+An offloaded entity put without a store defers with `CallerItemsRefused`. If you supplied a store but its bucket doesn't exist or denies access, the upload fails. Then `drive` returns a retryable `WorkflowStorageError` and the ticket stays due.
 
 Every time the hook wants to append, read the version with `consistentRead: true`. If another writer appends or seals the stream between that read and the claim, neither the claim nor the hook's events commit. The driver calls the hook again with a new owner. Use `readLatest` to see the seal. `currentVersion` alone misses the seal, so the hook can keep trying a write that will never succeed. If a writer also maintains a separate record of the stream's state, update it in the same `writes`.
 
@@ -631,25 +643,24 @@ You don't need a fence for the engine's journal writes or for items returned by 
 
 ### Saving a report from an activity
 
-Build the fence just before sending the transaction. Put it first so you know which condition failed. A lease renewal or another transaction on the same execution can cause a brief `TransactionConflict`. Retry inside the activity, with backoff and a fresh fence each time. Otherwise the engine can record the conflict as the activity's failure. Group related writes in one transaction where possible. Many concurrent fenced writes can delay renewals.
+Import `TransactionCancelled` from `effect-dynamodb`. Build the fence just before sending the transaction. Put it first so you know which condition failed. A lease renewal or another transaction on the same execution can cause a brief `TransactionConflict`. Retry inside the activity, with backoff and a fresh fence each time. Otherwise the engine can record the conflict as the activity's failure. Group related writes in one transaction where possible. Many concurrent fenced writes can delay renewals.
 
 ```typescript region="fenced-activity" example="guide-workflow.ts"
+const retryConflict = Effect.retry({
+  while: (error: unknown) =>
+    error instanceof TransactionCancelled &&
+    error.reasons.some((reason) => reason.code === "TransactionConflict"),
+  schedule: Schedule.exponential("20 millis").pipe(Schedule.jittered),
+  times: 4,
+})
+
 const saveReport = (executionId: string, rows: number) =>
   Activity.make({
     name: "save-report",
     execute: Effect.gen(function* () {
       const fence = yield* DynamoWorkflow.activationFence
       yield* Transaction.transactWrite([fence, Reports.put({ executionId, rows })])
-    }).pipe(
-      Effect.retry({
-        while: (error) =>
-          error._tag === "TransactionCancelled" &&
-          error.reasons.some((reason) => reason.code === "TransactionConflict"),
-        schedule: Schedule.exponential("20 millis").pipe(Schedule.jittered),
-        times: 4,
-      }),
-      Effect.orDie,
-    ),
+    }).pipe(retryConflict, Effect.orDie),
   })
 ```
 
@@ -657,7 +668,9 @@ Make the write idempotent. The process can die after the report commits and befo
 
 ### Appending from the body
 
-For a stream append, put the fence first in `additionalItems`. For `EventStore.commandHandler`, use the function form so each version retry builds a fresh fence. This workflow publishes one file per execution. If a replay finds the file already recorded, the command returns no events. It sends no write and skips the fence, so its answer says nothing about ownership.
+For a stream append, put the fence first in `additionalItems`. For `EventStore.commandHandler`, use the function form so each attempt builds a fresh fence. The handler's `retry` option covers only `VersionConflict`. Use the activity's `retryConflict` helper around the whole command so a brief conflict with a lease renewal doesn't fail the execution permanently.
+
+This workflow publishes one file per execution. If a replay finds the file already recorded, the command returns no events. It sends no write and skips the fence, so its answer says nothing about ownership.
 
 ```typescript region="fenced-command" example="guide-workflow.ts"
 type ImportEvent = RunStarted | FileImported | ActivationLost | RunClosed
@@ -671,7 +684,7 @@ const handle = EventStore.commandHandler(importRun, ImportRuns, { retry: 3 })
 const recordFile = (executionId: string, key: string) =>
   handle({ executionId }, { key }, {
     additionalItems: () => Effect.map(DynamoWorkflow.activationFence, (fence) => [fence]),
-  })
+  }).pipe(retryConflict)
 
 const Publish = Workflow.make("Publish", {
   payload: { key: Schema.String, rows: Schema.Number },
@@ -698,7 +711,7 @@ Send the transaction in the body's runtime. A separate runtime lacks the workflo
 | First in `Transaction.transactWrite` | `TransactionCancelled` with `reasons[0].code === "ConditionalCheckFailed"`. Positions count expanded items. |
 | First in `additionalItems` on an append or command | `AdditionalItemConditionFailed` with `indices.includes(0)`. Indices count your additional items. |
 
-A taken unique value, version conflict or sealed stream can take precedence in the error. Either way, nothing commits. Let a failed ownership check stop the write. Never retry without the fence. A `TransactionConflict` is different. Retry it yourself as in the activity above. The command handler's `retry` option covers only `VersionConflict`.
+A taken unique value, version conflict or sealed stream can take precedence in the error. Either way, nothing commits. Let a failed ownership check stop the write. Never retry without the fence. A `TransactionConflict` is different. Retry it with a fresh fence as in the activity and command above.
 
 ### What the check covers
 

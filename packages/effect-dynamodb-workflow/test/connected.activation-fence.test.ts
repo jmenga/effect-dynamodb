@@ -1,6 +1,7 @@
+import { type ConditionCheck, TransactionCanceledException } from "@aws-sdk/client-dynamodb"
 import { it } from "@effect/vitest"
 import { Clock, Deferred, Effect, Fiber, Layer, Option, Schedule } from "effect"
-import { DynamoClient, Table } from "effect-dynamodb"
+import { DynamoClient, DynamoError, Table } from "effect-dynamodb"
 import { expect } from "vitest"
 import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import {
@@ -13,7 +14,7 @@ import {
   writePaths,
 } from "./helpers/ActivationFence.js"
 import { describeConnected, fixture, until } from "./helpers/Connected.js"
-import { puts, route, timings } from "./helpers/ConnectedClient.js"
+import { intercept, puts, route, timings } from "./helpers/ConnectedClient.js"
 
 const setup = Effect.gen(function* () {
   const env = yield* fixture(DynamoWorkflow.makeStore(), {
@@ -144,6 +145,26 @@ describeConnected("Activation fence on DynamoDB Local", () => {
       Effect.gen(function* () {
         const env = yield* setup
         const ids = Array.from({ length: 24 }, (_, i) => String(i))
+        const checks: ConditionCheck[] = []
+        // Local renewals can complete without ever conflicting with a report.
+        const client = intercept(env.raw, (phase, { TransactItems = [] }) =>
+          Effect.suspend(() => {
+            if (phase !== "before" || TransactItems[1]?.Put?.Item?.id?.S !== ids[0])
+              return Effect.void
+            checks.push(TransactItems[0]!.ConditionCheck!)
+            if (checks.length > 1) return Effect.void
+            return Effect.fail(
+              new DynamoError({
+                operation: "TransactWriteItems",
+                cause: new TransactionCanceledException({
+                  $metadata: { httpStatusCode: 400 },
+                  message: "Transaction cancelled",
+                  CancellationReasons: [{ Code: "TransactionConflict" }, { Code: "None" }],
+                }),
+              }),
+            )
+          }),
+        )
         const owners = new Set<string>()
         let completed = 0
         const live = Job.toLayer(() =>
@@ -153,6 +174,7 @@ describeConnected("Activation fence on DynamoDB Local", () => {
               Effect.gen(function* () {
                 owners.add(Option.getOrThrow(yield* DynamoWorkflow.currentActivation).owner)
                 yield* save(id).pipe(
+                  Effect.provideService(DynamoClient, client),
                   Effect.retry({
                     while: (error) =>
                       error._tag === "TransactionCancelled" &&
@@ -177,6 +199,10 @@ describeConnected("Activation fence on DynamoDB Local", () => {
           expect(running.length).toBeGreaterThan(1)
           expect(owners).toEqual(new Set([running[0]!.owner!.S]))
           expect((yield* env.header(id)).epoch?.N).toBe("1")
+          expect(checks.length).toBeGreaterThanOrEqual(2)
+          expect(checks[1]!.ExpressionAttributeValues).not.toEqual(
+            checks[0]!.ExpressionAttributeValues,
+          )
           expect(completed).toBe(ids.length)
           expect(yield* env.reports).toEqual(ids.sort())
         }).pipe(Effect.provide(live, { local: true }))

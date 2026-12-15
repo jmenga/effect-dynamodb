@@ -120,52 +120,69 @@ describe("the guide's operator hold", () => {
 })
 
 describe("the guide's import reports", () => {
-  it.effect("appends on claim and fences the command and each attempt to save the report", () => {
-    const env = memory({ ...config, routes: { Publish: route } })
-    const live = publication("workflow", "app", Layer.succeed(DynamoClient, env.client))
-    return Effect.gen(function* () {
-      const driver = yield* WorkflowDriver
-      const executionId = yield* Publish.execute({ key: "report.csv", rows: 42 }, { discard: true })
-      const margins: number[] = []
-      env.faults.beforeTransaction = ({ TransactItems = [] }) => {
-        if (!TransactItems.some(({ Put }) => entity(Put?.Item) === "Report")) return Effect.void
-        const check = TransactItems[0]?.ConditionCheck
-        expect(check?.TableName).toBe("workflow")
-        const numbers = Object.values(check!.ExpressionAttributeValues!).flatMap((v) =>
-          v.N ? [Number(v.N)] : [],
+  for (const target of ["activity", "command"]) {
+    it.effect(`appends on claim and rebuilds the fence after a conflict on the ${target}`, () => {
+      const env = memory({ ...config, routes: { Publish: route } })
+      const live = publication("workflow", "app", Layer.succeed(DynamoClient, env.client))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const executionId = yield* Publish.execute(
+          { key: "report.csv", rows: 42 },
+          { discard: true },
         )
-        // The epoch is 1. The other number is this attempt's lease margin.
-        margins.push(numbers.find((v) => v !== 1)!)
-        if (margins.length > 1) return Effect.void
-        return Effect.fail(
-          classifyError("TransactWriteItems")(
-            transactionCanceled([{ Code: "TransactionConflict" }, { Code: "None" }]),
-          ),
-        )
-      }
-      const fiber = yield* driver.drive(env.ticket("run", executionId)).pipe(Effect.forkScoped)
-      for (let i = 0; i < 400 && fiber.pollUnsafe() === undefined; i++) yield* TestClock.adjust(50)
-      expect(yield* Fiber.join(fiber)).toBe("advanced")
-      expect(margins).toHaveLength(2)
-      expect(margins[1]).toBeGreaterThan(margins[0]!)
-      expect((yield* Reports.get({ executionId }).asEffect()).rows).toBe(42)
-      const events = yield* ImportRuns.read({ executionId })
-      expect(events.map((row) => row.data._tag)).toEqual(["RunStarted", "FileImported"])
-      const writes = env.table.requests
-        .flatMap(({ command, input }) =>
-          command === "TransactWriteItems" ? [input.TransactItems as TransactWriteItem[]] : [],
-        )
-        .filter((items) => items.some(({ Put }) => Put?.TableName === "app"))
-      expect(writes).toHaveLength(3)
-      expect(writes[0]![0]?.Put?.Item?.state?.S).toBe("running")
-      expect(
-        writes[2]!.some(({ ConditionCheck }) => ConditionCheck?.TableName === "workflow"),
-      ).toBe(true)
-      const result = Option.getOrThrow(yield* Publish.poll(executionId))
-      if (result._tag !== "Complete") expect.fail("expected completion")
-      yield* result.exit
-    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
-  })
+        const margins: number[] = []
+        env.faults.beforeTransaction = ({ TransactItems = [] }) => {
+          const report = TransactItems.some(({ Put }) => entity(Put?.Item) === "Report")
+          const position = TransactItems.findIndex(
+            ({ ConditionCheck }) => ConditionCheck?.TableName === "workflow",
+          )
+          const command =
+            !report && position >= 0 && TransactItems.some(({ Put }) => Put?.TableName === "app")
+          if (target === "activity" ? !report : !command) return Effect.void
+          if (report) expect(position).toBe(0)
+          const check = TransactItems[position]?.ConditionCheck
+          expect(check?.TableName).toBe("workflow")
+          const numbers = Object.values(check!.ExpressionAttributeValues!).flatMap((v) =>
+            v.N ? [Number(v.N)] : [],
+          )
+          // The epoch is 1. The other number is this attempt's lease margin.
+          margins.push(numbers.find((v) => v !== 1)!)
+          if (margins.length > 1) return Effect.void
+          return Effect.fail(
+            classifyError("TransactWriteItems")(
+              transactionCanceled(
+                TransactItems.map((_, i) => ({
+                  Code: i === position ? "TransactionConflict" : "None",
+                })),
+              ),
+            ),
+          )
+        }
+        const fiber = yield* driver.drive(env.ticket("run", executionId)).pipe(Effect.forkScoped)
+        for (let i = 0; i < 400 && fiber.pollUnsafe() === undefined; i++)
+          yield* TestClock.adjust(50)
+        expect(yield* Fiber.join(fiber)).toBe("advanced")
+        expect(margins).toHaveLength(2)
+        expect(margins[1]).toBeGreaterThan(margins[0]!)
+        expect((yield* Reports.get({ executionId }).asEffect()).rows).toBe(42)
+        const events = yield* ImportRuns.read({ executionId })
+        expect(events.map((row) => row.data._tag)).toEqual(["RunStarted", "FileImported"])
+        const writes = env.table.requests
+          .flatMap(({ command, input }) =>
+            command === "TransactWriteItems" ? [input.TransactItems as TransactWriteItem[]] : [],
+          )
+          .filter((items) => items.some(({ Put }) => Put?.TableName === "app"))
+        expect(writes).toHaveLength(3)
+        expect(writes[0]![0]?.Put?.Item?.state?.S).toBe("running")
+        expect(
+          writes[2]!.some(({ ConditionCheck }) => ConditionCheck?.TableName === "workflow"),
+        ).toBe(true)
+        const result = Option.getOrThrow(yield* Publish.poll(executionId))
+        if (result._tag !== "Complete") expect.fail("expected completion")
+        yield* result.exit
+      }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+    })
+  }
 
   it.effect("records each dead owner and seals the stream with the fifth loss and the park", () => {
     const options = { ...config, routes: { HoldFlow: route }, activation: {} }
