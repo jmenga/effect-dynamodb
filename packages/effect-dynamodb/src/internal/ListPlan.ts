@@ -12,6 +12,7 @@ import type { AttributeValue } from "@aws-sdk/client-dynamodb"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { ValidationError } from "@effect-dynamodb/schema/Errors.js"
 import { KeyValueError } from "@effect-dynamodb/schema/internal/NumericKey.js"
+import { setOwn } from "@effect-dynamodb/schema/internal/OwnNames.js"
 import type * as ZOrderCurve from "@effect-dynamodb/schema/internal/ZOrderCurve.js"
 import * as KeyComposer from "@effect-dynamodb/schema/KeyComposer.js"
 import { Effect } from "effect"
@@ -125,9 +126,10 @@ export const listRoute = (
         "sort key composite. Nothing was sent.",
     )
   }
-  const defined: Record<string, unknown> = {}
+  // Own names only: `defined.__proto__ = bound` would set the prototype and drop the bound.
+  const defined: Record<string, unknown> = Object.create(null)
   for (const [field, bound] of Object.entries(within)) {
-    if (bound !== undefined) defined[field] = bound
+    if (bound !== undefined) setOwn(defined, field, bound)
   }
   if (Object.keys(defined).length === 0 && !keyGivesSortValue) return { _tag: "plain" }
   if (list.cardinality !== undefined && list.cardinality > 0) {

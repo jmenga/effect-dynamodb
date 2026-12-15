@@ -511,6 +511,33 @@ for (const escape of ["off", "on"] as const) {
           ],
         ],
         [
+          "a __proto__ bound parsed from JSON",
+          "EDD-9093",
+          (db) => [
+            db.aggregates.Sales,
+            undefined,
+            { within: JSON.parse('{"__proto__":{"eq":"eu"}}') },
+          ],
+        ],
+        [
+          "a constructor or prototype bound",
+          "EDD-9093",
+          (db) => [
+            db.aggregates.Sales,
+            undefined,
+            { within: { constructor: { eq: "eu" }, prototype: { eq: "eu" } } },
+          ],
+        ],
+        [
+          "a __proto__ bound parsed from JSON on a sharded list",
+          "EDD-9104",
+          (db) => [
+            db.aggregates.Sharded,
+            undefined,
+            { within: JSON.parse('{"__proto__":{"eq":"eu"}}') },
+          ],
+        ],
+        [
           "a negative maxSkips",
           "EDD-9095",
           (db) => [db.aggregates.Sales, undefined, { maxSkips: -1 }],
