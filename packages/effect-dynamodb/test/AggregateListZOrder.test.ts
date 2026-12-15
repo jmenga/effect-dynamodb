@@ -896,6 +896,50 @@ describe("Z-order list keys from what the root row persists", () => {
       ],
       ["composite", { field: "gsi1sk", composite: ["createdAt"] }],
     ] as const) {
+      for (const [named, timestamps, stamp] of [
+        ["default", true, "createdAt"],
+        ["renamed", { created: "madeAt" }, "madeAt"],
+      ] as const) {
+        it.effect(
+          `${escape}, ${shape}, ${named}: rekey backfills a root that holds its stamp`,
+          () =>
+            Effect.gen(function* () {
+              const m = mini(
+                escape,
+                Schema.Struct({
+                  id: Schema.String,
+                  t: Schema.String,
+                  note: Schema.String,
+                  [stamp]: Schema.optionalKey(Schema.DateTimeUtc),
+                }),
+                {
+                  index: "gsi1",
+                  name: "stamped",
+                  pk: { field: "gsi1pk", composite: ["t"] },
+                  sk:
+                    "zorder" in sk
+                      ? { ...sk, zorder: [{ ...sk.zorder[0], field: stamp }] }
+                      : { ...sk, composite: [stamp] },
+                },
+                { timestamps },
+              )
+              yield* Effect.gen(function* () {
+                const db = yield* m.client
+                // Written before the list: the stamp, no list key.
+                yield* db.aggregates.Plain.create({ id: "old", t: "x", note: "a" })
+                const before = yield* miniRoot("old")
+                expect(before[stamp]).toBeDefined()
+                expect(before.gsi1sk).toBeUndefined()
+                expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(1)
+                expect((yield* miniRoot("old")).gsi1sk).toBeDefined()
+                yield* TestClock.adjust("10 millis")
+                expect((yield* db.tables.MainTable.rekey()).indexKeysRewritten).toBe(0)
+                expect(ids(yield* db.aggregates.Minis.list({ t: "x" }))).toStrictEqual(["old"])
+              }).pipe(Effect.provide(m.layer))
+            }),
+        )
+      }
+
       it.effect(
         `${escape}, ${shape}: rekey leaves a root without its stamp out of a list over it`,
         () =>
