@@ -127,6 +127,7 @@ const renewedOwner = (): Owner => ({
   epoch: 1,
   runId: "run-a",
   open: true,
+  journal: { claim: 0, count: 0 },
   safeUntil: 2000 - timings.skewMs,
   clockAnchor: { wall: 0, mono: 0n },
 })

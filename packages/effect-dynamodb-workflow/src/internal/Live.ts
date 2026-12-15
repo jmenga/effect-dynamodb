@@ -52,7 +52,9 @@ type Flight = {
 }
 
 export type Stop =
-  | { readonly kind: "handoff"; readonly reason: "deadline" | "withdrawal" }
+  | { readonly kind: "handoff"; readonly reason: "withdrawal" }
+  // The body time from the claim's commit to this decision (#302 §9).
+  | { readonly kind: "handoff"; readonly reason: "deadline"; readonly bodyMs: number }
   | { readonly kind: "revoked" }
   | { readonly kind: "problem"; readonly error: DriverError }
   | { readonly kind: "block"; readonly error: WorkflowPayloadTooLarge }

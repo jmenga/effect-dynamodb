@@ -19,6 +19,12 @@ hints to reduce latency. Scheduled sweeps recover dropped hints and clocks
 that become due. Use `DynamoWorkflow.queueConsumer` for bounded queue workers
 or Effect's `DurableQueue.makeWorker` for long-running workers.
 
+An optional activation hook (`ActivationHook.layer` with `store.layer({ activation })`)
+runs before each claim. It can park an execution that keeps dying or yielding
+without progress, and commit the application's own writes in the claim's
+transaction. Deploy this release to every process that uses the table before
+turning it on; the guide lists its rules and limits.
+
 Deploy writers in one region with bounded clock skew. Activities and queue
 handlers may repeat after process death. Use stable idempotency keys and a
 durable downstream deduplication mechanism for external effects. Optional

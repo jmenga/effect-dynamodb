@@ -1,14 +1,17 @@
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Option } from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { WorkflowEngine } from "effect/workflow"
 import { BlobStore, type DynamoClient, type TableConfig } from "effect-dynamodb"
+import * as ActivationHook from "./ActivationHook.js"
 import { type DriverError, WorkflowConfigError } from "./Errors.js"
 import { definitions } from "./internal/Definitions.js"
 import { delivery } from "./internal/Delivery.js"
 import { driver } from "./internal/Driver.js"
 import { makeEngine } from "./internal/Engine.js"
 import { execution } from "./internal/Execution.js"
+import { type HookInternals, internalsOf } from "./internal/HookInternals.js"
 import {
+  type ActivationOptions,
   configError,
   indexName,
   type Layout,
@@ -31,22 +34,44 @@ import {
 import { supervisor } from "./internal/Supervisor.js"
 import { WorkflowDriver } from "./WorkflowDriver.js"
 
-export type { Layout, Options, PayloadLimits, Route } from "./internal/Protocol.js"
+export type {
+  ActivationOptions,
+  Layout,
+  Options,
+  PayloadLimits,
+  Route,
+} from "./internal/Protocol.js"
 export { queueConsumer } from "./internal/QueueConsumer.js"
 export { forRevision } from "./internal/Registration.js"
 
+type StoreLayer<R> = Layer.Layer<
+  | WorkflowEngine.WorkflowEngine
+  | WorkflowDriver
+  | PersistedQueue.PersistedQueueStore
+  | PersistedQueue.PersistedQueueFactory,
+  DriverError,
+  DynamoClient | TableConfig | R
+>
+
 export type Backend<B> = {
   readonly table: StoreTable
-  readonly layer: (
-    options: Options,
-  ) => Layer.Layer<
-    | WorkflowEngine.WorkflowEngine
-    | WorkflowDriver
-    | PersistedQueue.PersistedQueueStore
-    | PersistedQueue.PersistedQueueFactory,
-    DriverError,
-    DynamoClient | TableConfig | B
-  >
+  /**
+   * Configuring `activation` puts `ActivationHook.Hook` in the layer's
+   * requirements. Options typed as plain `Options` don't show it, so
+   * acquisition also fails with `WorkflowConfigError` (`EDD-9187`, setting
+   * `activation`) when the hook is missing or wasn't built by
+   * `ActivationHook.layer`.
+   *
+   * Two plain overloads, not a generic, so an object literal keeps its
+   * excess-property checks: a misspelled `activation` is a compile error
+   * rather than a store without its hook.
+   */
+  readonly layer: {
+    (
+      options: Options & { readonly activation: ActivationOptions },
+    ): StoreLayer<B | ActivationHook.Hook>
+    (options: Options): StoreLayer<B>
+  }
 }
 
 /** Builds the claim-aware upstream queue factory for the workflow store. */
@@ -112,14 +137,21 @@ export function makeStore(
   const table = definitions(layout.shards, threshold === undefined ? undefined : { threshold })
   return {
     table,
-    layer: (options) =>
+    layer: ((options: Options) =>
       Layer.effectContext(
         Effect.gen(function* () {
           const resolved = yield* settings(options, threshold !== undefined)
           if (threshold !== undefined) yield* BlobStore
+          // The hook is never silently off, and a provided one is read only with `activation`.
+          let hook: HookInternals | undefined
+          if (resolved.activation) {
+            const provided = yield* Effect.serviceOption(ActivationHook.Hook)
+            hook = Option.isSome(provided) ? internalsOf(provided.value) : undefined
+            if (!hook) return yield* configError("activation")
+          }
           const storage = yield* bindStorage(table, resolved, layout.slices)
           yield* validateLayout(storage, layout)
-          const transitions = execution(storage)
+          const transitions = execution(storage, hook)
           const callbacks = signals(storage, transitions)
           const registry = registrations(resolved)
           const reader = results(transitions, registry, resolved.watchMs)
@@ -146,6 +178,6 @@ export function makeStore(
             Context.add(PersistedQueue.PersistedQueueFactory, factory),
           )
         }),
-      ),
+      )) as Backend<BlobStore>["layer"],
   }
 }

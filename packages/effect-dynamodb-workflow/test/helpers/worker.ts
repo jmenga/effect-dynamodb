@@ -3,6 +3,7 @@ import { Cause, Clock, Effect, Exit, Layer, ManagedRuntime, Tracer } from "effec
 import { DurableQueue, WorkflowEngine } from "effect/workflow"
 import { DynamoClient } from "effect-dynamodb"
 import {
+  ActivationHook,
   DynamoWorkflow,
   type Hint,
   Lambda,
@@ -11,6 +12,7 @@ import {
 } from "../../src/index.js"
 import { clientLayer, intercept, layout, puts, type Request, timings } from "./ConnectedClient.js"
 import { frozenAt } from "./ControlledClock.js"
+import { AppTable, decide, type HookMode, hookCall } from "./HookApp.js"
 import { recordedSpan, recordingTracer } from "./RecordingTracer.js"
 import { type Event, handler, Job, Jobs, routes } from "./WorkerWorkflows.js"
 
@@ -23,6 +25,7 @@ export type Barrier = {
     | "renew"
     | "record"
     | "park"
+    | "parkClaim"
     | "finish"
     | "signal"
     | "hardStop"
@@ -47,6 +50,10 @@ export type Command = {
   readonly layout?: DynamoWorkflow.Layout
   readonly sweep?: SweepOptions
   readonly trace?: boolean
+  /** Configures `activation` with this hook, its items on the application table `appTable`. */
+  readonly hook?: HookMode
+  readonly appTable?: string
+  readonly retryMs?: number
 }
 
 function matches(request: Request, transition: Barrier["transition"]) {
@@ -60,6 +67,11 @@ function matches(request: Request, transition: Barrier["transition"]) {
       return puts(request, "ActivityExit").length > 0
     case "park":
       return puts(request, "Execution").some((row) => row.state?.S === "parked")
+    case "parkClaim":
+      // A hook park goes straight from the claim to parked (design #302 §6.2).
+      return puts(request, "Execution").some(
+        (row) => row.state?.S === "parked" && row.lastEnd?.S === "parked",
+      )
     case "finish":
       return puts(request, "RunResult").some((row) => row.kind?.S === "complete")
     case "signal":
@@ -150,6 +162,16 @@ const hooked = Layer.effect(
     })
   }),
 ).pipe(Layer.provide(clientLayer))
+const activation =
+  command.hook === undefined
+    ? Layer.empty
+    : ActivationHook.layer(
+        (a) =>
+          report({ name: "hook", value: hookCall(a) }).pipe(
+            Effect.andThen(decide(command.hook!, a)),
+          ),
+        { tables: [AppTable] },
+      ).pipe(Layer.provide(Layer.merge(clientLayer, AppTable.layer({ name: command.appTable! }))))
 const backend = store
   .layer({
     ...timings,
@@ -160,8 +182,11 @@ const backend = store
         : { Job: { current: command.revision, supported: ["1", "2"] } },
     dispatcher: { notify: () => report({ name: "dropped-hint" }) },
     ...(command.retentionMs !== undefined && { retentionMs: command.retentionMs }),
+    ...(command.hook !== undefined && { activation: { retryMs: command.retryMs ?? 60_000 } }),
   })
-  .pipe(Layer.provide(Layer.merge(hooked, store.table.layer({ name: command.table }))))
+  .pipe(
+    Layer.provide(Layer.mergeAll(hooked, store.table.layer({ name: command.table }), activation)),
+  )
 const live = command.noHandler
   ? backend
   : handler(report, (event) => (command.sink ? pause(event) : report(event))).pipe(

@@ -104,6 +104,8 @@ export function signals(storage: Storage, execution: Execution) {
             {
               resultGuard: plan.resultGuard,
               payload: { entity: "DeferredExit", field: "exit", value: exit },
+              // Only the body's own deferreds are its journal (#302 §5, D7).
+              progress: own,
               reconciled: read.pipe(Effect.map(([, d]) => d?.completionId === completionId)),
             },
           )
@@ -197,6 +199,7 @@ export function signals(storage: Storage, execution: Execution) {
               ...(ticket ? [e.DueWork.create(ticket)] : []),
             ],
             {
+              progress: owner,
               reconciled: read.pipe(Effect.map(([, actual]) => actual?.clockId === row.clockId)),
             },
           )

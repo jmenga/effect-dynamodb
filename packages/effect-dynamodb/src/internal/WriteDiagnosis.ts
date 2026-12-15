@@ -1678,6 +1678,30 @@ export const storedTypeName = (type: string): string => {
 export const withCause = (message: string, original: unknown): Error =>
   new Error(message, { cause: original })
 
+// One key across copies of the package, so a diagnosis loaded twice still
+// recognises its own mark.
+const diagnosisMark = Symbol.for("effect-dynamodb/WriteDiagnosis")
+
+/**
+ * {@link withCause}, marked with the diagnosis it explains, so a caller can
+ * recognise it without reading its message (#302). The mark is not enumerable
+ * and changes neither the message nor the cause.
+ */
+export const withDiagnosis = (
+  message: string,
+  original: unknown,
+  diagnosis: Diagnosis["_tag"],
+): Error => Object.defineProperty(withCause(message, original), diagnosisMark, { value: diagnosis })
+
+/** The diagnosis an error's `cause` was marked with by {@link withDiagnosis}. */
+export const diagnosisOf = (error: unknown): Diagnosis["_tag"] | undefined => {
+  if (typeof error !== "object" || error === null || !("cause" in error)) return undefined
+  const cause = error.cause
+  if (typeof cause !== "object" || cause === null) return undefined
+  const mark = (cause as { readonly [diagnosisMark]?: unknown })[diagnosisMark]
+  return typeof mark === "string" ? (mark as Diagnosis["_tag"]) : undefined
+}
+
 /** The entity (or stream) a diagnosis names, for an error's `entityType`. */
 export const diagnosedEntityType = (diagnosis: Diagnosis, fallback: string): string => {
   switch (diagnosis._tag) {

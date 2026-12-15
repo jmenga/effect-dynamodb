@@ -78,16 +78,32 @@ const bounded = (value: number | undefined, defaultValue: number, max: number, s
       ? Effect.succeed(Math.min(value, max))
       : Effect.fail(new WorkflowConfigError({ operation: "Sweep", setting }))
 
-function timeBudget(options: DriveOptions, fallback: number) {
+/** What is left of the caller's budget and the driver's own cap, the cap movable later. */
+export type TimeBudget = (() => number) & {
+  /** Restarts the driver's own cap at monotonic time `at`; the caller's budget still binds. */
+  readonly restartAt: (at: bigint) => void
+}
+
+function timeBudget(options: DriveOptions, fallback: number, countdown: boolean) {
   return Clock.clockWith((clock) =>
-    Effect.sync(() => {
-      const start = clock.monotonicTimeNanosUnsafe()
-      return () => {
+    Effect.sync((): TimeBudget => {
+      const began = clock.monotonicTimeNanosUnsafe()
+      let start = began
+      // With a hook, the cap restarts and the drive's deadline samples the caller's budget again,
+      // so a budget that doesn't count down would be renewed. It's read as a countdown from its
+      // first sample instead, which a live countdown never exceeds (#302 §9).
+      const first = countdown ? (options.remainingMillis?.() ?? Infinity) : Infinity
+      const remaining = () => {
         const caller = options.remainingMillis?.() ?? Infinity
-        return Number.isNaN(caller)
-          ? 0
-          : Math.min(fallback - elapsedMs(start, clock.monotonicTimeNanosUnsafe()), caller)
+        if (Number.isNaN(caller) || Number.isNaN(first)) return 0
+        const now = clock.monotonicTimeNanosUnsafe()
+        return Math.min(fallback - elapsedMs(start, now), caller, first - elapsedMs(began, now))
       }
+      return Object.assign(remaining, {
+        restartAt: (at: bigint) => {
+          if (at > start) start = at
+        },
+      })
     }),
   )
 }
@@ -117,6 +133,22 @@ function within<A>(
     Effect.timeoutOption(remaining),
     Effect.flatMap((answer) => (Option.isSome(answer) ? Effect.succeed(answer.value) : deadline)),
   )
+}
+
+/** As `within`, for a budget that can move later while the effect runs. */
+function withinMoving<A>(
+  name: string,
+  target: string,
+  remaining: () => number,
+  effect: Effect.Effect<A, DriverError>,
+) {
+  const deadline = deadlineFor(name, target)
+  const expiry: Effect.Effect<never, DriverError> = Effect.suspend(() => {
+    const left = remaining()
+    return left <= 0 ? deadline : Effect.sleep(left).pipe(Effect.andThen(expiry))
+  })
+  if (remaining() <= 0) return deadline
+  return Effect.raceFirst(effect, expiry)
 }
 
 const driverContext = (context: Context.Context<never>) =>
@@ -267,6 +299,7 @@ export const driver = Effect.fnUntraced(function* (
       const remainingMillis = yield* timeBudget(
         options,
         Math.max(30000, settings.activationSliceMs),
+        settings.activation !== undefined,
       )
       const outOfTime = () =>
         batch ? deadlineFor("Drive", hint.workId) : Effect.succeed("yielded" as const)
@@ -320,12 +353,24 @@ export const driver = Effect.fnUntraced(function* (
       if (remainingMillis() <= settings.handoffReserveMs) return yield* outOfTime()
       yield* observeMillis("DueAge", now - ticket.due, ticket.kind)
       if (ticket.kind === "run")
-        return yield* within(
-          "Activate",
-          target(key),
-          remainingMillis(),
-          supervisor.activate(key, ticket, { remainingMillis }),
-        )
+        // With a hook, the body's slice starts at the claim's commit, and so does the drive's
+        // own cap: activate restarts it there (design #302 §9, D22).
+        return yield* settings.activation
+          ? withinMoving(
+              "Activate",
+              target(key),
+              remainingMillis,
+              supervisor.activate(key, ticket, {
+                remainingMillis,
+                restartAt: remainingMillis.restartAt,
+              }),
+            )
+          : within(
+              "Activate",
+              target(key),
+              remainingMillis(),
+              supervisor.activate(key, ticket, { remainingMillis }),
+            )
       const advance = Effect.gen(function* () {
         switch (ticket.kind) {
           case "clock": {
@@ -625,9 +670,11 @@ export const driver = Effect.fnUntraced(function* (
       const maxClaims = yield* bounded(options.maxClaims, 32, 128, "maxClaims")
       const pageSize = yield* bounded(options.pageSize, 8, 32, "pageSize")
       const concurrency = yield* bounded(options.concurrency, 2, 8, "concurrency")
+      // A sweep's cap never restarts, so nothing renews its caller's budget (#302 §9).
       const remainingMillis = yield* timeBudget(
         options,
         Math.max(30000, settings.activationSliceMs),
+        false,
       )
       const { group, ring } = yield* routing()
       const stats: Counters = {

@@ -63,8 +63,10 @@ import {
   type Diagnosis,
   diagnosedValidationError,
   diagnoseFailure,
+  diagnosisOf,
   transactItemTarget,
   withCause,
+  withDiagnosis,
 } from "./internal/WriteDiagnosis.js"
 import { fromAttributeMap, toAttributeMap, toAttributeValue } from "./Marshaller.js"
 import type { TableConfig } from "./Table.js"
@@ -363,6 +365,20 @@ const transactGetCore = <const T extends ReadonlyArray<AnyGet>>(
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether `error` is `transactWrite`'s rejection of a transaction over
+ * DynamoDB's item limit: the `DynamoError` its `TooManyItems` diagnosis
+ * becomes (#144), recognised by a mark the diagnosis carries rather than by
+ * its message (#302). A count rejection the request doesn't confirm passes
+ * through as DynamoDB's own error, and isn't one.
+ */
+export const isTooManyItems = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  (error as { readonly _tag?: unknown })._tag === "DynamoError" &&
+  (error as { readonly operation?: unknown }).operation === "TransactWriteItems" &&
+  diagnosisOf(error) === "TooManyItems"
+
+/**
  * Atomically write up to 100 items across entities/tables.
  * Accepts EntityPut, EntityDelete, and ConditionCheckOp (via Transaction.check).
  *
@@ -483,12 +499,13 @@ const transactWriteCore = (
         diagnosis._tag === "TooManyItems"
           ? new DynamoError({
               operation: "TransactWriteItems",
-              cause: withCause(
+              cause: withDiagnosis(
                 `TransactWriteItems supports a maximum of ${diagnosis.limit} items; ` +
                   `${operations.length} operation(s) expanded to ${diagnosis.count} items ` +
                   "(uniqueness sentinels, version snapshots and the existence checks of updates " +
                   "that set nothing each occupy one)",
                 original,
+                "TooManyItems",
               ),
             })
           : diagnosedValidationError(diagnosis, original, {

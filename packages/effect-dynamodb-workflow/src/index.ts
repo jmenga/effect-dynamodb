@@ -1,4 +1,12 @@
-export type { Backend, Layout, Options, PayloadLimits, Route } from "./DynamoWorkflow.js"
+export * as ActivationHook from "./ActivationHook.js"
+export type {
+  ActivationOptions,
+  Backend,
+  Layout,
+  Options,
+  PayloadLimits,
+  Route,
+} from "./DynamoWorkflow.js"
 export * as DynamoWorkflow from "./DynamoWorkflow.js"
 export * from "./Errors.js"
 export type {

@@ -32,6 +32,7 @@ import {
 } from "../Errors.js"
 import type { Hint } from "../WorkflowDriver.js"
 import type { ActiveHeader, definitions, Header, Ticket } from "./Definitions.js"
+import { type JournalCell, marker } from "./Predecessor.js"
 import {
   checkedInt,
   keyOf,
@@ -77,6 +78,8 @@ export type Owner = {
   open: boolean
   safeUntil: number
   clockAnchor: TimeSample
+  /** Shared by reference with every Source of the activation (#302 §5). */
+  readonly journal: JournalCell
 }
 
 // The phase is captured when the workflow hook is invoked. A body request
@@ -465,6 +468,12 @@ export const bindStorage: (
                   value: (input: Parameters<typeof client.transactWriteItems>[0]) =>
                     budget.pipe(Effect.andThen(() => client.transactWriteItems(input))),
                 },
+                // A retain-versioned caller item's retained-history read (#302 §7.2).
+                query: {
+                  writable: true,
+                  value: (input: Parameters<typeof client.query>[0]) =>
+                    budget.pipe(Effect.andThen(() => client.query(input))),
+                },
               }) as typeof client,
           ),
         )
@@ -491,10 +500,26 @@ export const bindStorage: (
               })
             }
           })
+    // A journal write counts as soon as the transaction succeeds, before any
+    // confirming read; one only reconciled after a lost reply, or interrupted
+    // after DynamoDB applied it, isn't counted (#302 §5).
+    const progress = options?.progress
+    const counted = progress
+      ? checkedInt(marker(progress.journal) + 1, "journal").pipe(
+          Effect.andThen(guarded),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              progress.journal.count++
+            }),
+          ),
+        )
+      : guarded
+    // Caller items resolve their tables here; the workflow's client and table tag win.
+    const provided = options?.context ? Context.merge(options.context, context) : context
     return validate.pipe(
       Effect.andThen(
-        guarded.pipe(
-          Effect.provide(context),
+        counted.pipe(
+          Effect.provide(provided),
           Effect.as(true),
           Effect.catch(
             Effect.fnUntraced(function* (error): Effect.fn.Return<boolean, DriverError> {
@@ -502,7 +527,13 @@ export const bindStorage: (
               // transaction still goes through ordinary reconciliation.
               if (error instanceof DynamoError && error.cause instanceof ClaimNotSent)
                 return yield* error.cause.deadline
-              if (isConflict(error)) {
+              const loss = options?.attribute?.(error)
+              if (loss !== undefined && loss !== "conflict" && options?.attribution) {
+                options.attribution.loss = loss
+                yield* signalMetrics(name, "caller-loss")
+                return false
+              }
+              if (loss === "conflict" || isConflict(error)) {
                 yield* signalMetrics(name, "conflict")
                 if (options?.resultGuard) yield* checkResultGuard(name, options.resultGuard)
                 return false
@@ -558,7 +589,13 @@ export const bindStorage: (
     margin?: number,
     extra?: HeaderGuard,
   ): Write {
-    return entities.Execution.put(next).condition((t, op) =>
+    // Every fenced owner write restates the marker from memory, so a field
+    // another writer dropped is restored (#302 §5).
+    const row =
+      owner && margin !== undefined
+        ? { ...next, claimJournal: owner.journal.claim, journal: marker(owner.journal) }
+        : next
+    return entities.Execution.put(row).condition((t, op) =>
       op.and(
         op.eq(t.revision, seen.revision),
         op.eq(t.state, seen.state),
@@ -659,6 +696,7 @@ export const bindStorage: (
   }
 
   return {
+    table,
     entities,
     read,
     snapshot,
@@ -677,6 +715,7 @@ export const bindStorage: (
 })
 
 export type Storage = {
+  readonly table: StoreTable
   readonly entities: TypedClient<StoreTable["entities"]>["entities"]
   readonly read: <A, E>(
     name: string,
@@ -735,7 +774,23 @@ type CommitOptions = {
   readonly payload?: PayloadField
   readonly reconciled?: Effect.Effect<boolean, DriverError>
   readonly requireBudget?: Effect.Effect<void, WorkflowDeadline> | undefined
+  /** The activation whose journal this write adds to (#302 §5). */
+  readonly progress?: Pick<Owner, "journal"> | undefined
+  /**
+   * Attributes a failure of a transaction carrying caller items (#302 §7.3):
+   * "conflict" is the engine's, anything else is recorded in `attribution`
+   * and returned as an uncommitted write.
+   */
+  readonly attribute?: (error: unknown) => CallerLoss | undefined
+  readonly attribution?: { loss?: Exclude<CallerLoss, "conflict"> }
+  /** Services the caller items' tables need, under the workflow's own. */
+  readonly context?: Context.Context<never>
 }
+
+export type CallerLoss = "conflict" | "caller" | "ambiguous" | "terminal"
+
+/** Every attempt `conflicts` makes: the first and its retries. */
+export const conflictAttempts = 7
 
 type HeaderGuard = {
   readonly bodyAdmission?: boolean
@@ -810,6 +865,25 @@ export const sampleOwner = Effect.fnUntraced(function* (
 
 class ConditionalConflict extends Data.TaggedError("WorkflowConditionalConflict") {}
 
+/** The wait `conflicts` takes before its first retry; each later wait doubles. */
+const conflictBackoffBaseMs = 50
+/** The longest wait `conflicts` takes before another attempt. */
+const conflictBackoffCapMs = 1000
+/** How far `Schedule.jittered` can stretch a wait (Effect draws it from 0.8 to 1.2 times). */
+const conflictJitterMax = 1.2
+
+/** The waits `conflicts` takes between attempts. */
+export const conflictBackoff = Schedule.exponential(Duration.millis(conflictBackoffBaseMs)).pipe(
+  Schedule.jittered,
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(Duration.min(duration, Duration.millis(conflictBackoffCapMs))),
+  ),
+)
+
+/** The longest wait `conflicts` can take before retry number `retry` (1 for the first). */
+export const conflictBackoffUpperMs = (retry: number) =>
+  Math.min(conflictBackoffCapMs, conflictBackoffBaseMs * 2 ** (retry - 1) * conflictJitterMax)
+
 export function conflicts<A, R>(
   name: string,
   target: string,
@@ -823,13 +897,8 @@ export function conflicts<A, R>(
     return value
   }).pipe(
     Effect.retry({
-      schedule: Schedule.exponential("50 millis").pipe(
-        Schedule.jittered,
-        Schedule.modifyDelay(({ duration }) =>
-          Effect.succeed(Duration.min(duration, Duration.seconds(1))),
-        ),
-      ),
-      times: 6,
+      schedule: conflictBackoff,
+      times: conflictAttempts - 1,
       while: (error) => error._tag === "WorkflowConditionalConflict",
     }),
     Effect.catchTag("WorkflowConditionalConflict", () =>

@@ -260,3 +260,122 @@ it.effect(
     }).pipe(Effect.provide(live, { local: true }))
   },
 )
+
+it.effect(
+  "owner header writes carry the journal marker, releases their ending, and claims the counts",
+  () => {
+    const env = memory({ ...config, routes: { Task: route } })
+    const started = Deferred.makeUnsafe<void>()
+    const gate = DurableDeferred.make("marker-gate")
+    let activation = 0
+    const live = Task.toLayer(() =>
+      Effect.gen(function* () {
+        const current = activation++
+        yield* Activity.make({ name: "a", execute: Effect.void })
+        if (current === 0) {
+          yield* Deferred.succeed(started, undefined)
+          return yield* Effect.never
+        }
+        yield* DurableDeferred.await(gate)
+        return "done"
+      }),
+    ).pipe(Layer.provideMerge(env.backend))
+    const attributes = [
+      "lastOwner",
+      "lastEnd",
+      "journal",
+      "claimJournal",
+      "stallDeaths",
+      "stallYields",
+    ] as const
+    const executionPuts = (id: string) =>
+      env.table.requests
+        .filter(({ command }) => command === "TransactWriteItems")
+        .flatMap(({ input }) =>
+          (input.TransactItems as TransactWriteItem[]).flatMap(({ Put }) =>
+            Put?.Item && entity(Put.Item) === "Wf1Execution" && Put.Item.executionId?.S === id
+              ? [Put.Item]
+              : [],
+          ),
+        )
+    const sent = (id: string) =>
+      executionPuts(id).map((item) => ({
+        state: item.state?.S,
+        ...Object.fromEntries(
+          attributes.flatMap((name) => {
+            const value = item[name]
+            return value === undefined ? [] : [[name, value.S ?? Number(value.N)]]
+          }),
+        ),
+      }))
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Task.execute({ id: "marker" }, { discard: true })
+      const first = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+      yield* Deferred.await(started)
+      yield* TestClock.adjust(config.activationSliceMs - config.handoffReserveMs)
+      expect(yield* Fiber.join(first)).toBe("yielded")
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      yield* DurableDeferred.succeed(gate, {
+        token: DurableDeferred.tokenFromExecutionId(gate, { workflow: Task, executionId: id }),
+        value: undefined,
+      })
+      expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+      const writes = sent(id)
+      // Renewals repeat one shape; keep one of each run.
+      const distinct = writes.filter(
+        (write, index) =>
+          index === 0 || JSON.stringify(write) !== JSON.stringify(writes[index - 1]),
+      )
+      // Each activation's owner, in claim order.
+      const owners = [
+        ...new Set(
+          executionPuts(id).flatMap((item) =>
+            item.state?.S === "running" ? [item.owner!.S!] : [],
+          ),
+        ),
+      ]
+      const counts = { stallDeaths: 0, stallYields: 0 }
+      expect(distinct).toEqual([
+        // Admission writes none of the six.
+        { state: "ready" },
+        // Claim 1: the counts start, nothing before it.
+        { state: "running", claimJournal: 0, ...counts },
+        // Renewals restate the claim's marker and add the activity they saw commit.
+        { state: "running", journal: 1, claimJournal: 0, ...counts },
+        // The deadline handoff names its owner and ending.
+        {
+          state: "ready",
+          lastOwner: owners[0],
+          lastEnd: "timedYield",
+          journal: 1,
+          claimJournal: 0,
+          ...counts,
+        },
+        // Claim 2 clears the ending; progress since claim 1 keeps the counts at 0.
+        { state: "running", journal: 1, claimJournal: 1, ...counts },
+        {
+          state: "parked",
+          lastOwner: owners[1],
+          lastEnd: "suspended",
+          journal: 1,
+          claimJournal: 1,
+          ...counts,
+        },
+        // The callback's wake is not an owner write: it carries all six forward.
+        {
+          state: "ready",
+          lastOwner: owners[1],
+          lastEnd: "suspended",
+          journal: 1,
+          claimJournal: 1,
+          ...counts,
+        },
+        { state: "running", journal: 1, claimJournal: 1, ...counts },
+        { state: "terminal", journal: 1, claimJournal: 1, ...counts },
+      ])
+      expect(owners).toHaveLength(3)
+      expect(writes.length).toBeGreaterThan(distinct.length)
+    }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
+  },
+)

@@ -582,6 +582,48 @@ describe("Transaction", () => {
       }).pipe(Effect.provide(TestLayer)),
     )
 
+    it.effect("the 100-item rejection is recognisable without its message (#302)", () =>
+      Effect.gen(function* () {
+        mockTransactWriteItems.mockRejectedValueOnce(awsValidationException(DDB_TOO_MANY_ITEMS))
+        const operations = Array.from({ length: 101 }, (_, i) =>
+          UserEntity.delete({ userId: `u-${i}` }),
+        )
+        const error = yield* Transaction.transactWrite(operations).pipe(Effect.flip)
+        expect(Transaction.isTooManyItems(error)).toBe(true)
+        // The marker adds nothing a caller enumerates or reads as text.
+        expect(Object.keys((error as DynamoError).cause as Error)).toEqual([])
+        expect(String((error as DynamoError).cause)).toContain("maximum of 100 items")
+      }).pipe(Effect.provide(TestLayer)),
+    )
+
+    it.effect("other failures are not the 100-item rejection, whatever their text (#302)", () =>
+      Effect.gen(function* () {
+        mockTransactWriteItems.mockRejectedValueOnce(awsValidationException(DDB_REPEATED_ITEM))
+        const repeated = yield* Transaction.transactWrite([
+          UserEntity.put({ userId: "u-1", email: "u-1@x.io", name: "A", role: "member" }),
+          UserEntity.delete({ userId: "u-1" }),
+        ]).pipe(Effect.flip)
+        expect(repeated._tag).toBe("ValidationError")
+        expect(Transaction.isTooManyItems(repeated)).toBe(false)
+        // A count rejection the request doesn't confirm passes through as DynamoDB's error.
+        mockTransactWriteItems.mockRejectedValueOnce(awsValidationException(DDB_TOO_MANY_ITEMS))
+        const unconfirmed = yield* Transaction.transactWrite([
+          UserEntity.delete({ userId: "u-1" }),
+        ]).pipe(Effect.flip)
+        expect(unconfirmed._tag).toBe("DynamoError")
+        expect(Transaction.isTooManyItems(unconfirmed)).toBe(false)
+        const lookalike = new DynamoError({
+          operation: "TransactWriteItems",
+          cause: new Error(
+            "TransactWriteItems supports a maximum of 100 items; 101 operation(s) expanded to 101 items",
+          ),
+        })
+        expect(Transaction.isTooManyItems(lookalike)).toBe(false)
+        expect(Transaction.isTooManyItems(undefined)).toBe(false)
+        expect(Transaction.isTooManyItems(new Error("x"))).toBe(false)
+      }).pipe(Effect.provide(TestLayer)),
+    )
+
     it.effect("an unrecognised ValidationException passes through unchanged (#144)", () =>
       Effect.gen(function* () {
         const rejection = awsValidationException(

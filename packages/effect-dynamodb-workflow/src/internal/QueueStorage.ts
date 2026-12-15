@@ -281,6 +281,7 @@ export function queueStorage(
             ],
             {
               payload: { entity: "QueueValue", field: "element", value: data.element },
+              progress: source,
               reconciled: read(name, key).pipe(
                 Effect.map(
                   ([saved]) => saved?.incarnation === incarnation && saved.seq === next.seq,
