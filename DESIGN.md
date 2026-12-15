@@ -7880,20 +7880,20 @@ report the seal.
   verdicts in op order, then guarded-put `fail`, then `conditions`
   (`AdditionalItemConditionFailed`), then `retry` → `TransactionCancelled`.
 - **`stream.appendOp(id, events, v, options?)`** (`EventStream` and `BoundEventStream`)
-  returns a `StreamAppendOp`, accepted only by `append`'s and the handler's
-  `additionalItems` (`AppendWriteOp = TransactWriteOp | StreamAppendOp`).
-  `buildTransactWriteItems(ops, operation, { streams: true })` runs its lazy `_build`
-  (the inner stream's own `buildAppend`), pushes the items with `provenance.kind:
-  "stream"`, records a `streams` range with a verdict, and leaves it out of `conditioned`
-  (so it can't be a `headProof` target). Without `streams: true` it is refused
-  (`ValidationError`), so `Transaction.transactWrite` is unchanged. Options are
-  `NestedAppendOptions` (no `additionalItems`, `idempotency`, `headProof`; refused at
-  runtime with `EventStore.appendOp`, as are zero events, when the outer append builds).
-  The verdict over the nested slice: a marked item → `StreamSealed`, another failure of its
-  check or event puts → `VersionConflict`, both naming the inner stream. A bound op builds
-  under its captured `TableConfig` / `Compression`, but every item goes through the outer
-  append's `DynamoClient` (one transaction, one client). Without `seal` it is an atomic
-  multi-stream append.
+  returns a `StreamAppendOp` for `append`'s or the handler's `additionalItems`
+  (`AppendWriteOp = TransactWriteOp | StreamAppendOp`) or an activation hook's
+  `writes` (§17).
+  With `streams: true`, `prepareTransactWriteOps` runs its lazy `_build` (the inner
+  stream's own `buildAppend`). `buildTransactWriteItems` marks each item with
+  `provenance.kind: "stream"`, records a `streams` range with a verdict, and leaves
+  it out of `conditioned` (so it can't be a `headProof` target). Public
+  `Transaction.transactWrite` leaves `streams` off and refuses the op with `ValidationError`.
+  `NestedAppendOptions` excludes `additionalItems`, `idempotency` and `headProof`. These
+  options and zero events fail validation in `EventStore.appendOp` at transaction build time.
+  In an outer append, a marked item gives `StreamSealed`. Another failure of the
+  check or event puts gives `VersionConflict`. Both name the inner stream. A bound op builds
+  with its captured table and storage services. The client sending the outer append or
+  workflow transaction sends every item.
 - **Changeover rule.** The seal's `expectedVersion` is the version the carried-over state
   was read at (the same `readLatest`, or the decided opening event's back link), never a
   fresh read of the head: a fresh read seals over a stale append the opening event never
@@ -9616,8 +9616,8 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9190` | Workflow admission / join | A permanent forgotten marker already reserves the execution ID. |
 | `EDD-9191` | Workflow identity, counter and deadline construction | A protocol component exceeds its declared domain (name, monotone integer or representable finite deadline). |
 | `EDD-9192` | Workflow payload write | DynamoDB rejected a particular payload-bearing item for size, as identified by the ORM diagnosis. Name the operation and field and retain the original error. |
-| `EDD-9193` | Workflow activation hook decision (#302) | The activation hook returned something the engine refuses to send: not a `Continue` / `Park` decision, a `writes` entry that isn't a transaction descriptor, an item on a table the hook didn't declare, an item on an entity of the workflow store, or a park reason that isn't a string of at most 1,024 UTF-8 bytes. Nothing is claimed; the run ticket is deferred by `activation.retryMs`. Design: `docs/designs/workflow-activation-hook.md`. |
-| `EDD-9194` | Workflow activation hook failure (#302) | The activation hook failed, died or outlived its own `activation.timeoutMs` (a hook cut short by the invocation's budget is `WorkflowDeadline`, not this), DynamoDB refused its items, or their conditions kept failing past the claim's conflict retries, or past the retries the claim's remaining time can pay for and still send the deferral. Nothing is claimed; the run ticket is deferred by `activation.retryMs`. The hook's own error is kept only as a redacted cause. |
+| `EDD-9193` | Workflow activation hook decision (#302, #306) | The driver refuses an invalid decision, an unsupported write, an item on an undeclared table or the workflow store's table, or a park reason other than a string of at most 1,024 UTF-8 bytes. Table checks include bound and unbound stream appends. The warning names the `workflow.problem` (`decision`, `write`, `table`, `store` or `reason`). Nothing is claimed and the ticket is deferred by `activation.retryMs`. |
+| `EDD-9194` | Workflow activation hook failure (#302, #306) | The warning names the `workflow.cause` (`HookFailure`, `HookDefect`, `HookInterrupted`, `HookTimeout`, `CallerItemsRefused` or `CallerConditionsLost`). A missing blob store or compressor for a stream discovered during the call or on first use gives `HookDefect`. A leading library code goes in `workflow.defect`, with no error text. Binding at layer construction fails there instead. An offloaded entity put without a store gives `CallerItemsRefused`. Conditions that keep losing until retries or time run out give `CallerConditionsLost`. Nothing is claimed and the ticket is deferred by `activation.retryMs`. A timeout imposed by the invocation budget remains `WorkflowDeadline`. |
 | `EDD-9195` | `DynamoWorkflow.activationFence` (#306), a defect when the effect runs | The fence was asked for where no DynamoDB activation is running, such as a workflow body on Effect's in-memory engine. There is no header row to check, so no check is returned and nothing is sent. Look at `DynamoWorkflow.currentActivation` first in code that also runs without one. Design: `docs/designs/workflow-activation-fence.md`. |
 
 `EDD-9076` and `EDD-9077` also cover `DynamoModel.External` binary fields from #179 (the same
@@ -9722,7 +9722,7 @@ counted.
 ## 17. Workflow Engine (@effect-dynamodb/workflow)
 
 The sibling package in #295 implements Effect 4.2.0’s `WorkflowEngine.Encoded` and
-`PersistedQueueStore` over public ORM operations. Admission pins the handler revision and
+`PersistedQueueStore` over ORM operations. Admission pins the handler revision and
 its registration supplies the application services. Retain each revision’s codecs for the full
 result-retention horizon. Result transitions preserve unsupported wire versions.
 Every live owner has an epoch and a durable recovery ticket. Publishing an outcome and
@@ -9754,6 +9754,16 @@ An interrupt-only handler refunds its attempt and advances the walk when the che
 write succeeds. A retry behind the checkpoint can wait until the scan wraps.
 The request plans, wire formats, limits
 and connected conformance suite are specified in [Workflow engine](docs/designs/workflow-engine.md).
+
+[`DynamoWorkflow.currentActivation` and `activationFence`](docs/designs/workflow-activation-fence.md)
+expose the current claim's identity and the same ownership check the engine uses to record
+an activity. The execution must be running with that owner and epoch, and its lease must
+end after the time the fence was built plus skew. Only transactions carrying it are protected. Every engine
+transition uses the internal `Transaction.transactWriteAppends`, so a hook can commit
+`appendOp` with a claim or park. The engine's items come first and a conflict on them wins
+over any nested loss. A stream loss alone reruns the hook. The hook layer supplies storage
+services for unbound items. A budget veto before the client call marks the request unsent
+so the upload ledger can roll back the attempt.
 
 ## Appendix A: Migration Guide (v1 → v2 → v3)
 

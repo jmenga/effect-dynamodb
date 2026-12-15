@@ -70,7 +70,7 @@ packages/effect-dynamodb/src/
 │   ├── BlobKeys.ts / BlobMetadata.ts / StoredPointer.ts # Hashed object keys, object metadata, the pointer a stored value holds
 │   ├── BlobStoreContract.ts / BlobCalls.ts / MemoryBlobStore.ts / Multipart.ts # Store contract + validation, store calls (spans, error mapping), the in-memory store, the multipart driver
 │   ├── GcSupport.ts    # What BlobGc and purge share: member row kinds, holder scans, confirm-read bracket
-│   ├── TransactWriteOps.ts # Shared TransactWriteItems builder + ConditionCheckOp (Transaction.transactWrite AND EventStore.append additionalItems)
+│   ├── TransactWriteOps.ts # Shared builder + ConditionCheckOp for Transaction.transactWrite, workflow transitions (Transaction.transactWriteAppends) and EventStore.append additionalItems
 │   └── ...             # AggregateCursor, AggregateEdges, etc.
 └── index.ts            # Public API barrel export
 ```

@@ -1,6 +1,6 @@
 # Activation fence, current activation and stream appends in hook writes (#306)
 
-**Status.** Design, approved with every recommendation in §2. Nothing is implemented yet. It follows `docs/designs/workflow-activation-hook.md` (#302, called "the hook design" below) and is written against `main` at `b5801d50`, release 1.51.0. All line numbers are for that commit. Files named without a path are `packages/effect-dynamodb-workflow/src/` (`ActivationHook.ts`, `DynamoWorkflow.ts`) and its `internal/` (`Execution.ts`, `Storage.ts`, `Live.ts`, `Supervisor.ts`, `HookInternals.ts`, `ActivationErrors.ts`, `Driver.ts`, `Engine.ts`, `Queue*.ts`), or `packages/effect-dynamodb/src/` (`Transaction.ts`, `EventStore.ts`) and its `internal/` (`TransactWriteOps.ts`, `BlobLedger.ts`, `Capacity.ts`, `OffloadWrite.ts`).
+**Status.** Implemented as approved in §2. References to the previous behavior describe 1.51.0. It follows `docs/designs/workflow-activation-hook.md` (#302, called "the hook design" below) and is written against `main` at `b5801d50`, release 1.51.0. All line numbers are for that commit. Files named without a path are `packages/effect-dynamodb-workflow/src/` (`ActivationHook.ts`, `DynamoWorkflow.ts`) and its `internal/` (`Execution.ts`, `Storage.ts`, `Live.ts`, `Supervisor.ts`, `HookInternals.ts`, `ActivationErrors.ts`, `Driver.ts`, `Engine.ts`, `Queue*.ts`), or `packages/effect-dynamodb/src/` (`Transaction.ts`, `EventStore.ts`) and its `internal/` (`TransactWriteOps.ts`, `BlobLedger.ts`, `Capacity.ts`, `OffloadWrite.ts`).
 
 **Decision.** Three additions, in order of importance:
 
@@ -119,7 +119,7 @@ export type Write = EventStore.AppendWriteOp | Transaction.TransactWriteUpdateOp
 
 ### 3.3 Usage
 
-The examples share these definitions. They compiled against a prototype of §4, apart from the retry in the first and binding the stream in the layer in the third, which were added at approval.
+The examples share these definitions. The runnable version in `examples/guide-workflow.ts` also appends `RunStarted` with the first claim so the walkthrough exercises the hook without a crash.
 
 ```ts
 const AppTable = Table.make({ schema: AppSchema, entities: { Reports } })
@@ -227,7 +227,7 @@ yield* Transaction.transactWrite([...fence, Reports.put({ executionId, rows })])
 | A queue consumer's handler | nothing | The consumer cleans the context it is built in (`QueueConsumer.ts:52-54`), and a take inside an activation is refused (`QueueStore.ts:134-139`) |
 | Code after `Effect.runPromise` on another runtime | nothing | No context crosses a runtime |
 
-The stale predecessor's row and the last one follow from the code. Every other row was checked with a throwaway run on the base commit plus the accessor (§9).
+The prototype left the stale predecessor and separate runtime to code inspection. A6 and C9 now exercise the stale predecessor after a takeover. F11 and the separate-runtime test cover missing activation and table context.
 
 **Change.** `LiveRun` (`Live.ts:62-79`) gains `revision: string`. `makeLive` takes it from `claim.revision` (`Supervisor.ts:157`). `currentActivation` maps `Effect.serviceOption(Activation)` to the five values, read from `run.owner.key`, `run.owner.owner`, `run.owner.epoch` and `run.revision`. It returns a new object each time, so changing it changes nothing.
 
@@ -250,8 +250,9 @@ The engine also compares its wall and monotonic clocks before each of its own wr
 
 ### 4.3 Where the table name comes from
 
-The shared transaction builder resolves a check's table name from the sending fiber's context, through the entity's table service (`resolveTableNames`, `TransactableOps.ts:1086-1096`). The body doesn't have the store's table service. `bindStorage` does (`Storage.ts:364-367`), so `Storage` also exposes `tableContext: Context.pick(table.Tag)(context)` and the supervisor provides it with the activation at `Supervisor.ts:321`.
+The shared transaction builder resolves a check's table name through the entity's table service in the sending fiber (`resolveTableNames`, `TransactableOps.ts:1086-1096`). In 1.51.0, `bindStorage` had that service (`Storage.ts:364-367`) and the body lacked it. `Storage` now exposes `tableContext: Context.pick(table.Tag)(context)` and the supervisor provides it with the activation at `Supervisor.ts:321`.
 
+- `makeLive` also keeps `storage.table.Tag` on `LiveRun`. When a body starts a child drive, `cleanWorkerContext` removes the parent's table service along with the activation so it cannot leak into a hook or queue consumer. The parent retains its own context.
 - The service's key is unique to each store definition (`Table.ts:193`), so it can't replace one of the application's. It holds a table name and nothing else.
 - It adds no type requirement. The check's table requirement is the general `TableConfig`, which the application's own items already bring.
 - The application's `DynamoClient` sends the transaction. It must reach the workflow table: same account, region and endpoint, with `dynamodb:ConditionCheckItem` on that table.
@@ -272,7 +273,7 @@ The margin is fixed when `activationFence` runs, not when DynamoDB applies the t
 
 A successor may claim only when `leaseUntil <= now - skew` on its own clock (`Execution.ts:859-860`). A fence is refused from `leaseUntil - skew` on its own clock. So with clocks inside the skew setting, a fence built just before the send is refused before anyone can claim. Outside it, the owner and epoch still decide.
 
-A fence that fails on the lease means the engine considers the run over as well. The last moment it passes is `leaseUntil - skew`, the same value as the owner's local `safeUntil` (`Execution.ts:930`, `:1151`). After that, every engine write from this activation is refused locally and the watchdog stops the body. An application therefore doesn't need to handle a failed fence. Letting the activity fail is right: the engine can't record that failure, so the next activation runs the activity again.
+A fence that fails on the lease means the engine considers the run over as well. The first instant it fails is `leaseUntil - skew`, the same value as the owner's local `safeUntil` (`Execution.ts:930`, `:1151`). After that, every engine write from this activation is refused locally and the watchdog stops the body. An application therefore doesn't need to handle a failed fence. Letting the activity fail is right: the engine can't record that failure, so the next activation runs the activity again.
 
 ### 4.5 Contention
 
@@ -305,7 +306,7 @@ A command whose decision has no events sends nothing (`commandHandler` skips the
 
 ### 4.7 Carrying a stream append
 
-Every engine transition goes through `commit`, which calls `Transaction.transactWrite(items)` (`Storage.ts:454`). That runs `transactWriteCore` (`Transaction.ts:469-559`): prepare, plan, build, send, judge. The prepare step already builds a nested append when told to (`streams: true`, `TransactWriteOps.ts:435-449`), the build step already places its items in the caller's order (`:765-792`), and `judgeCancellation` already judges them (`:1019-1023`). Only `EventStore` passes the flag.
+On 1.51.0 every engine transition goes through `commit`, which calls `Transaction.transactWrite(items)` (`Storage.ts:454`). That runs `transactWriteCore` (`Transaction.ts:469-559`): prepare, plan, build, send, judge. The prepare step already builds a nested append when told to (`streams: true`, `TransactWriteOps.ts:435-449`), the build step already places its items in the caller's order (`:765-792`), and `judgeCancellation` already judges them (`:1019-1023`). Only `EventStore` passed the flag in that release.
 
 **Change in core**, the smallest that keeps one builder and one verdict rule:
 
@@ -436,7 +437,8 @@ This closes the race the issue describes. A stale body's append either lands bef
 | No events, or an event its schema refuses | a deferred ticket only | a warning, `CallerItemsRefused` | after `retryMs` |
 | More than 100 items, over 4 MB, or an item over 400 KB | a deferred ticket only | the same | the same |
 | The stream's table isn't declared, or is the workflow store's | a deferred ticket only | a warning with `EDD-9193` and `workflow.problem: table` or `store` | the same |
-| No `BlobStore`, or a compressor missing, for the stream | a deferred ticket only. Nothing uploaded | a warning with `EDD-9194`, `workflow.cause: HookDefect` and `workflow.defect: EDD-9115` or `EDD-9078` | the same. It never claims until the configuration is fixed |
+| Missing `BlobStore` or compressor when binding the stream at layer construction | nothing | layer construction fails with `EDD-9115` or `EDD-9078` | no driver starts |
+| Missing `BlobStore` or compressor on first use or binding in the handler | a deferred ticket only. Nothing uploaded | a warning with `EDD-9194`, `workflow.cause: HookDefect` and `workflow.defect: EDD-9115` or `EDD-9078` | retries after `retryMs` and keeps deferring until the configuration is fixed |
 | The blob store fails an upload | nothing | `WorkflowStorageError` from `drive`, retryable | the ticket stays due. The next delivery tries again |
 | The time budget runs out before the send | nothing. Uploads are deleted (D18) | `WorkflowDeadline` | the ticket stays due |
 | Throttling or a service error | nothing, or unknown | `WorkflowStorageError` | reads H to settle an unknown outcome, then as below |
@@ -585,7 +587,7 @@ Each step builds, passes its tests and can be reviewed alone. Steps 2 and 3 don'
 
 1. **Core: carry a stream append.** `internal/TransactWriteOps.ts` (`_tableTag` and `_check` on `StreamAppendOp`; the comments at `:152-153` and `:179-183`), `EventStore.ts` (set them at `:5199`, copy `_tableTag` at `:7303`; the JSDoc at `:2696`), `Transaction.ts` (the `streams` argument, `transactWriteAppends`, the `markNotSent` export, the count message). Tests T1–T8. Rules: `.claude/rules/multi-item.md` and `eventstore.md` (the op now rides in an activation hook's writes too, through the internal entry; public `transactWrite` still refuses it), `capacity.md` (who may mark an error as not sent).
 2. **Accessor.** `internal/Live.ts` (`revision`), `internal/Supervisor.ts`, `DynamoWorkflow.ts` (`CurrentActivation`, `currentActivation`). Tests A1–A7, Y5. The internal `currentActivation` in `Live.ts:127` keeps its name; import it under another one.
-3. **Fence.** `internal/Storage.ts` (`scheck`'s return type, `fence`, `tableContext`, and both on `type Storage`), `internal/Live.ts` (`fence`), `internal/Supervisor.ts` (`makeLive`, the table context), `DynamoWorkflow.ts` (`activationFence`). `EDD-9195` is already in the registry. Tests F1–F13, Y3, Y4, Y6, C1–C4.
+3. **Fence.** `internal/Storage.ts` (`scheck`'s return type, `fence`, `tableContext`, and both on `type Storage`), `internal/Live.ts` (`fence`, `tableTag` and context cleanup), `internal/Supervisor.ts` (`makeLive`, the table context), `DynamoWorkflow.ts` (`activationFence`). `EDD-9195` is already in the registry. Tests F1–F13, Y3, Y4, Y6, C1–C4.
 4. **Appends in hook writes.** `ActivationHook.ts` (`Write`, the captured services, hiding the driver's), `internal/HookInternals.ts` (`tables` becomes `services`), `internal/Storage.ts` (`Write`, `commit` calls `transactWriteAppends` and hides the driver's services from caller items), `internal/Execution.ts` (`entityOf`, the `_check` loop in `consult`). Tests H1–H12, H17, Y1, Y2, C5–C12.
 5. **What the design found.** `internal/Storage.ts` (mark the budget's error), `internal/Execution.ts` (`NotProvided` in `attribute`; `workflow.problem`, `workflow.cause` and `workflow.defect` in the warning), `internal/ActivationErrors.ts`, `internal/HookInternals.ts` and `ActivationHook.ts` (the optional `code`). Tests H13–H16.
 6. **Documentation.**
@@ -623,15 +625,19 @@ Each step builds, passes its tests and can be reviewed alone. Steps 2 and 3 don'
 3. D17–D19 and D24 ship in this change.
 4. The guide's fenced activity retries `TransactionConflict` with a new fence.
 
-**Code.** `EDD-9195` is allocated in `DESIGN.md` with this document. Another branch in flight (#305) also names it as the next free code but hasn't taken it. Whichever merges second must check.
+**Code.** `DESIGN.md` assigns `EDD-9195` to a fence requested without a DynamoDB activation.
 
 ## 9. What was checked, and what wasn't
+
+The implementation passed the workflow unit and connected suites in both key modes. The connected runs covered C1–C12 on DynamoDB Local and MinIO, including the takeover and lost reply across OS processes. The unit tests cover cleanup writes, missing services, the warning fields, service isolation and both budget stops. H17 compares normalized request fingerprints with the built core and workflow at `b5801d50`.
+
+### Prototype checks before implementation
 
 The mechanism was tried in a throwaway copy of the base commit, against DynamoDB Local, and deleted. The whole change was about 95 added lines in 10 source files, before the parts of step 5 that carry the code to the warning.
 
 **Seen to work:** every row of §4.1 except the two named there; the fence through the three paths of §4.3, its refusal after H's epoch moved, and the separate-runtime defect; the lease rows of §4.4 (with `leaseUntil` set by hand); positions when engine and nested items fail together; a hook's append committed, retried after a stale version, deferred when always stale, and parked with a seal; one upload across an in-place rebuild; the missing-store deferral for an unbound stream; an offloaded entity put's upload kept as `inDoubt` after a budget stop, and deleted with the mark (a stream append's was deleted either way); the compile-time refusals and allowances in §4.13; and the examples in §3.3 type-checked (the hook's body against the base commit). The workflow package's unit suite and the related core suites passed with the change in place.
 
-**Not checked:**
+**Not checked in the prototype:**
 
 - anything on AWS, so in particular whether two condition checks of one item conflict, and whether AWS reports every failed position as DynamoDB Local does (§4.8 doesn't depend on it);
 - a real takeover between processes with a fenced write (C9);
