@@ -10,7 +10,7 @@
 import * as PureAggregate from "@effect-dynamodb/schema/Aggregate.js"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { DateTime, Effect, Schema } from "effect"
-import { describe, expectTypeOf, it } from "vitest"
+import { describe, expect, expectTypeOf, it } from "vitest"
 import * as Aggregate from "../src/Aggregate.js"
 import { DynamoClient } from "../src/DynamoClient.js"
 import * as Entity from "../src/Entity.js"
@@ -79,6 +79,9 @@ const Orders = Aggregate.make(Sale, {
 
 const date = DateTime.makeUnsafe("2026-03-01T00:00:00.000Z")
 
+/** A typo the types refuse is refused at load too. */
+const refused = (make: () => unknown) => expect(make).toThrow(/EDD-908[6-9]/)
+
 describe("a Z-order list's declaration (both makes)", () => {
   it("takes a prefix and dimensions named from the root model", () => {
     PureAggregate.make(Sale, {
@@ -98,105 +101,117 @@ describe("a Z-order list's declaration (both makes)", () => {
   })
 
   it("refuses a typo in each position, on the operational make", () => {
-    Aggregate.make(Sale, {
-      table: MainTable,
-      schema,
-      pk: { field: "pk", composite: ["id"] },
-      collection: { name: "o1" },
-      list: {
-        index: "gsi2",
-        name: "o1",
-        pk: { field: "gsi2pk", composite: [] },
-        // @ts-expect-error a prefix composite typo
-        sk: { field: "gsi2sk", prefix: ["regoin"], zorder: ["status"] },
-      },
-      root: { entityType: "O1" },
-      edges: {},
-    })
-    Aggregate.make(Sale, {
-      table: MainTable,
-      schema,
-      pk: { field: "pk", composite: ["id"] },
-      collection: { name: "o2" },
-      list: {
-        index: "gsi2",
-        name: "o2",
-        pk: { field: "gsi2pk", composite: [] },
-        // @ts-expect-error a dimension field typo
-        sk: { field: "gsi2sk", zorder: [{ field: "statuss" }] },
-      },
-      root: { entityType: "O2" },
-      edges: {},
-    })
-    Aggregate.make(Sale, {
-      table: MainTable,
-      schema,
-      pk: { field: "pk", composite: ["id"] },
-      collection: { name: "o3" },
-      list: {
-        index: "gsi2",
-        name: "o3",
-        pk: { field: "gsi2pk", composite: [] },
-        sk: {
-          field: "gsi2sk",
-          // @ts-expect-error a misspelled date option
-          zorder: [{ field: "placedAt", from: "2026-01-01", unit: "days", bitz: 9 }],
+    refused(() =>
+      Aggregate.make(Sale, {
+        table: MainTable,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { name: "o1" },
+        list: {
+          index: "gsi2",
+          name: "o1",
+          pk: { field: "gsi2pk", composite: [] },
+          // @ts-expect-error a prefix composite typo
+          sk: { field: "gsi2sk", prefix: ["regoin"], zorder: ["status"] },
         },
-      },
-      root: { entityType: "O3" },
-      edges: {},
-    })
-    Aggregate.make(Sale, {
-      table: MainTable,
-      schema,
-      pk: { field: "pk", composite: ["id"] },
-      collection: { name: "o4" },
-      list: {
-        index: "gsi2",
-        name: "o4",
-        pk: { field: "gsi2pk", composite: [] },
-        // @ts-expect-error a number's options on a date
-        sk: { field: "gsi2sk", zorder: [{ field: "placedAt", min: 0, max: 10 }] },
-      },
-      root: { entityType: "O4" },
-      edges: {},
-    })
+        root: { entityType: "O1" },
+        edges: {},
+      }),
+    )
+    refused(() =>
+      Aggregate.make(Sale, {
+        table: MainTable,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { name: "o2" },
+        list: {
+          index: "gsi2",
+          name: "o2",
+          pk: { field: "gsi2pk", composite: [] },
+          // @ts-expect-error a dimension field typo
+          sk: { field: "gsi2sk", zorder: [{ field: "statuss" }] },
+        },
+        root: { entityType: "O2" },
+        edges: {},
+      }),
+    )
+    refused(() =>
+      Aggregate.make(Sale, {
+        table: MainTable,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { name: "o3" },
+        list: {
+          index: "gsi2",
+          name: "o3",
+          pk: { field: "gsi2pk", composite: [] },
+          sk: {
+            field: "gsi2sk",
+            // @ts-expect-error a misspelled date option
+            zorder: [{ field: "placedAt", from: "2026-01-01", unit: "days", bitz: 9 }],
+          },
+        },
+        root: { entityType: "O3" },
+        edges: {},
+      }),
+    )
+    refused(() =>
+      Aggregate.make(Sale, {
+        table: MainTable,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { name: "o4" },
+        list: {
+          index: "gsi2",
+          name: "o4",
+          pk: { field: "gsi2pk", composite: [] },
+          // @ts-expect-error a number's options on a date
+          sk: { field: "gsi2sk", zorder: [{ field: "placedAt", min: 0, max: 10 }] },
+        },
+        root: { entityType: "O4" },
+        edges: {},
+      }),
+    )
   })
 
   it("refuses a typo in each position, on the pure make", () => {
-    PureAggregate.make(Sale, {
-      table: MainTable,
-      schema,
-      pk: { field: "pk", composite: ["id"] },
-      collection: { index: "lsi1", name: "p1", sk: { field: "lsi1sk", composite: [] } },
-      list: {
-        index: "gsi2",
-        name: "p1",
-        pk: { field: "gsi2pk", composite: [] },
-        // @ts-expect-error a prefix composite typo
-        sk: { field: "gsi2sk", prefix: ["regoin"], zorder: ["status"] },
-      },
-      root: { entityType: "P1" },
-      edges: {},
-    })
-    PureAggregate.make(Sale, {
-      table: MainTable,
-      schema,
-      pk: { field: "pk", composite: ["id"] },
-      collection: { index: "lsi1", name: "p2", sk: { field: "lsi1sk", composite: [] } },
-      list: {
-        index: "gsi2",
-        name: "p2",
-        pk: { field: "gsi2pk", composite: [] },
-        sk: {
-          field: "gsi2sk",
-          // @ts-expect-error a misspelled date option
-          zorder: [{ field: "placedAt", from: "2026-01-01", unit: "days", bitz: 9 }],
+    refused(() =>
+      PureAggregate.make(Sale, {
+        table: MainTable,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { index: "lsi1", name: "p1", sk: { field: "lsi1sk", composite: [] } },
+        list: {
+          index: "gsi2",
+          name: "p1",
+          pk: { field: "gsi2pk", composite: [] },
+          // @ts-expect-error a prefix composite typo
+          sk: { field: "gsi2sk", prefix: ["regoin"], zorder: ["status"] },
         },
-      },
-      root: { entityType: "P2" },
-      edges: {},
-    })
+        root: { entityType: "P1" },
+        edges: {},
+      }),
+    )
+    refused(() =>
+      PureAggregate.make(Sale, {
+        table: MainTable,
+        schema,
+        pk: { field: "pk", composite: ["id"] },
+        collection: { index: "lsi1", name: "p2", sk: { field: "lsi1sk", composite: [] } },
+        list: {
+          index: "gsi2",
+          name: "p2",
+          pk: { field: "gsi2pk", composite: [] },
+          sk: {
+            field: "gsi2sk",
+            // @ts-expect-error a misspelled date option
+            zorder: [{ field: "placedAt", from: "2026-01-01", unit: "days", bitz: 9 }],
+          },
+        },
+        root: { entityType: "P2" },
+        edges: {},
+      }),
+    )
   })
 })
 
