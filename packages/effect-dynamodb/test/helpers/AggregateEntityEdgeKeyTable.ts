@@ -196,34 +196,65 @@ export const keyTableSuite = (
       "each row: off stores 1.40.0's text, on a plain edge's, and only the listed rows change",
       () =>
         Effect.gen(function* () {
-          const now: Array<Measured> = []
-          for (const [label, field, value, path] of types) {
-            const measured: Record<string, string> = { label }
-            for (const escapeKeys of [false, true]) {
-              for (const entity of [true, false]) {
+          // One table for every case, each case its own aggregate: DynamoDB Local creates tables
+          // one at a time (about 160 ms each), so eighty tables put this test's time in the
+          // hands of whatever else is creating tables on the machine. The sort key text measured
+          // doesn't hold the aggregate's id, and each case's row is the one Entry row its create
+          // added.
+          const cases = types.flatMap(([label, field, value, path]) =>
+            [false, true].flatMap((escapeKeys) =>
+              [true, false].map((entity) => ({ label, field, value, path, escapeKeys, entity })),
+            ),
+          )
+          const measuredCases = yield* harness.onTable((tableName) =>
+            Effect.gen(function* () {
+              const seen = new Set<string>()
+              const results: Array<{
+                readonly label: string
+                readonly escapeKeys: boolean
+                readonly entity: boolean
+                readonly sk: ReadonlyArray<string>
+              }> = []
+              for (const [
+                n,
+                { label, field, value, path, escapeKeys, entity },
+              ] of cases.entries()) {
                 const defs = defined(field, path, escapeKeys, entity)
-                const sk = yield* harness.onTable((tableName) =>
-                  Effect.gen(function* () {
-                    const db = yield* DynamoClient.make({
-                      entities: { Lines: defs.Lines },
-                      aggregates: { Agg: defs.Agg },
-                      tables: { Main: defs.Main },
-                    })
-                    yield* db.aggregates.Agg.create({ id: "a", lines: [{ id: "l1", f: value() }] })
-                    const rows: ReadonlyArray<Row> = yield* harness.rows(tableName)
-                    return rows
-                      .filter((row) => row.__edd_e__?.S === "Entry")
-                      .map((row) => row.sk!.S!)
-                  }).pipe(Effect.provide(defs.Main.layer({ name: tableName }))),
+                yield* Effect.gen(function* () {
+                  const db = yield* DynamoClient.make({
+                    entities: { Lines: defs.Lines },
+                    aggregates: { Agg: defs.Agg },
+                    tables: { Main: defs.Main },
+                  })
+                  yield* db.aggregates.Agg.create({
+                    id: `c${String(n).padStart(3, "0")}`,
+                    lines: [{ id: "l1", f: value() }],
+                  })
+                }).pipe(Effect.provide(defs.Main.layer({ name: tableName })))
+                const rows: ReadonlyArray<Row> = yield* harness.rows(tableName)
+                const added = rows.filter(
+                  (row) =>
+                    row.__edd_e__?.S === "Entry" && !seen.has(`${row.pk!.S!}\u0000${row.sk!.S!}`),
                 )
-                expect({ label, escapeKeys, entity, rows: sk.length }).toEqual({
-                  label,
-                  escapeKeys,
-                  entity,
-                  rows: 1,
-                })
-                measured[`${entity ? "entity" : "plain"} ${escapeKeys ? "on" : "off"}`] = sk[0]!
+                for (const row of added) seen.add(`${row.pk!.S!}\u0000${row.sk!.S!}`)
+                results.push({ label, escapeKeys, entity, sk: added.map((row) => row.sk!.S!) })
               }
+              return results
+            }),
+          )
+          const now: Array<Measured> = []
+          for (const [label] of types) {
+            const measured: Record<string, string> = { label }
+            for (const { escapeKeys, entity, sk } of measuredCases.filter(
+              (measuredCase) => measuredCase.label === label,
+            )) {
+              expect({ label, escapeKeys, entity, rows: sk.length }).toEqual({
+                label,
+                escapeKeys,
+                entity,
+                rows: 1,
+              })
+              measured[`${entity ? "entity" : "plain"} ${escapeKeys ? "on" : "off"}`] = sk[0]!
             }
             now.push(measured as Measured)
           }
