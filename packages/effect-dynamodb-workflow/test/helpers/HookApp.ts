@@ -1,6 +1,7 @@
 import { Data, Effect, Option, Schema } from "effect"
 import { DynamoClient, DynamoSchema, Entity, Table } from "effect-dynamodb"
 import { ActivationHook } from "../../src/index.js"
+import { history, Recorded } from "./HookStreams.js"
 
 /**
  * The application side of the connected activation hook scenarios (design
@@ -32,7 +33,8 @@ export const appDb = DynamoClient.make({ entities: { Accounts }, tables: { AppTa
 /** The row key of an execution's accounting: holds a space and a `#`, which only escaped keys keep apart. */
 export const accountId = (executionId: string) => `run #${executionId}`
 
-export type HookMode = "account" | "park" | "fail"
+export const History = history(AppTable)
+export type HookMode = "account" | "park" | "fail" | "append"
 
 /** One hook call as the coordinator sees it over IPC. */
 export type HookCall = {
@@ -67,11 +69,22 @@ class HookBroken extends Data.TaggedError("HookBroken") {}
 /**
  * `account` continues, accounting for the predecessor once, keyed by its epoch
  * and created only if absent. `park` parks, recording the park keyed by this
- * claim's epoch. `fail` fails.
+ * claim's epoch. `append` records the first claim or the predecessor's loss. `fail` fails.
  */
 export const decide = (mode: HookMode, a: ActivationHook.Activation) =>
   Effect.gen(function* () {
     if (mode === "fail") return yield* new HookBroken()
+    if (mode === "append") {
+      const key = { id: a.executionId }
+      const version = yield* History.currentVersion(key, { consistentRead: true })
+      const value = Option.match(a.predecessor, {
+        onNone: () => `claim:${a.owner}`,
+        onSome: (p) => `${p.disposition}:${p.owner}`,
+      })
+      return ActivationHook.Continue({
+        writes: [History.appendOp(key, [new Recorded({ value })], version)],
+      })
+    }
     const db = yield* appDb
     const id = accountId(a.executionId)
     if (mode === "park")

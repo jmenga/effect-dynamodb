@@ -230,7 +230,7 @@ Don't:
 
 ## Documentation Code Examples
 
-**Examples are the source of truth for all documentation code snippets.** Every tutorial and guide MDX page is backed by a runnable example file in `packages/effect-dynamodb/examples/`.
+**Examples are the source of truth for all documentation code snippets.** Tutorials and guides use runnable examples in `packages/effect-dynamodb/examples/`. The workflows guide uses `packages/effect-dynamodb-workflow/examples/`.
 
 ### How it works
 
@@ -266,6 +266,7 @@ Don't:
 | `guides/vector-search.mdx` | `examples/guide-vector-search.ts` |
 | `guides/consumed-capacity.mdx` | `examples/guide-consumed-capacity.ts` |
 | `guides/upgrading.mdx` | `examples/guide-upgrade.ts` |
+| `guides/workflows.mdx` | `packages/effect-dynamodb-workflow/examples/guide-workflow.ts` |
 | ... (all other tutorials/guides follow the same pattern) | |
 
 ### Sync normalization

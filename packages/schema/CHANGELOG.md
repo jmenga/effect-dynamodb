@@ -1,5 +1,7 @@
 # @effect-dynamodb/schema
 
+## 1.52.0
+
 ## 1.51.0
 
 ## 1.50.1

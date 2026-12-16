@@ -22,8 +22,14 @@ or Effect's `DurableQueue.makeWorker` for long-running workers.
 An optional activation hook (`ActivationHook.layer` with `store.layer({ activation })`)
 runs before each claim. It can park an execution that keeps dying or yielding
 without progress, and commit the application's own writes in the claim's
-transaction. Deploy this release to every process that uses the table before
-turning it on; the guide lists its rules and limits.
+transaction. Return `stream.appendOp(...)` in the `writes` of `Continue` or
+`Park` to append events atomically with that decision. Deploy this release
+to every process that uses the table before turning on the hook.
+
+`DynamoWorkflow.currentActivation` identifies the activation running your
+code, even after it loses ownership. Include `DynamoWorkflow.activationFence`
+in your own DynamoDB transaction to prevent a stale worker from overwriting
+its successor's work. Keep the write idempotent because it can run again.
 
 Deploy writers in one region with bounded clock skew. Activities and queue
 handlers may repeat after process death. Use stable idempotency keys and a

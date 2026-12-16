@@ -21,14 +21,15 @@ import {
   Stream,
 } from "effect"
 import { Activity } from "effect/workflow"
-import { BlobGc, type BlobRef, BlobStore, DynamoClient } from "effect-dynamodb"
+import { BlobGc, type BlobRef, BlobStore, DynamoClient, EventStore, Table } from "effect-dynamodb"
 import * as S3BlobStore from "effect-dynamodb/blob/s3"
 import { describe, expect } from "vitest"
-import { DynamoWorkflow, WorkflowDriver } from "../src/index.js"
+import { ActivationHook, DynamoWorkflow, WorkflowDriver } from "../src/index.js"
 import { workId } from "../src/internal/Protocol.js"
 import { describeConnected, fixture, until } from "./helpers/Connected.js"
 import { layout, lostReply, puts, requireService, timings } from "./helpers/ConnectedClient.js"
 import { frozenAt } from "./helpers/ControlledClock.js"
+import { Archive, Files, Recorded } from "./helpers/HookStreams.js"
 import { replayEvidence, replayHydration, replayRoutes } from "./helpers/ReplayHydration.js"
 import { Job, routes } from "./helpers/WorkerWorkflows.js"
 
@@ -108,6 +109,97 @@ const versioned = Effect.gen(function* () {
 })
 
 describeBlobs("Versioned MinIO workflow offload", () => {
+  for (const lose of [false, true]) {
+    it.live(
+      lose
+        ? "deletes the lost hook attempt's upload and keeps the winner"
+        : "hydrates the hook's committed event from its sole object",
+      () =>
+        Effect.gen(function* () {
+          const s3 = yield* versioned
+          const env = yield* fixture(DynamoWorkflow.makeStore(layout), {
+            ...timings,
+            routes,
+            activation: {},
+          })
+          const name = `wf306-files-${crypto.randomUUID()}`
+          yield* Effect.acquireRelease(
+            env.raw.createTable({
+              TableName: name,
+              BillingMode: "PAY_PER_REQUEST",
+              ...Table.definition(Files),
+            }),
+            () => env.raw.deleteTable({ TableName: name }).pipe(Effect.orDie),
+          )
+          const uploads: BlobRef[] = []
+          const reads: BlobRef[] = []
+          const app = Layer.mergeAll(
+            Layer.succeed(DynamoClient, env.raw),
+            Files.layer({ name }),
+            BlobStore.layer({
+              ...s3.blobs,
+              put: (input) =>
+                s3.blobs.put(input).pipe(
+                  Effect.tap((upload) =>
+                    Effect.sync(() => {
+                      uploads.push(upload.ref)
+                    }),
+                  ),
+                ),
+              get: (ref, options) =>
+                Stream.suspend(() => {
+                  reads.push(ref)
+                  return s3.blobs.get(ref, options)
+                }),
+            }),
+          )
+          const key = { id: "archive" }
+          let calls = 0
+          const hook = Layer.unwrap(
+            Effect.gen(function* () {
+              const stream = yield* EventStore.bind(Archive)
+              return ActivationHook.layer(
+                () =>
+                  Effect.gen(function* () {
+                    calls++
+                    // A version ahead of the empty stream loses its contiguity check.
+                    const version =
+                      lose && calls === 1
+                        ? 1
+                        : yield* stream.currentVersion(key, { consistentRead: true })
+                    return ActivationHook.Continue({
+                      writes: [
+                        stream.appendOp(key, [new Recorded({ value: String(calls) })], version),
+                      ],
+                    })
+                  }),
+                { tables: [Files] },
+              )
+            }),
+          ).pipe(Layer.provide(app))
+          const live = Job.toLayer(() => Effect.succeed("done")).pipe(
+            Layer.provideMerge(env.backend().pipe(Layer.provide(hook))),
+          )
+          yield* Effect.gen(function* () {
+            const id = yield* Job.execute(
+              { id: "archive", mode: "plain", value: "input" },
+              { discard: true },
+            )
+            expect(yield* (yield* WorkflowDriver).drive(yield* env.run(Job._tag, id))).toBe(
+              "advanced",
+            )
+          }).pipe(Effect.provide(live, { local: true }))
+          expect(calls).toBe(lose ? 2 : 1)
+          expect(uploads).toHaveLength(calls)
+          const last = uploads[calls - 1]!
+          expect((yield* s3.list).Versions?.map((v) => v.VersionId)).toEqual([last.version])
+          const rows = yield* Archive.read(key, { consistentRead: true }).pipe(Effect.provide(app))
+          expect(rows.map((row) => row.data.value)).toEqual([String(calls)])
+          expect(reads.map((ref) => ref.version)).toEqual([last.version])
+        }).pipe(Effect.scoped),
+    )
+  }
+
   it.live(
     "rolls back a canceled upload, preserves an ambiguous committed result, and isolates missing-version hydration",
     () =>

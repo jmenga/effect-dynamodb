@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { AttributeValue, TransactWriteItem } from "@aws-sdk/client-dynamodb"
 import { it } from "@effect/vitest"
 import {
@@ -8,6 +9,7 @@ import {
   Effect,
   Fiber,
   Layer,
+  Logger,
   Metric,
   Option,
   Schema,
@@ -16,23 +18,31 @@ import {
 import { TestClock } from "effect/testing"
 import { Activity, DurableClock, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import {
+  BlobStore,
+  Compression,
   ConcurrentModification,
   ConsumedCapacity,
   DynamoClient,
   DynamoError,
+  DynamoModel,
   DynamoSchema,
   DynamoValidationError,
   Entity,
+  EventStore,
+  Offload,
+  ShardLayouts,
   Table,
   type TableConfig,
   Transaction,
   ValidationError,
 } from "effect-dynamodb"
+import * as ZlibCompression from "effect-dynamodb/compression/zlib"
 import { describe, expect } from "vitest"
 import { classifyError } from "../../effect-dynamodb/src/DynamoClient.js"
 import { transactionCanceled } from "../../effect-dynamodb/test/helpers/DynamoExpressions.js"
 import { ActivationHook, DynamoWorkflow, type Options, WorkflowDriver } from "../src/index.js"
 import { HandlerFailed, internalsOf } from "../src/internal/HookInternals.js"
+import { Archive, Documents, Files, history, Recorded } from "./helpers/HookStreams.js"
 import { config, entity, memory, route } from "./helpers/Memory.js"
 import { recordedSpan, recordingTracer, spanContext } from "./helpers/RecordingTracer.js"
 
@@ -1741,6 +1751,65 @@ describe("a handler's failure inside the hook", () => {
 })
 
 describe("a hook that continues with no items", () => {
+  for (const enabled of [false, true]) {
+    it.effect(
+      `matches 1.51.0 through renewal, signal and completion with activation ${enabled ? "on" : "off"}`,
+      () => {
+        const run = (env: ReturnType<typeof memory>) =>
+          Effect.gen(function* () {
+            const started = yield* Deferred.make<void>()
+            const release = yield* Deferred.make<void>()
+            const live = Flow.toLayer(() =>
+              Effect.gen(function* () {
+                yield* Activity.make({ name: "a", execute: Effect.void })
+                yield* Deferred.succeed(started, undefined)
+                yield* Deferred.await(release)
+                yield* DurableDeferred.await(gate)
+                return "done"
+              }),
+            ).pipe(Layer.provideMerge(env.backend))
+            return yield* Effect.gen(function* () {
+              const driver = yield* WorkflowDriver
+              const id = yield* Flow.execute({ id: "same" }, { discard: true })
+              const drive = yield* driver.drive(env.ticket("run", id)).pipe(Effect.forkScoped)
+              yield* Deferred.await(started)
+              yield* TestClock.adjust(config.renewMs)
+              yield* Effect.gen(function* () {
+                while (n(env.run(id), "leaseUntil") !== config.leaseMs + config.renewMs)
+                  yield* Effect.sleep(1)
+              }).pipe(Effect.timeout(2000), TestClock.withLive)
+              yield* Deferred.succeed(release, undefined)
+              expect(yield* Fiber.join(drive)).toBe("advanced")
+              yield* done(id)
+              expect(yield* driver.drive(env.ticket("run", id))).toBe("advanced")
+              expect(env.run(id).terminalKind?.S).toBe("complete")
+              // Recorded with this run against the built core and workflow at b5801d50 (1.51.0).
+              // Preserve repeated references while normalising fresh owners, generations and trace ids.
+              const ids = new Map<string, number>()
+              const requests = JSON.stringify(env.table.requests).replace(
+                /[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|\b(?:[a-f0-9]{32}|[a-f0-9]{16})\b/g,
+                (id) => {
+                  if (!ids.has(id)) ids.set(id, ids.size)
+                  return `<${id.length}-${ids.get(id)}>`
+                },
+              )
+              return createHash("sha256").update(requests).digest("hex")
+            }).pipe(Effect.provide(live, { local: true }))
+          })
+
+        const env = enabled
+          ? hooked({ ...config, ...routes, activation: {} }, () =>
+              Effect.succeed(ActivationHook.Continue()),
+            )
+          : memory({ ...config, ...routes })
+        return run(env).pipe(
+          verify((digest) =>
+            expect(digest).toBe("16c2882d6d7e80ec6be36b6dec231e8eaef7d57472570b9f00d687f8b23a8fa7"),
+          ),
+        )
+      },
+    )
+  }
   it.effect("sends exactly the requests a store without a hook sends", () => {
     const run = (env: Env & Pick<ReturnType<typeof memory>, "ticket" | "backend">) => {
       const live = Flow.toLayer(() =>
@@ -2337,4 +2406,694 @@ describe("a claim's deadlines around its commit and its retries", () => {
       expect(bodies).toBe(0)
     }).pipe(Effect.scoped, Effect.provide(live, { local: true }))
   })
+})
+
+describe("stream appends in activation writes", () => {
+  const History = history(AppTable)
+  const key = { id: "history" }
+  const event = new Recorded({ value: "recorded" })
+  const append = (version = 0) => History.appendOp(key, [event], version)
+  const options = {
+    ...config,
+    ...routes,
+    activationSliceMs: 30000,
+    leaseMs: 40000,
+    activation: { retryMs: 5000 },
+  }
+  const Devices = Entity.make({
+    model: Schema.Struct({ id: Schema.String, tenant: Schema.String, group: Schema.String }),
+    entityType: "Device",
+    primaryKey: { pk: { field: "pk", composite: ["id"] }, sk: { field: "sk", composite: [] } },
+    indexes: {
+      byTenant: {
+        name: "gsi1",
+        pk: { field: "gsi1pk", composite: ["tenant"] },
+        sk: { field: "gsi1sk", composite: ["group", "id"] },
+        shards: { by: ["group"], layouts: "provided" },
+      },
+    },
+  })
+  const DeviceTable = Table.make({
+    schema: DynamoSchema.make({ name: "devices", version: 1 }),
+    entities: { Devices },
+  })
+  const layouts = ShardLayouts.layer([ShardLayouts.of(Devices, { byTenant: { default: 4 } })])
+  type Memory = ReturnType<typeof memory>
+  const run = (
+    decide: (
+      a: ActivationHook.Activation,
+      env: Memory,
+    ) => Effect.Effect<ActivationHook.Decision, unknown, DynamoClient | TableConfig>,
+    setup: {
+      prepare?: (
+        env: Memory,
+        id: string,
+      ) => Effect.Effect<unknown, unknown, DynamoClient | TableConfig>
+      undeclared?: boolean
+      shards?: "hook" | "driver" | "none" | "bound"
+      blobs?: ReturnType<typeof BlobStore.memory>
+      remainingMillis?: () => number
+    } = {},
+  ) => {
+    const env = memory(options)
+    const tables = Layer.mergeAll(
+      env.layer,
+      AppTable.layer({ name: "app" }),
+      Files.layer({ name: "files" }),
+      DeviceTable.layer({ name: "devices" }),
+      setup.shards === "hook" ? layouts : Layer.empty,
+    )
+    const services = setup.blobs ? Layer.merge(tables, BlobStore.layer(setup.blobs)) : tables
+    const seen: ActivationHook.Activation[] = []
+    const logs: ReturnType<typeof Logger.formatStructured.log>[] = []
+    const hook = ActivationHook.layer(
+      (a) => {
+        seen.push(a)
+        return decide(a, env)
+      },
+      { tables: setup.undeclared ? [] : [AppTable, Files, DeviceTable] },
+    ).pipe(Layer.provide(services))
+    const backend = env.store.layer(options).pipe(Layer.provide(hook), Layer.provide(env.layer))
+    const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(backend))
+    const other = BlobStore.memory()
+    const unsettled: unknown[] = []
+    return Effect.gen(function* () {
+      const driver = yield* WorkflowDriver
+      const id = yield* Flow.execute({ id: "append" }, { discard: true })
+      if (setup.prepare) yield* setup.prepare(env, id).pipe(Effect.provide(services), Effect.orDie)
+      const before = structuredClone(env.run(id))
+      const start = env.table.requests.length
+      const fiber = yield* driver
+        .drive(
+          env.ticket("run", id),
+          setup.remainingMillis ? { remainingMillis: setup.remainingMillis } : {},
+        )
+        .pipe(
+          Effect.provide([
+            BlobStore.layer(other),
+            Compression.layer([ZlibCompression.gzip()]),
+            setup.shards === "driver"
+              ? layouts
+              : setup.shards
+                ? Layer.empty
+                : ShardLayouts.layer([]),
+            Offload.layerObserver({
+              onUnsettled: (upload) =>
+                Effect.sync(() => {
+                  unsettled.push(upload)
+                }),
+            }),
+          ]),
+          Effect.match({ onSuccess: (value) => value, onFailure: (error) => error }),
+          Effect.forkScoped,
+        )
+      yield* ticks(fiber)
+      const outcome = yield* Fiber.join(fiber)
+      const requests = env.table.requests.slice(start)
+      const events = yield* History.read(key).pipe(Effect.provide(services))
+      return {
+        env,
+        id,
+        seen,
+        before,
+        after: env.run(id),
+        outcome,
+        requests,
+        events,
+        services,
+        other,
+        unsettled,
+        logs,
+        metrics: yield* Metric.snapshot,
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(live, { local: true }),
+      Effect.provide(
+        Logger.layer([
+          Logger.make((options) => {
+            logs.push(Logger.formatStructured.log(options))
+          }),
+        ]),
+      ),
+      Effect.provideService(Metric.MetricRegistry, new Map()),
+    )
+  }
+  type Run = Effect.Success<ReturnType<typeof run>>
+  const deferred = (result: Run, reason: Record<string, string>) => {
+    expect(result.outcome).toBe("yielded")
+    expect(result.after).toEqual(result.before)
+    expect(result.logs).toHaveLength(1)
+    expect(result.logs[0]!.annotations).toEqual({
+      "workflow.target": expect.stringMatching(/^[a-f0-9]{64}$/),
+      ...("workflow.problem" in reason
+        ? { "workflow.error": "WorkflowActivationRefused", "workflow.code": "EDD-9193" }
+        : { "workflow.error": "WorkflowActivationFailed", "workflow.code": "EDD-9194" }),
+      ...reason,
+    })
+  }
+  const together = (result: Run, state: string) => {
+    const claim = sends(result.env).find((items) =>
+      items.some(({ Put }) => Put?.Item?.state?.S === state),
+    )
+    expect(claim?.some(({ Put }) => Put?.TableName === "app")).toBe(true)
+    expect(result.events.map((e) => e.data)).toEqual([event])
+  }
+  for (const bound of [false, true]) {
+    it.effect(`commits ${bound ? "a bound" : "an unbound"} append with the claim`, () =>
+      run(() =>
+        Effect.gen(function* () {
+          const stream = bound ? yield* EventStore.bind(History) : History
+          return ActivationHook.Continue({ writes: [stream.appendOp(key, [event], 0)] })
+        }),
+      ).pipe(verify((result) => together(result, "running"))),
+    )
+  }
+
+  it.effect("commits a sealing append with the park", () =>
+    Effect.gen(function* () {
+      const result = yield* run(() =>
+        Effect.succeed(
+          ActivationHook.Park({
+            writes: [
+              History.appendOp(key, [event], 0, { seal: true, snapshot: { value: event.value } }),
+            ],
+          }),
+        ),
+      )
+      together(result, "parked")
+      const error = yield* History.append(key, [event], 1).pipe(
+        Effect.flip,
+        Effect.provide(result.services),
+      )
+      expect(error._tag).toBe("StreamSealed")
+    }),
+  )
+
+  const stale = () => History.append(key, [new Recorded({ value: "prior" })], 0)
+  it.effect("reconsiders a stale version and commits only the second decision", () =>
+    Effect.gen(function* () {
+      const result = yield* run((a) =>
+        Effect.gen(function* () {
+          const version = yield* History.currentVersion(key, { consistentRead: true })
+          if (!version) yield* stale()
+          return ActivationHook.Continue({
+            writes: [History.appendOp(key, [new Recorded({ value: a.owner })], version)],
+          })
+        }),
+      )
+      expect(result.seen).toHaveLength(2)
+      expect(result.events.map((e) => e.data.value)).toEqual(["prior", result.seen[1]!.owner])
+    }),
+  )
+  it.effect("defers after seven stale versions without claiming or appending", () =>
+    run(() => Effect.succeed(ActivationHook.Continue({ writes: [append(1)] }))).pipe(
+      verify((result) => {
+        deferred(result, { "workflow.cause": "CallerConditionsLost" })
+        expect(result.seen).toHaveLength(7)
+        expect(result.events).toHaveLength(0)
+      }),
+    ),
+  )
+  it.effect("sees a seal on the next call and continues without writing", () =>
+    Effect.gen(function* () {
+      const seals: boolean[] = []
+      const result = yield* run(() =>
+        Effect.gen(function* () {
+          const latest = yield* History.readLatest(key, { consistentRead: true })
+          seals.push(!!latest.seal)
+          if (latest.seal) return ActivationHook.Continue()
+          yield* History.append(key, [event], 0, { seal: true, snapshot: { value: event.value } })
+          return ActivationHook.Continue({ writes: [append(1)] })
+        }),
+      )
+      expect(result.outcome).toBe("advanced")
+      expect(seals).toEqual([false, true])
+      expect(result.events).toHaveLength(1)
+    }),
+  )
+  it.effect("counts a simultaneous header and stream loss only as a claim conflict", () =>
+    run(
+      (a) =>
+        Effect.succeed(ActivationHook.Continue({ writes: [append(a.resumeRequested ? 1 : 0)] })),
+      {
+        prepare: (env, id) =>
+          Effect.gen(function* () {
+            yield* stale()
+            env.faults.beforeTransaction = () =>
+              Effect.sync(() => {
+                env.faults.beforeTransaction = undefined
+                const h = env.run(id)
+                h.revision = { N: String(n(h, "revision")! + 1) }
+                h.pending = { S: "explicit" }
+              })
+          }),
+      },
+    ).pipe(
+      verify((result) => {
+        expect(result.seen.map((a) => a.resumeRequested)).toEqual([false, true])
+        expect(result.events).toHaveLength(2)
+        const outcomes = result.metrics
+          .filter((m) => m.attributes?.operation === "Claim")
+          .map((m) => m.attributes?.outcome)
+        expect(outcomes).toContain("conflict")
+        expect(outcomes).not.toContain("caller-loss")
+      }),
+    ),
+  )
+  it.effect("retries a transaction conflict at a nested position", () =>
+    run(() => Effect.succeed(ActivationHook.Continue({ writes: [append()] })), {
+      prepare: (env) =>
+        Effect.sync(() => {
+          env.faults.beforeTransaction = (input) => {
+            env.faults.beforeTransaction = undefined
+            return Effect.fail(
+              classifyError("TransactWriteItems")(
+                transactionCanceled(
+                  input.TransactItems!.map((_, i) => ({
+                    Code: i === 2 ? "TransactionConflict" : "None",
+                  })),
+                ),
+              ),
+            )
+          }
+        }),
+    }).pipe(
+      verify((result) => {
+        expect(result.seen).toHaveLength(2)
+        together(result, "running")
+      }),
+    ),
+  )
+  it.effect("reconsiders a nested loss before deferring a taken unique value", () =>
+    run(
+      () =>
+        Effect.gen(function* () {
+          const version = yield* History.currentVersion(key, { consistentRead: true })
+          if (!version) yield* stale()
+          return ActivationHook.Continue({
+            writes: [Slot.create({ id: "new", slot: "taken" }), append(version)],
+          })
+        }),
+      { prepare: () => Slot.put({ id: "prior", slot: "taken" }).asEffect() },
+    ).pipe(
+      verify((result) => {
+        deferred(result, { "workflow.cause": "CallerItemsRefused" })
+        expect(result.seen).toHaveLength(2)
+        expect(result.events.map((e) => e.data.value)).toEqual(["prior"])
+      }),
+    ),
+  )
+  for (const [name, events] of [
+    ["empty", []],
+    ["invalid", [{ _tag: "Recorded", value: 42 } as unknown as Recorded]],
+    ["oversized", Array.from({ length: 100 }, () => event)],
+  ] as const) {
+    it.effect(`defers an ${name} append`, () =>
+      run(() =>
+        Effect.succeed(ActivationHook.Continue({ writes: [History.appendOp(key, events, 0)] })),
+      ).pipe(
+        verify((result) => {
+          deferred(result, { "workflow.cause": "CallerItemsRefused" })
+          expect(result.events).toHaveLength(0)
+          expect(result.seen).toHaveLength(1)
+        }),
+      ),
+    )
+  }
+  for (const which of ["bound", "unbound", "store"] as const) {
+    it.effect(
+      `refuses writes outside the declared application tables for the ${which} stream`,
+      () =>
+        run(
+          (_, env) =>
+            Effect.gen(function* () {
+              const stream =
+                which === "store"
+                  ? history(env.store.table)
+                  : which === "bound"
+                    ? yield* EventStore.bind(History)
+                    : History
+              return ActivationHook.Continue({ writes: [stream.appendOp(key, [event], 0)] })
+            }),
+          { undeclared: true },
+        ).pipe(
+          verify((result) =>
+            deferred(result, { "workflow.problem": which === "store" ? "store" : "table" }),
+          ),
+        ),
+    )
+  }
+  it.effect("keeps the append when a pending resume overrides a park", () =>
+    run(() => Effect.succeed(ActivationHook.Park({ writes: [append()] })), {
+      prepare: (env, id) =>
+        Effect.sync(() => {
+          env.run(id).pending = { S: "explicit" }
+        }),
+    }).pipe(
+      verify((result) => {
+        expect(result.seen[0]?.resumeRequested).toBe(true)
+        together(result, "running")
+      }),
+    ),
+  )
+
+  const document = () => Documents.put({ id: "doc", data: new Uint8Array([1, 2, 3]) })
+  const compressed = EventStore.makeStream({
+    table: Files,
+    streamName: "Compressed",
+    events: [Recorded],
+    streamId: { composite: ["id"] },
+    storedAs: { data: DynamoModel.Packed({ format: "json", compression: { codec: "gzip" } }) },
+  })
+  it.effect(
+    "sends the validated writes even if the hook changes its array during a service check",
+    () =>
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        const op = Archive.appendOp(key, [event], 0)
+        const writes: ActivationHook.Write[] = [
+          {
+            ...op,
+            _check: Effect.gen(function* () {
+              yield* Deferred.succeed(checking, undefined)
+              yield* Deferred.await(release)
+              yield* op._check!
+            }),
+          },
+          append(),
+        ]
+        const fiber = yield* run(() => Effect.succeed(ActivationHook.Continue({ writes })), {
+          blobs: BlobStore.memory(),
+        }).pipe(Effect.forkScoped)
+        yield* Deferred.await(checking)
+        writes.splice(1, 1, document())
+        yield* Deferred.succeed(release, undefined)
+        const result = yield* Fiber.join(fiber)
+        together(result, "running")
+        expect([...result.env.table.items.values()].some((row) => entity(row) === "Document")).toBe(
+          false,
+        )
+      }).pipe(Effect.scoped),
+  )
+
+  for (const [shards, title] of [
+    ["none", "defers an unbound item missing its shard layouts"],
+    ["driver", "defers an unbound item when only the driver has shard layouts"],
+    ["hook", "uses the hook layer's shard layouts for an unbound item"],
+    ["bound", "uses a bound item's shard layouts without requiring them on the hook layer"],
+  ] as const) {
+    it.effect(title, () =>
+      Effect.gen(function* () {
+        const device = { id: "one", tenant: "a", group: "g" }
+        const result = yield* run(
+          () =>
+            Effect.gen(function* () {
+              const devices =
+                shards === "bound"
+                  ? (yield* DynamoClient.make({
+                      entities: { Devices },
+                      tables: { DeviceTable },
+                    }).pipe(Effect.provide(layouts))).entities.Devices
+                  : Devices
+              return ActivationHook.Continue({ writes: [devices.put(device)] })
+            }),
+          { shards },
+        )
+        const rows = [...result.env.table.items.values()].filter((row) => entity(row) === "Device")
+        if (shards === "none" || shards === "driver") {
+          deferred(result, { "workflow.cause": "HookDefect", "workflow.defect": "EDD-9181" })
+          expect(rows).toHaveLength(0)
+          expect(result.requests.map((r) => r.command)).toEqual([
+            "TransactGetItems",
+            "TransactGetItems",
+            "TransactWriteItems",
+          ])
+        } else {
+          expect(result.outcome).toBe("advanced")
+          expect(rows).toHaveLength(1)
+          expect(rows[0]?.gsi1pk?.S).toBeDefined()
+        }
+      }),
+    )
+  }
+
+  for (const decision of ["Continue", "Park"] as const) {
+    it.effect(`keeps the engine's uploads in the workflow store on ${decision}`, () => {
+      const engine = BlobStore.memory()
+      const hookStore = BlobStore.memory()
+      const caller = BlobStore.memory()
+      const env = memory(options)
+      const store = DynamoWorkflow.makeStore({ shards: 1, slices: 1, external: { threshold: 0 } })
+      const hookServices = Layer.mergeAll(
+        env.layer,
+        Files.layer({ name: "files" }),
+        BlobStore.layer(hookStore),
+      )
+      const hook = ActivationHook.layer(
+        () =>
+          Effect.succeed(
+            ActivationHook[decision]({
+              writes: [document(), Archive.appendOp(key, [event], 0)],
+            }),
+          ),
+        { tables: [Files] },
+      ).pipe(Layer.provide(hookServices))
+      const backend = store
+        .layer(options)
+        .pipe(
+          Layer.provide(hook),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(DynamoClient, env.client),
+              store.table.layer({ name: "workflow" }),
+              BlobStore.layer(engine),
+            ),
+          ),
+        )
+      const live = Flow.toLayer(() => Effect.succeed("done")).pipe(Layer.provideMerge(backend))
+      return Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const id = yield* Flow.execute({ id: "stores" }, { discard: true })
+        const before = engine.inspect().calls.put
+        const outcome = yield* driver
+          .drive(env.ticket("run", id))
+          .pipe(Effect.provideService(BlobStore, caller))
+        expect(outcome).toBe("advanced")
+        expect(env.run(id).state?.S).toBe(decision === "Continue" ? "terminal" : "parked")
+        expect(engine.inspect().calls.put).toBeGreaterThan(before)
+        expect(hookStore.inspect().calls.put).toBe(2)
+        expect(caller.inspect().calls.put).toBe(0)
+      }).pipe(Effect.provide(live, { local: true }))
+    })
+  }
+
+  it.effect("uses the hook's store for unbound items and binding in the handler", () =>
+    Effect.gen(function* () {
+      const blobs = BlobStore.memory()
+      const result = yield* run(
+        () =>
+          Effect.gen(function* () {
+            const bound = yield* EventStore.bind(Archive)
+            return ActivationHook.Continue({
+              writes: [
+                Archive.appendOp(key, [event], 0),
+                document(),
+                bound.appendOp({ id: "bound" }, [event], 0),
+              ],
+            })
+          }),
+        { blobs },
+      )
+      expect(result.outcome).toBe("advanced")
+      expect(blobs.inspect().versions).toHaveLength(3)
+      expect(result.other.inspect().calls.put).toBe(0)
+    }),
+  )
+  it.effect("respects a stream and a client bound with a different store", () =>
+    Effect.gen(function* () {
+      const captured = BlobStore.memory()
+      const blobs = BlobStore.memory()
+      const result = yield* run(
+        () =>
+          Effect.gen(function* () {
+            const bound = yield* EventStore.bind(Archive).pipe(
+              Effect.provideService(BlobStore, captured),
+            )
+            const db = yield* DynamoClient.make({
+              entities: { Documents },
+              tables: { Files },
+              blobStore: captured,
+            })
+            return ActivationHook.Continue({
+              writes: [
+                bound.appendOp(key, [event], 0),
+                db.entities.Documents.put({ id: "bound", data: new Uint8Array([1]) }),
+                document(),
+              ],
+            })
+          }),
+        { blobs },
+      )
+      expect(result.outcome).toBe("advanced")
+      expect(captured.inspect().versions).toHaveLength(2)
+      expect(blobs.inspect().versions).toHaveLength(1)
+      expect(result.other.inspect().calls.put).toBe(0)
+    }),
+  )
+
+  for (const stream of [Archive, compressed]) {
+    for (const bind of [false, true]) {
+      it.effect(
+        `defers a missing ${stream === Archive ? "store" : "compressor"} on ${bind ? "binding" : "first use"} despite the driver's services`,
+        () =>
+          run(() =>
+            Effect.gen(function* () {
+              const target = bind
+                ? stream === Archive
+                  ? yield* EventStore.bind(Archive)
+                  : yield* EventStore.bind(compressed)
+                : stream
+              return ActivationHook.Continue({ writes: [target.appendOp(key, [event], 0)] })
+            }),
+          ).pipe(
+            verify((result) => {
+              deferred(result, {
+                "workflow.cause": "HookDefect",
+                "workflow.defect": stream === Archive ? "EDD-9115" : "EDD-9078",
+              })
+              expect(result.other.inspect().calls.put).toBe(0)
+              expect(result.requests.map((r) => r.command)).toEqual([
+                "TransactGetItems",
+                "TransactGetItems",
+                "TransactWriteItems",
+              ])
+            }),
+          ),
+      )
+    }
+  }
+  it.effect("fails acquisition before any request when the hook layer binds without a store", () =>
+    Effect.gen(function* () {
+      const env = memory(options)
+      const hook = Layer.unwrap(
+        Effect.gen(function* () {
+          const archive = yield* EventStore.bind(Archive)
+          return ActivationHook.layer(
+            () =>
+              Effect.succeed(
+                ActivationHook.Continue({ writes: [archive.appendOp(key, [event], 0)] }),
+              ),
+            { tables: [Files] },
+          )
+        }),
+      ).pipe(Layer.provide(Layer.merge(env.layer, Files.layer({ name: "files" }))))
+      const exit = yield* WorkflowDriver.pipe(
+        Effect.provide(
+          env.store.layer(options).pipe(Layer.provide(hook), Layer.provide(env.layer)),
+        ),
+        Effect.exit,
+      )
+      if (exit._tag === "Success") expect.fail("missing store")
+      expect(Cause.pretty(exit.cause)).toContain("EDD-9115")
+      expect(env.table.requests).toHaveLength(0)
+    }),
+  )
+  it.effect("defers a missing store for a document without borrowing the driver's services", () =>
+    run(() =>
+      Effect.gen(function* () {
+        const layouts = yield* Effect.serviceOption(ShardLayouts.ShardLayouts)
+        if (Option.isSome(layouts)) return yield* Effect.die("unexpected layouts")
+        return ActivationHook.Continue({ writes: [document()] })
+      }),
+    ).pipe(
+      verify((result) => {
+        deferred(result, { "workflow.cause": "CallerItemsRefused" })
+        expect(result.other.inspect().calls.put).toBe(0)
+      }),
+    ),
+  )
+  it.effect("keeps a throttled upload retryable", () =>
+    run(() => Effect.succeed(ActivationHook.Continue({ writes: [document()] })), {
+      blobs: BlobStore.memory({ failures: () => ({ _tag: "Fail", reason: "Throttled" }) }),
+    }).pipe(
+      verify((result) =>
+        expect(result.outcome).toMatchObject({ _tag: "WorkflowStorageError", retryable: true }),
+      ),
+    ),
+  )
+  for (const kind of ["entity", "stream"]) {
+    it.effect(
+      `rolls back ${kind === "entity" ? "an entity" : "a stream"} upload stopped by the claim budget`,
+      () =>
+        Effect.gen(function* () {
+          const blobs = BlobStore.memory()
+          const result = yield* run(
+            () =>
+              Effect.succeed(
+                ActivationHook.Continue({
+                  writes: [kind === "entity" ? document() : Archive.appendOp(key, [event], 0)],
+                }),
+              ),
+            {
+              blobs,
+              remainingMillis: () => (blobs.inspect().calls.put ? 0 : 60000),
+            },
+          )
+          expect(result.outcome).toMatchObject({ _tag: "WorkflowDeadline" })
+          expect(result.requests.some((r) => r.command === "GetItem")).toBe(kind === "entity")
+          expect(result.requests.some((r) => r.command === "TransactWriteItems")).toBe(false)
+          expect(blobs.inspect().calls.put).toBe(1)
+          expect(blobs.inspect().versions).toHaveLength(0)
+          expect(result.unsettled).toEqual([])
+        }),
+    )
+  }
+  it.effect("keeps and reports an upload when the claim's reply is lost", () =>
+    Effect.gen(function* () {
+      const blobs = BlobStore.memory()
+      const result = yield* run(
+        () => Effect.succeed(ActivationHook.Continue({ writes: [document()] })),
+        {
+          blobs,
+          prepare: (env) =>
+            Effect.sync(() => {
+              env.faults.afterWrite = () => true
+            }),
+        },
+      )
+      expect(result.outcome).toBe("advanced")
+      expect(blobs.inspect().versions).toHaveLength(1)
+      expect(result.unsettled).toMatchObject([{ reason: "inDoubt" }])
+    }),
+  )
+  it.effect("logs only the failure kind and a leading defect code", () =>
+    Effect.gen(function* () {
+      const error = new Error("[EDD-9115] private message")
+      for (const [effect, reason] of [
+        [Effect.fail(error), { "workflow.cause": "HookFailure" }],
+        [Effect.interrupt, { "workflow.cause": "HookInterrupted" }],
+        [Effect.never, { "workflow.cause": "HookTimeout" }],
+        [
+          Effect.die({
+            get message() {
+              throw error
+            },
+          }),
+          { "workflow.cause": "HookDefect" },
+        ],
+        [Effect.die(error), { "workflow.cause": "HookDefect", "workflow.defect": "EDD-9115" }],
+        [Effect.die(new Error("private message [EDD-9115]")), { "workflow.cause": "HookDefect" }],
+        [
+          Effect.succeed(ActivationHook.Park({ reason: "private message".repeat(100) })),
+          { "workflow.problem": "reason" },
+        ],
+      ] as const) {
+        const result = yield* run(() => effect)
+        deferred(result, reason)
+        expect(JSON.stringify(result.logs)).not.toContain("private message")
+      }
+    }),
+  )
 })

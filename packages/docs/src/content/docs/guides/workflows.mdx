@@ -3,7 +3,7 @@ title: Workflows
 description: Run durable Effect workflows on DynamoDB with scheduled recovery and optional event-driven delivery.
 ---
 
-Install `@effect-dynamodb/workflow` with the matching release of `effect-dynamodb` and Effect 4.2. The package provides the backend for Effect's `Workflow`, `Activity`, `DurableDeferred`, `DurableClock`, and `DurableQueue` APIs. Import `DynamoWorkflow`, `WorkflowDriver`, and `Lambda` from `@effect-dynamodb/workflow` in your application.
+Install `@effect-dynamodb/workflow` with the matching release of `effect-dynamodb` and Effect 4.2. The package provides the backend for Effect's `Workflow`, `Activity`, `DurableDeferred`, `DurableClock`, and `DurableQueue` APIs. Import `DynamoWorkflow`, `WorkflowDriver`, `ActivationHook` and `Lambda` from `@effect-dynamodb/workflow` in your application.
 
 ## Provision and configure
 
@@ -242,6 +242,14 @@ The adapters accept AWS-managed event structures and cap each batch at 10,000 re
 
 Use a dedicated workflow table and bucket. Apply each IAM policy statement set to the role described below. The ARNs are examples for account `123456789012`, region `us-east-1`, table `workflows`, and the `workflow/` object prefix. Replace them with your exact resources. Assign the public callback endpoint an application identity that can invoke only the trusted callback service.
 
+**Application writes.** Grant the role that sends a [fenced transaction](#fencing-your-own-writes) `dynamodb:ConditionCheckItem` on the workflow table, even when a different role runs the driver.
+
+For an activation hook, grant the workflow role the permissions it needs on application tables.
+
+- Grant `dynamodb:GetItem` and `dynamodb:Query` for reads, including reads needed to plan a write. Include the ARNs of any indexes the hook queries.
+- Grant `dynamodb:PutItem`, `dynamodb:UpdateItem`, `dynamodb:DeleteItem` and `dynamodb:ConditionCheckItem` as the hook's transaction items require.
+- If items offload data, grant the required S3 permissions on the bucket used by the hook layer's own `BlobStore` and KMS permissions on its encryption key if it uses one.
+
 **Workflow workers and sweepers.** Grant these table item operations and queries. DynamoDB authorizes transactional requests through their component item actions. [DynamoDB transaction IAM](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)
 
 ```json
@@ -399,7 +407,9 @@ export const stallGuard = ActivationHook.layer((activation) =>
 )
 ```
 
-Items may write the application's own tables. Declare every table they write in `ActivationHook.layer(…, { tables })` and provide those tables' layers to the hook's layer. A missing table layer fails the hook's layer with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when it is built; the compiler can't catch it. This hook keeps an audit row for each activation that died or yielded idle, a timed yield whose journal marker didn't move, and parks every `Import` execution while an operator hold row exists. Its check on the hold row commits the claim or the park only while the hold is as the hook read it, so a hold placed or lifted in between cancels the transaction and the hook runs again. Every claim then carries a check on that one row, so claims of different executions sent at the same moment may cancel each other with a transaction conflict on it. Each such loss runs the hook again, and a claim whose remaining time can't pay for another try defers by `retryMs`, so on a busy workflow keep holds on rows that fewer claims share.
+Items may write the application's own tables. Declare every table they write in `ActivationHook.layer(…, { tables })` and provide those tables' layers to the hook's layer. A missing table layer fails the hook's layer with `WorkflowConfigError` (`EDD-9187`, setting `activation.tables`) when it is built; the compiler can't catch it. The `tables` list names table definitions. A bound stream writes to the physical table it was bound to, even if the hook layer supplies a different name for that definition.
+
+This hook keeps an audit row for each activation that died or yielded idle, a timed yield whose journal marker didn't move, and parks every `Import` execution while an operator hold row exists. Its check on the hold row commits the claim or the park only while the hold is as the hook read it, so a hold placed or lifted in between cancels the transaction and the hook runs again. Every claim then carries a check on that one row, so claims of different executions sent at the same moment may cancel each other with a transaction conflict on it. Each such loss runs the hook again, and a claim whose remaining time can't pay for another try defers by `retryMs`, so on a busy workflow keep holds on rows that fewer claims share.
 
 ```typescript region="activation-tables" example="guide-workflow.ts"
 class Hold extends Schema.Class<Hold>("Hold")({
@@ -428,9 +438,17 @@ const Displacements = Entity.make({
     sk: { field: "sk", composite: ["epoch"] },
   },
 })
+const Reports = Entity.make({
+  entityType: "Report",
+  model: Schema.Struct({ executionId: Schema.String, rows: Schema.Number }),
+  primaryKey: {
+    pk: { field: "pk", composite: ["executionId"] },
+    sk: { field: "sk", composite: [] },
+  },
+})
 const AppTable = Table.make({
   schema: DynamoSchema.make({ name: "imports", version: 1 }),
-  entities: { Holds, Displacements },
+  entities: { Holds, Displacements, Reports },
 })
 ```
 
@@ -507,6 +525,71 @@ const guardedBackend = (tableName: string, appTableName: string, database = clie
 - Size `timeoutMs` and `minBodyMs` to the invocation. When the invocation's remaining time cuts a hook short, nothing is sent and the ticket stays due, so on Lambda invocations shorter than `timeoutMs + minBodyMs + handoffReserveMs` a hanging hook runs again at every invocation instead of being deferred.
 - Keep a hook's synchronous work well under `timeoutMs`. A synchronous hook holds the event loop, so its timeout can't fire until it returns. Its late decision is refused and the ticket deferred, but one that runs on into `handoffReserveMs` leaves no time to send the deferral, so the ticket stays due and the hook runs again at the next invocation.
 
+### Appending to a stream with the claim
+
+Import `EventStore` and `Transaction` from `effect-dynamodb`. Return `stream.appendOp(...)` in the `writes` of `Continue` or `Park`. Calling `stream.append` inside the hook could commit the events even if another worker won the claim.
+
+This hook records the first claim and each owner death. When `stalls.deaths` reaches five, it parks the execution and seals the stream in the same transaction. An explicit resume can override a park, so the hook checks `resumeRequested` before sealing. Resuming later won't reopen a sealed stream. Use a seal only when the stream is finished for good.
+
+```typescript region="hook-append" example="guide-workflow.ts"
+class RunStarted extends Schema.TaggedClass<RunStarted>()("RunStarted", {}) {}
+class FileImported extends Schema.TaggedClass<FileImported>()("FileImported", { key: Schema.String }) {}
+class ActivationLost extends Schema.TaggedClass<ActivationLost>()("ActivationLost", { epoch: Schema.Number }) {}
+class RunClosed extends Schema.TaggedClass<RunClosed>()("RunClosed", { reason: Schema.String }) {}
+
+const ImportRuns = EventStore.makeStream({
+  table: AppTable,
+  streamName: "ImportRun",
+  events: [RunStarted, FileImported, ActivationLost, RunClosed],
+  streamId: { composite: ["executionId"] },
+})
+
+const recordLosses = Layer.unwrap(
+  Effect.gen(function* () {
+    const runs = yield* EventStore.bind(ImportRuns)
+    return ActivationHook.layer(
+      (activation) =>
+        Effect.gen(function* () {
+          const prior = activation.predecessor
+          if (Option.isSome(prior) && prior.value.disposition !== "ownerDeath")
+            return ActivationHook.Continue()
+
+          const id = { executionId: activation.executionId }
+          const { version, seal } = yield* runs.readLatest(id, { consistentRead: true })
+          const reason = "too many lost activations"
+          // A pending resume keeps the writes but overrides a park. Leave the stream open then.
+          const close = activation.stalls.deaths >= 5 && !activation.resumeRequested
+          if (seal !== undefined)
+            return close ? ActivationHook.Park({ reason }) : ActivationHook.Continue()
+
+          const event = Option.isNone(prior)
+            ? new RunStarted()
+            : new ActivationLost({ epoch: prior.value.epoch })
+          if (!close)
+            return ActivationHook.Continue({ writes: [runs.appendOp(id, [event], version)] })
+          return ActivationHook.Park({
+            reason,
+            writes: [runs.appendOp(id, [event, new RunClosed({ reason })], version, { seal: true })],
+          })
+        }),
+      { tables: [AppTable] },
+    )
+  }),
+)
+```
+
+After this hook parks and seals the stream, the run is over. If you resume it, the body calls `recordFile` on the sealed stream and the execution fails with `StreamSealed`. End it with `engine.interruptUnsafe(Publish, executionId)` to skip replay and compensation.
+
+Provide `recordLosses` in place of `guardedActivation` above. Declare the stream's table even for a bound stream. The workflow client sends the whole transaction.
+
+The hook handler and unbound items use the `BlobStore`, `Compression` and `ShardLayouts` services you supply when building the hook layer. A bound client or stream keeps the services it was bound with. The engine uses the services supplied to the workflow store.
+
+Bind the stream while building the layer so a missing `BlobStore` (`EDD-9115`) or compressor (`EDD-9078`) stops startup. If you bind inside the handler or return an unbound append, the driver discovers the missing service on use and defers the ticket with `HookDefect`. An unbound entity item that needs `ShardLayouts` also defers with `HookDefect` if the hook layer lacks the required layouts. The warning includes `workflow.defect` set to `EDD-9181`.
+
+An offloaded entity put without a store defers with `CallerItemsRefused`. If you supplied a store but its bucket doesn't exist or denies access, the upload fails. Then `drive` returns a retryable `WorkflowStorageError` and the ticket stays due.
+
+Every time the hook wants to append, read the version with `consistentRead: true`. If another writer appends or seals the stream between that read and the claim, neither the claim nor the hook's events commit. The driver calls the hook again with a new owner. Use `readLatest` to see the seal. `currentVersion` alone misses the seal, so the hook can keep trying a write that will never succeed. If a writer also maintains a separate record of the stream's state, update it in the same `writes`.
+
 ### What commits exactly once
 
 Each displaced activation is reported in exactly one committed claim or park, and the items returned with it commit exactly once. The hook itself is called **at least once** per committed claim. A driver that crashes after the hook and before the send, or loses a race to another driver, has called it for a claim that never commits, and duplicate hints make such races routine. Keep the hook free of side effects other than its returned items, which have no atomicity with anything else it writes.
@@ -514,8 +597,11 @@ Each displaced activation is reported in exactly one committed claim or park, an
 - Key each item so a second commit can't double count, such as by the predecessor's epoch, and create it only if absent.
 - A hook that reads its own state must read consistently, condition its items on what it read, and let a failed read fail the hook. A versioned or unique item's own check guards only the library's planner read, not the hook's. Catching every error would also turn a throttled read into "no row".
 - A hook that reads pays for those reads on every losing driver of a duplicate hint too. The engine's `stalls` counts let the common policy read nothing.
-- Items must be in the workflow table's account and region, since a DynamoDB transaction can't span either. They share the transaction's limits with the engine's two or three items, so 97 items, after unique constraints and retained versions expand them, is the practical ceiling.
-- An item on a workflow store entity or on a table the hook didn't declare, a decision of the wrong shape, or a park reason longer than 1,024 UTF-8 bytes is refused (`EDD-9193`) before anything is sent.
+- A returned append commits once with the winning claim or park. Supply at least one event. You can include metadata, timestamps, an inline snapshot and a seal. `appendOp` takes no `idempotency`, `additionalItems` or `headProof`. Put other items beside it in `writes`.
+- Use tables in the workflow table's account and region. A claim uses two of DynamoDB's 100 transaction items and a park uses three. Allow at most 97 application items if the hook can park. Count unique constraints and retained versions, one item per event, one version check when `expectedVersion > 0` and one item for an inline snapshot. A seal adds no item.
+- Uploads use the claim's remaining time. If the budget stops the claim before the send, the engine rolls back the uploads. If the reply is lost, an uploaded object may already be referenced. The engine keeps it and reports it as `inDoubt` to `Offload.layerObserver`. Let `BlobGc` collect unreferenced objects.
+- Keep all hook items, including stream appends, on declared application tables. The driver refuses writes to the workflow table or an undeclared table, malformed decisions and park reasons over 1,024 UTF-8 bytes (`EDD-9193`).
+- If the workflow header or ticket changed, the driver treats the cancellation as a lost claim even if the stream version also changed. It reads the execution again before deciding whether to retry.
 
 A hook that fails, dies, outlives `timeoutMs` or is refused doesn't claim; a synchronous hook that answers after `timeoutMs` has outlived it too. Neither does one whose items DynamoDB refuses, such as an invalid expression or a missing table, or whose conditions keep failing, whether through every retry or until the claim's remaining time could no longer pay for another try and the deferral. The engine moves the ticket `retryMs` into the future instead (`EDD-9194` for failures), and `drive` returns `yielded`. During that delay, signals, resumes and cooperative cancellation wait as well. `interruptUnsafe` still settles the execution, since settlement doesn't run the hook.
 
@@ -536,6 +622,106 @@ Finish deploying this release to every process that uses the table, workers and 
 The journal marker counts the journal entries each activation saw commit. After an owner death it can lag by up to `renewMs`, and an entry interrupted at a handoff after DynamoDB applied it isn't counted, so it errs towards "no progress".
 
 The hook's call runs in a `Workflow.ActivationHook` span under `Workflow.Activate`, with its decision and item count as attributes. The `effect_dynamodb.workflow.events` counter reports `Activate/hook-continue`, `hook-park`, `hook-failed`, `hook-refused`, `hook-deferred` and `park-overridden`, and `Activate/predecessor-<disposition>` for each predecessor. Alert on `hook-failed` and `hook-refused`. With consumed-capacity reporting, the hook's own reads are charged to a `Workflow.ActivationHook` operation nested in `Workflow.Claim`, its items to the claim, and a deferral to `Workflow.ActivationDefer`.
+
+The deferral warning includes `workflow.code` and a reason. For `EDD-9193`, `workflow.problem` identifies the invalid part (`decision`, `write`, `table`, `store` or `reason`). For `EDD-9194`, look at `workflow.cause`.
+
+| Cause | What to check |
+| --- | --- |
+| `HookFailure`, `HookDefect`, `HookInterrupted`, `HookTimeout` | Check the handler, its services and its time budget. If a defect message starts with a library code, `workflow.defect` holds the code. The warning omits the handler's error text. |
+| `CallerItemsRefused` | Check the items, their tables, storage configuration and the expanded transaction size. |
+| `CallerConditionsLost` | The conditions kept losing. The driver tries up to seven times, fewer if it needs the remaining time to defer. Check for a stale version or a sealed stream. |
+
+**Upgrading from 1.51.0.** `ActivationHook.Write` now includes `EventStore.StreamAppendOp`. If you also pass an array to public `Transaction.transactWrite`, type that array as `ReadonlyArray<Transaction.TransactWriteOp | Transaction.TransactWriteUpdateOp>` and keep stream appends out of it. The handler and hook items no longer inherit storage services from whoever calls the driver. Move any `BlobStore`, `Compression` and `ShardLayouts` layers they relied on to the hook layer.
+
+## Fencing your own writes
+
+A process can pause, lose its lease and wake up after another worker has taken over. It can then overwrite its successor's work. To prevent that, run `DynamoWorkflow.activationFence` and include the check it returns in the same DynamoDB transaction as the write. Once the successor claims the execution, DynamoDB refuses the old worker's fenced transaction.
+
+**The fence doesn't make a write happen once.** It can't protect anything outside DynamoDB. Reading `DynamoWorkflow.currentActivation` alone protects nothing.
+
+You don't need a fence for the engine's journal writes or for items returned by an activation hook. You can also leave it out when a late write is harmless, for example when every attempt writes the same immutable result under the same key. You can use a fence without configuring a hook.
+
+### Saving a report from an activity
+
+Import `TransactionCancelled` from `effect-dynamodb`. Build the fence just before sending the transaction. Put it first so you know which condition failed. A lease renewal or another transaction on the same execution can cause a brief `TransactionConflict`. Retry inside the activity, with backoff and a fresh fence each time. Otherwise the engine can record the conflict as the activity's failure. Group related writes in one transaction where possible. Many concurrent fenced writes can delay renewals.
+
+```typescript region="fenced-activity" example="guide-workflow.ts"
+const retryConflict = Effect.retry({
+  while: (error: unknown) =>
+    error instanceof TransactionCancelled &&
+    error.reasons.some((reason) => reason.code === "TransactionConflict"),
+  schedule: Schedule.exponential("20 millis").pipe(Schedule.jittered),
+  times: 4,
+})
+
+const saveReport = (executionId: string, rows: number) =>
+  Activity.make({
+    name: "save-report",
+    execute: Effect.gen(function* () {
+      const fence = yield* DynamoWorkflow.activationFence
+      yield* Transaction.transactWrite([fence, Reports.put({ executionId, rows })])
+    }).pipe(retryConflict, Effect.orDie),
+  })
+```
+
+Make the write idempotent. The process can die after the report commits and before the engine records the activity result. The next activation runs the activity again. Here the execution ID identifies the same report and the input fixes its row count. For several steps, include the step in the key. Use a stable idempotency key with an external service too.
+
+### Appending from the body
+
+For a stream append, put the fence first in `additionalItems`. For `EventStore.commandHandler`, use the function form so each attempt builds a fresh fence. The handler's `retry` option covers only `VersionConflict`. Use the activity's `retryConflict` helper around the whole command so a brief conflict with a lease renewal doesn't fail the execution permanently.
+
+This workflow publishes one file per execution. If a replay finds the file already recorded, the command returns no events. It sends no write and skips the fence, so its answer says nothing about ownership.
+
+```typescript region="fenced-command" example="guide-workflow.ts"
+type ImportEvent = RunStarted | FileImported | ActivationLost | RunClosed
+const importRun: EventStore.Decider<boolean, { key: string }, ImportEvent> = {
+  initialState: false,
+  decide: ({ key }, recorded) => Effect.succeed(recorded ? [] : [new FileImported({ key })]),
+  evolve: (recorded, event) => recorded || event._tag === "FileImported",
+}
+const handle = EventStore.commandHandler(importRun, ImportRuns, { retry: 3 })
+
+const recordFile = (executionId: string, key: string) =>
+  handle({ executionId }, { key }, {
+    additionalItems: () => Effect.map(DynamoWorkflow.activationFence, (fence) => [fence]),
+  }).pipe(retryConflict)
+
+const Publish = Workflow.make("Publish", {
+  payload: { key: Schema.String, rows: Schema.Number },
+  idempotencyKey: ({ key }) => key,
+})
+
+const publishHandler = Publish.toLayer(({ key, rows }) =>
+  Effect.gen(function* () {
+    const { executionId } = Option.getOrThrow(yield* DynamoWorkflow.currentActivation)
+    yield* saveReport(executionId, rows)
+    yield* recordFile(executionId, key).pipe(Effect.orDie)
+  }),
+)
+```
+
+Provide the application client and table to the workflow registration. The engine supplies its own table to the body. Both tables must be in the same account and region, reachable through the same endpoint. The application client needs [permission to check the workflow table](#runtime-and-deployment-permissions).
+
+Send the transaction in the body's runtime. A separate runtime lacks the workflow table service and the send fails with a defect. If a repository method can't require `WorkflowInstance`, build the fence in the body and pass the check to the method. Neither `Batch.write` nor aggregate writes accept it.
+
+### Recognizing a failed fence
+
+| Where you put the fence | How to recognize a refusal |
+| --- | --- |
+| First in `Transaction.transactWrite` | `TransactionCancelled` with `reasons[0].code === "ConditionalCheckFailed"`. Positions count expanded items. |
+| First in `additionalItems` on an append or command | `AdditionalItemConditionFailed` with `indices.includes(0)`. Indices count your additional items. |
+
+A taken unique value, version conflict or sealed stream can take precedence in the error. Either way, nothing commits. Let a failed ownership check stop the write. Never retry without the fence. A `TransactionConflict` is different. Retry it with a fresh fence as in the activity and command above.
+
+### What the check covers
+
+The fence adds one condition check and no separate request. Without a fence or a hook append, the requests stay the same. Include it only once per transaction. DynamoDB checks that the execution is running under this owner and epoch, and that the stored lease ends after the time you **built** the fence plus `skewMs`. A renewal can extend that lease. A fence built before expiry can still pass after expiry if nobody has taken over. A handoff, park, completed execution or new owner makes it fail.
+
+Only writes that carry the check are protected. The check doesn't test for cancellation, so compensation can still write. An activity the body abandoned can also write while its activation still owns the execution.
+
+For logs or an audit row, `DynamoWorkflow.currentActivation` returns an `Option` of `DynamoWorkflow.CurrentActivation`. Each read gives you a fresh object with `workflowName`, `executionId`, the pinned handler `revision`, `owner` and `epoch`. These match the hook call whose claim committed. A stale body still sees its old identity. Activities, forked fibers, finalizers and compensation inherit the body's activation. A cleanup claim gets its own epoch.
+
+The accessor returns `None` outside a DynamoDB activation, including in hooks, queue consumers and workflows on Effect's in-memory engine. The fence requires `WorkflowInstance` and dies with `EDD-9195` if it runs without a DynamoDB activation.
 
 ## Durable queues
 
@@ -722,7 +908,7 @@ Detect problems with durable state and metrics. Instrument business decisions ex
 
 ## Run locally
 
-Start DynamoDB Local, build the core package, and run the example from the workspace root. The CLI creates its own table and deletes it when finished. Importing the handler module leaves provisioning to the deployment.
+Start DynamoDB Local, build the core package, and run the example from the workspace root. The CLI creates a workflow table and an application table, runs the operator hold and report examples, then deletes both tables. Importing the handler module leaves provisioning to the deployment.
 
 ```sh
 pnpm --filter effect-dynamodb build

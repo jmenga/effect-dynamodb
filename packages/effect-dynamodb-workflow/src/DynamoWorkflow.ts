@@ -1,7 +1,7 @@
-import { Context, Effect, Layer, Option } from "effect"
+import { Context, Data, Effect, Layer, Option } from "effect"
 import { PersistedQueue } from "effect/persistence"
 import { WorkflowEngine } from "effect/workflow"
-import { BlobStore, type DynamoClient, type TableConfig } from "effect-dynamodb"
+import { BlobStore, type DynamoClient, type TableConfig, type Transaction } from "effect-dynamodb"
 import * as ActivationHook from "./ActivationHook.js"
 import { type DriverError, WorkflowConfigError } from "./Errors.js"
 import { definitions } from "./internal/Definitions.js"
@@ -10,6 +10,7 @@ import { driver } from "./internal/Driver.js"
 import { makeEngine } from "./internal/Engine.js"
 import { execution } from "./internal/Execution.js"
 import { type HookInternals, internalsOf } from "./internal/HookInternals.js"
+import { currentActivation as currentRun } from "./internal/Live.js"
 import {
   type ActivationOptions,
   configError,
@@ -43,6 +44,55 @@ export type {
 } from "./internal/Protocol.js"
 export { queueConsumer } from "./internal/QueueConsumer.js"
 export { forRevision } from "./internal/Registration.js"
+
+/** The identity of one activation. It remains available after ownership is lost. */
+export type CurrentActivation = {
+  readonly workflowName: string
+  readonly executionId: string
+  /** Handler revision pinned on the execution, as in ActivationHook.Activation. */
+  readonly revision: string
+  readonly owner: string
+  readonly epoch: number
+}
+
+/**
+ * The activation running this body, its activities, forked fibers, finalizers
+ * and compensation. Returns None outside a DynamoDB activation, including in
+ * activation hooks and queue consumers.
+ */
+export const currentActivation: Effect.Effect<Option.Option<CurrentActivation>> = Effect.map(
+  currentRun,
+  (run) =>
+    run === undefined
+      ? Option.none()
+      : Option.some({
+          workflowName: run.owner.key.workflowName,
+          executionId: run.owner.key.executionId,
+          revision: run.revision,
+          owner: run.owner.owner,
+          epoch: run.owner.epoch,
+        }),
+)
+
+class MissingActivation extends Data.TaggedError("MissingActivation") {
+  readonly code = "EDD-9195"
+  override get message() {
+    return "[EDD-9195] DynamoWorkflow.activationFence requires a running DynamoDB activation."
+  }
+}
+
+/**
+ * A condition check that this activation still owns the execution. Build it
+ * just before sending the transaction and again for each retry. The lease
+ * margin is sampled when this effect runs. Dies with EDD-9195 on other engines.
+ */
+export const activationFence: Effect.Effect<
+  Transaction.ConditionCheckOp,
+  never,
+  WorkflowEngine.WorkflowInstance
+> = Effect.flatMap(currentRun, (run) =>
+  run === undefined ? Effect.die(new MissingActivation()) : run.fence,
+)
 
 type StoreLayer<R> = Layer.Layer<
   | WorkflowEngine.WorkflowEngine

@@ -1,11 +1,12 @@
 import { it } from "@effect/vitest"
-import { Context, Deferred, Effect, Fiber, Layer, Option, Schema } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer, Metric, Option, Schema } from "effect"
 import { Activity, DurableDeferred, Workflow } from "effect/workflow"
 import { DynamoClient, DynamoSchema, Entity, Table } from "effect-dynamodb"
 import { expect } from "vitest"
 import { ActivationHook, DynamoWorkflow, type Options, WorkflowDriver } from "../src/index.js"
 import { describeConnected, fixture } from "./helpers/Connected.js"
-import { clientLayer, type Item, route, timings } from "./helpers/ConnectedClient.js"
+import { clientLayer, type Item, puts, route, timings } from "./helpers/ConnectedClient.js"
+import { history, Recorded } from "./helpers/HookStreams.js"
 
 const AppSchema = DynamoSchema.make({ name: "hookapp", version: 1 })
 
@@ -87,6 +88,140 @@ const hooked = (
   })
 
 describeConnected("The activation hook on DynamoDB Local", () => {
+  const History = history(AppTable)
+  const key = { id: "hook" }
+  const consistent = { consistentRead: true }
+  for (const park of [false, true]) {
+    it.live(
+      `commits events, inline snapshot and seal with the ${park ? "park" : "claim"} just like append`,
+      () =>
+        Effect.gen(function* () {
+          const events = [new Recorded({ value: "first" }), new Recorded({ value: "last" })]
+          const options = { seal: true, snapshot: { value: "last" } }
+          const env = yield* hooked(() =>
+            Effect.succeed(
+              (park ? ActivationHook.Park : ActivationHook.Continue)({
+                writes: [History.appendOp(key, events, 0, options)],
+              }),
+            ),
+          )
+          const live = Hooked.toLayer(() => Effect.succeed("done")).pipe(
+            Layer.provideMerge(env.backend()),
+          )
+          yield* Effect.gen(function* () {
+            const id = yield* Hooked.execute({ id: "seal" }, { discard: true })
+            expect(yield* (yield* WorkflowDriver).drive(yield* env.run(Hooked._tag, id))).toBe(
+              "advanced",
+            )
+            const state = park ? "parked" : "running"
+            const claim = env.faults.commits.find((input) =>
+              puts(input, "Execution").some((row) => row.state?.S === state),
+            )
+            expect(
+              claim?.TransactItems?.filter(({ Put }) => Put && Put.TableName !== env.name),
+            ).toHaveLength(3)
+            expect((yield* env.header(id)).state?.S).toBe(park ? "parked" : "terminal")
+          }).pipe(Effect.provide(live, { local: true }))
+          const reference = { id: "reference" }
+          yield* env.app(History.append(reference, events, 0, options))
+          const read = (stream: typeof key) =>
+            env.app(
+              Effect.gen(function* () {
+                const rows = yield* History.read(stream, consistent)
+                const version = yield* History.currentVersion(stream, consistent)
+                const latest = yield* History.readLatest(stream, consistent)
+                const snapshot = Option.getOrThrow(latest.snapshot)
+                return {
+                  events: rows.map(({ version, data, sealed }) => ({ version, data, sealed })),
+                  version,
+                  snapshot: { version: snapshot.asOfVersion, state: snapshot.state },
+                  head: latest.version,
+                  tail: latest.events,
+                  seal: latest.seal?.data,
+                }
+              }),
+            )
+          const actual = yield* read(key)
+          expect(actual).toEqual(yield* read(reference))
+          expect(actual).toMatchObject({
+            version: 2,
+            head: 2,
+            tail: [],
+            snapshot: { version: 2, state: options.snapshot },
+            seal: events[1],
+          })
+        }).pipe(Effect.scoped),
+    )
+  }
+
+  for (const moveHeader of [false, true]) {
+    it.live(
+      moveHeader
+        ? "attributes simultaneous header and stream failures to the claim"
+        : "rereads a concurrent append before committing the second decision",
+      () =>
+        Effect.gen(function* () {
+          const calls: ActivationHook.Activation[] = []
+          const env = yield* hooked((a) =>
+            Effect.gen(function* () {
+              calls.push(a)
+              const version = yield* History.currentVersion(key, consistent)
+              return ActivationHook.Continue({
+                writes: [History.appendOp(key, [new Recorded({ value: a.owner })], version)],
+              })
+            }),
+          )
+          const live = Hooked.toLayer(() => Effect.succeed("done")).pipe(
+            Layer.provideMerge(env.backend()),
+          )
+          yield* Effect.gen(function* () {
+            const id = yield* Hooked.execute({ id: "race" }, { discard: true })
+            env.faults.hook = (phase, input) =>
+              Effect.gen(function* () {
+                const h = puts(input, "Execution")[0]
+                if (phase !== "before" || h?.state?.S !== "running") return
+                env.faults.hook = undefined
+                yield* env
+                  .app(History.append(key, [new Recorded({ value: "other" })], 0))
+                  .pipe(Effect.orDie)
+                if (moveHeader)
+                  yield* env.raw.updateItem({
+                    TableName: env.name,
+                    Key: { pk: h.pk!, sk: h.sk! },
+                    UpdateExpression: "ADD #revision :one",
+                    ExpressionAttributeNames: { "#revision": "revision" },
+                    ExpressionAttributeValues: { ":one": { N: "1" } },
+                  })
+              })
+            expect(yield* (yield* WorkflowDriver).drive(yield* env.run(Hooked._tag, id))).toBe(
+              "advanced",
+            )
+            expect(calls).toHaveLength(2)
+            expect(
+              (yield* env.app(History.read(key, consistent))).map((e) => e.data.value),
+            ).toEqual(["other", calls[1]!.owner])
+            expect(env.faults.failures).toMatchObject([
+              {
+                CancellationReasons: [
+                  { Code: moveHeader ? "ConditionalCheckFailed" : "None" },
+                  { Code: "None" },
+                  { Code: "ConditionalCheckFailed" },
+                ],
+              },
+            ])
+            const outcomes = (yield* Metric.snapshot)
+              .filter((m) => m.attributes?.operation === "Claim")
+              .map((m) => m.attributes?.outcome)
+            expect(outcomes).toContain(moveHeader ? "conflict" : "caller-loss")
+            if (moveHeader) expect(outcomes).not.toContain("caller-loss")
+          }).pipe(
+            Effect.provide(live, { local: true }),
+            Effect.provideService(Metric.MetricRegistry, new Map()),
+          )
+        }).pipe(Effect.scoped),
+    )
+  }
+
   it.live("commits the hook's items with the claim, once per committed activation", () =>
     Effect.gen(function* () {
       const env = yield* hooked((a) =>

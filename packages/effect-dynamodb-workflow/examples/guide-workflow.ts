@@ -8,7 +8,7 @@ import { Cause, Clock, Config, ConfigProvider, Console, Data, Effect, Exit, Laye
 import { FetchHttpClient } from "effect/http"
 import { OtlpSerialization, OtlpTracer } from "effect/observability"
 import { Activity, DurableClock, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
-import { DynamoClient, DynamoSchema, Entity, Expression, Table, Transaction } from "effect-dynamodb"
+import { DynamoClient, DynamoSchema, Entity, EventStore, Expression, Table, Transaction, TransactionCancelled } from "effect-dynamodb"
 import {
   ActivationHook,
   type Deadline,
@@ -321,9 +321,17 @@ const Displacements = Entity.make({
     sk: { field: "sk", composite: ["epoch"] },
   },
 })
+const Reports = Entity.make({
+  entityType: "Report",
+  model: Schema.Struct({ executionId: Schema.String, rows: Schema.Number }),
+  primaryKey: {
+    pk: { field: "pk", composite: ["executionId"] },
+    sk: { field: "sk", composite: [] },
+  },
+})
 const AppTable = Table.make({
   schema: DynamoSchema.make({ name: "imports", version: 1 }),
-  entities: { Holds, Displacements },
+  entities: { Holds, Displacements, Reports },
 })
 // #endregion
 
@@ -392,7 +400,114 @@ const guardedBackend = (tableName: string, appTableName: string, database = clie
   )
 // #endregion
 
+// #region hook-append
+class RunStarted extends Schema.TaggedClass<RunStarted>()("RunStarted", {}) {}
+class FileImported extends Schema.TaggedClass<FileImported>()("FileImported", { key: Schema.String }) {}
+class ActivationLost extends Schema.TaggedClass<ActivationLost>()("ActivationLost", { epoch: Schema.Number }) {}
+class RunClosed extends Schema.TaggedClass<RunClosed>()("RunClosed", { reason: Schema.String }) {}
+
+const ImportRuns = EventStore.makeStream({
+  table: AppTable,
+  streamName: "ImportRun",
+  events: [RunStarted, FileImported, ActivationLost, RunClosed],
+  streamId: { composite: ["executionId"] },
+})
+
+const recordLosses = Layer.unwrap(
+  Effect.gen(function* () {
+    const runs = yield* EventStore.bind(ImportRuns)
+    return ActivationHook.layer(
+      (activation) =>
+        Effect.gen(function* () {
+          const prior = activation.predecessor
+          if (Option.isSome(prior) && prior.value.disposition !== "ownerDeath")
+            return ActivationHook.Continue()
+
+          const id = { executionId: activation.executionId }
+          const { version, seal } = yield* runs.readLatest(id, { consistentRead: true })
+          const reason = "too many lost activations"
+          // A pending resume keeps the writes but overrides a park. Leave the stream open then.
+          const close = activation.stalls.deaths >= 5 && !activation.resumeRequested
+          if (seal !== undefined)
+            return close ? ActivationHook.Park({ reason }) : ActivationHook.Continue()
+
+          const event = Option.isNone(prior)
+            ? new RunStarted()
+            : new ActivationLost({ epoch: prior.value.epoch })
+          if (!close)
+            return ActivationHook.Continue({ writes: [runs.appendOp(id, [event], version)] })
+          return ActivationHook.Park({
+            reason,
+            writes: [runs.appendOp(id, [event, new RunClosed({ reason })], version, { seal: true })],
+          })
+        }),
+      { tables: [AppTable] },
+    )
+  }),
+)
+// #endregion
+
+// #region fenced-activity
+const retryConflict = Effect.retry({
+  while: (error: unknown) =>
+    error instanceof TransactionCancelled &&
+    error.reasons.some((reason) => reason.code === "TransactionConflict"),
+  schedule: Schedule.exponential("20 millis").pipe(Schedule.jittered),
+  times: 4,
+})
+
+const saveReport = (executionId: string, rows: number) =>
+  Activity.make({
+    name: "save-report",
+    execute: Effect.gen(function* () {
+      const fence = yield* DynamoWorkflow.activationFence
+      yield* Transaction.transactWrite([fence, Reports.put({ executionId, rows })])
+    }).pipe(retryConflict, Effect.orDie),
+  })
+// #endregion
+
+// #region fenced-command
+type ImportEvent = RunStarted | FileImported | ActivationLost | RunClosed
+const importRun: EventStore.Decider<boolean, { key: string }, ImportEvent> = {
+  initialState: false,
+  decide: ({ key }, recorded) => Effect.succeed(recorded ? [] : [new FileImported({ key })]),
+  evolve: (recorded, event) => recorded || event._tag === "FileImported",
+}
+const handle = EventStore.commandHandler(importRun, ImportRuns, { retry: 3 })
+
+const recordFile = (executionId: string, key: string) =>
+  handle({ executionId }, { key }, {
+    additionalItems: () => Effect.map(DynamoWorkflow.activationFence, (fence) => [fence]),
+  }).pipe(retryConflict)
+
+const Publish = Workflow.make("Publish", {
+  payload: { key: Schema.String, rows: Schema.Number },
+  idempotencyKey: ({ key }) => key,
+})
+
+const publishHandler = Publish.toLayer(({ key, rows }) =>
+  Effect.gen(function* () {
+    const { executionId } = Option.getOrThrow(yield* DynamoWorkflow.currentActivation)
+    yield* saveReport(executionId, rows)
+    yield* recordFile(executionId, key).pipe(Effect.orDie)
+  }),
+)
+// #endregion
+
+const publication = (tableName: string, appTableName: string, database = client) => {
+  const app = Layer.merge(database, AppTable.layer({ name: appTableName }))
+  const engine = store.layer({
+    routes: { Publish: { current: "1", supported: ["1"] } },
+    activation: {},
+  }).pipe(
+    Layer.provide(recordLosses.pipe(Layer.provide(app))),
+    Layer.provide(Layer.merge(database, store.table.layer({ name: tableName }))),
+  )
+  return publishHandler.pipe(Layer.provideMerge(Layer.merge(engine, app)))
+}
+
 class ExampleTimeout extends Data.TaggedError("ExampleTimeout") {}
+class ExamplePublicationFailed extends Data.TaggedError("ExamplePublicationFailed") {}
 class ExampleHoldIgnored extends Data.TaggedError("ExampleHoldIgnored") {}
 
 const provision = Effect.fnUntraced(function* (tableName: string, appTableName: string) {
@@ -421,9 +536,8 @@ async function walkthrough() {
   const local = Layer.merge(handlers, DynamoWorkflow.queueConsumer(Index, indexFile)).pipe(
     Layer.provideMerge(guardedBackend(tableName, appTableName, database)),
   )
-  const application = ManagedRuntime.make(
-    Layer.merge(database, AppTable.layer({ name: appTableName })),
-  )
+  const app = Layer.merge(database, AppTable.layer({ name: appTableName }))
+  const application = ManagedRuntime.make(app)
   type Services = Layer.Success<typeof local>
   const withRuntime = <A, E>(effect: Effect.Effect<A, E, Services>) => {
     const worker = ManagedRuntime.make(local)
@@ -476,6 +590,25 @@ async function walkthrough() {
         if (pass === 19) throw new ExampleTimeout()
         await Effect.runPromise(Effect.sleep("150 millis"))
       }
+      // Use the stream hook in place of the operator hold for this workflow.
+      await Effect.runPromise(Effect.gen(function* () {
+        const driver = yield* WorkflowDriver
+        const executionId = yield* Publish.execute({ key: "report.csv", rows: 42 }, { discard: true })
+        for (let pass = 0; pass < 20; pass++) {
+          yield* driver.sweep()
+          const result = yield* Publish.poll(executionId)
+          if (Option.isSome(result) && result.value._tag === "Complete") {
+            yield* result.value.exit
+            const report = yield* Reports.get({ executionId }).pipe(Entity.consistentRead()).asEffect()
+            const events = yield* ImportRuns.read({ executionId }, { consistentRead: true })
+            if (report.rows !== 42 || events.map((e) => e.data._tag).join() !== "RunStarted,FileImported")
+              return yield* new ExamplePublicationFailed()
+            return
+          }
+          yield* Effect.sleep("150 millis")
+        }
+        return yield* new ExampleTimeout()
+      }).pipe(Effect.provide(publication(tableName, appTableName, database))))
     } finally {
       await Effect.runPromise(db.deleteTable({ TableName: tableName }))
       await Effect.runPromise(db.deleteTable({ TableName: appTableName }))
@@ -489,4 +622,4 @@ async function walkthrough() {
 if (argv[1] && pathToFileURL(argv[1]).href === import.meta.url) await walkthrough()
 
 // Run runWorker at the process entry point and let a process supervisor restart it on failure.
-export { AppTable, guardedActivation, Holds, runWorker }
+export { AppTable, guardedActivation, Holds, ImportRuns, publication, Publish, recordLosses, Reports, runWorker }

@@ -7,7 +7,7 @@ import { DynamoWorkflow } from "../src/index.js"
 import { workId } from "../src/internal/Protocol.js"
 import { describeConnected, fixture, until } from "./helpers/Connected.js"
 import { clientLayer, type Item, layout, timings } from "./helpers/ConnectedClient.js"
-import { AppTable, accountId, appDb, type HookCall } from "./helpers/HookApp.js"
+import { AppTable, accountId, appDb, History, type HookCall } from "./helpers/HookApp.js"
 import { worker } from "./helpers/Processes.js"
 import { Callback, Job, routes } from "./helpers/WorkerWorkflows.js"
 
@@ -53,7 +53,12 @@ const setup = () =>
         Effect.sync(() => Date.now()),
         (now) => now > Number(header.leaseUntil?.N) + timings.skewMs,
       )
-    return { ...env, appRows, account, hooked, start, expire }
+    const events = (id: string) =>
+      History.read({ id }, { consistentRead: true }).pipe(
+        Effect.map((rows) => rows.map((row) => row.data.value)),
+        Effect.provide(app),
+      )
+    return { ...env, appRows, account, hooked, start, expire, events }
   })
 
 const hooks = (process: Process) =>
@@ -61,6 +66,92 @@ const hooks = (process: Process) =>
 const handled = (process: Process) => process.events.filter(({ name }) => name === "handler")
 
 describeConnected("The activation hook across OS processes", () => {
+  it.live("fences a stopped body's append after another process records its loss", () =>
+    Effect.gen(function* () {
+      const env = yield* setup()
+      const id = yield* env.start("stopped", "plain")
+      const a = yield* env.hooked({
+        action: "drive",
+        hook: "append",
+        hint: yield* env.run(Job._tag, id),
+        sink: true,
+        frozenTime: Date.now(),
+      })
+      yield* a.wait("hold")
+      const first = hooks(a)[0]!
+      expect(first.epoch).toBe(1)
+      const header = yield* env.header(id)
+      expect(header.owner?.S).toBe(first.owner)
+      yield* env.expire(header)
+      const b = yield* env.hooked({
+        action: "drive",
+        hook: "append",
+        hint: yield* env.run(Job._tag, id),
+        sink: true,
+      })
+      yield* b.wait("hold")
+      const second = hooks(b)[0]!
+      expect(second).toMatchObject({
+        epoch: 2,
+        predecessor: { disposition: "ownerDeath", epoch: 1, owner: first.owner },
+      })
+      const claims = [`claim:${first.owner}`, `ownerDeath:${first.owner}`]
+      expect(yield* env.events(id)).toEqual(claims)
+      yield* a.release("hold")
+      expect((yield* a.wait("fenced")).value).toEqual({
+        epoch: 1,
+        owner: first.owner,
+        result: "AdditionalItemConditionFailed",
+      })
+      yield* b.release("hold")
+      expect((yield* b.wait("fenced")).value).toEqual({
+        epoch: 2,
+        owner: second.owner,
+        result: "committed",
+      })
+      expect((yield* b.wait("done")).value).toBe("advanced")
+      expect(yield* env.events(id)).toEqual([...claims, `body:${second.owner}`])
+    }).pipe(Effect.scoped),
+  )
+
+  it.live("keeps a claim append once when its process dies before receiving the reply", () =>
+    Effect.gen(function* () {
+      const env = yield* setup()
+      const id = yield* env.start("lost-reply", "plain")
+      const a = yield* env.hooked({
+        action: "drive",
+        hint: yield* env.run(Job._tag, id),
+        hook: "append",
+        barrier: { at: "after", transition: "claim" },
+      })
+      expect((yield* a.wait("barrier")).value).toBe(3)
+      expect(yield* a.kill).toBe("SIGKILL")
+      const owner = hooks(a)[0]!.owner
+      const header = yield* env.header(id)
+      expect(header.owner?.S).toBe(owner)
+      expect(yield* env.events(id)).toEqual([`claim:${owner}`])
+      yield* env.expire(header)
+      const b = yield* env.hooked({
+        action: "drive",
+        hint: yield* env.run(Job._tag, id),
+        hook: "append",
+      })
+      expect((yield* b.wait("done")).value).toBe("advanced")
+      expect(hooks(b)).toMatchObject([
+        {
+          reason: "takeover",
+          epoch: 2,
+          predecessor: { owner, epoch: 1, disposition: "ownerDeath" },
+        },
+      ])
+      expect(yield* env.events(id)).toEqual([
+        `claim:${owner}`,
+        `ownerDeath:${owner}`,
+        `body:${hooks(b)[0]!.owner}`,
+      ])
+    }).pipe(Effect.scoped),
+  )
+
   it.live(
     "accounts for each dead owner exactly once, through a claimer killed before its send and one killed after its claim",
     () =>
