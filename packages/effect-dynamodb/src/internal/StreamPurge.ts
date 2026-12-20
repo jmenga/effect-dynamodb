@@ -611,12 +611,14 @@ export const purgeStream = (
       const { store, ctx } = yield* storeFor(
         s.member.event === undefined && s.member.snapshot !== undefined,
       )
-      // A concurrent upload may land during a long read. Judge its age
-      // at the START of that read. Every type in the partition protects refs.
-      const now = yield* Clock.currentTimeMillis
-      const referenced = yield* read.referenced
-      prefixes.add((s.member.prefix ?? store.prefix) + segment())
+      // Without list, the pieces already freed the named versions (D8, D15).
+      // Only a listing needs the partition's remaining references.
       if (store.list !== undefined) {
+        // A concurrent upload may land during a long read. Judge its age
+        // at the START of that read. Every type in the partition protects refs.
+        const now = yield* Clock.currentTimeMillis
+        const referenced = yield* read.referenced
+        prefixes.add((s.member.prefix ?? store.prefix) + segment())
         const result = yield* Gc.purgeVersions({ store, ctx, named, prefixes, referenced, now })
         versions.listed = result.listed
         versions.deleted += result.deleted

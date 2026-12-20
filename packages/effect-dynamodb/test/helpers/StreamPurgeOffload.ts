@@ -352,7 +352,12 @@ export const offloadSuite = (
             return store.delete(refs)
           },
         }
-        const report = yield* Files.purge(id).pipe(Effect.provideService(BlobStore, withoutList))
+        let scanned = 0
+        const report = yield* withGate(Files.purge(id), (op, input, send) => {
+          if (op === "query" && input.FilterExpression === undefined) scanned++
+          return send
+        }).pipe(Effect.provideService(BlobStore, withoutList))
+        expect(scanned).toBe(0)
         expect(report).toMatchObject({
           ...empty,
           rows: expectedRows,

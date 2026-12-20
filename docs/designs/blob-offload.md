@@ -1353,7 +1353,7 @@ reused, under two conditions that make it safe:
 | `versioned: { retain: true }` | snapshots copy pointers (no upload); a snapshot holds the version it captured |
 | `softDelete` | the tombstone copies pointers; `restore` writes them back; nothing uploads |
 | `Entity.purge` | after its DynamoDB deletes all succeed, re-reads the family and deletes the unreferenced own versions the purged rows named or that are provably not in flight; younger unnamed ones are left for the sweep (§11.6) |
-| `stream.purge` | after seeing the fence, deletes own versions before their rows, then lists the family for unreferenced versions past the in-flight age (§11.6) |
+| `stream.purge` | after seeing the fence, deletes own versions before their rows. With `list`, also checks the family for unreferenced versions past the in-flight age (§11.6) |
 | `timeSeries` | one object per append, shared by current and event item (§6.8) |
 | `put` over an existing item | re-routes every offloaded field under the current config and uploads all of them. The docs point "change one field" at `update().set()` |
 
@@ -2158,12 +2158,13 @@ before the purge reads `NotFound` for the purged versions (§11.8).
 **EventStore streams.** [`stream.purge`](stream-purge.md) retires one stream id using
 the existing seal marker. It deletes each piece's own versions after seeing the fence
 again and before the guarded row deletes. If interrupted it can read their pointers
-again, including on a store without `list`. The finishing call takes the time before
-one consistent, paged reference read of the whole partition. There is no live row to
-bracket. It lists the current family and previous prefixes named by deleted rows,
-applies the age rule above, and reports foreign refs without deleting them. Young
-unnamed uploads can remain for the sweep. A partial stream purge can leave unreadable
-rows. Resume until `complete`.
+again, including on a store without `list`. With `list`, the finishing call takes the
+time before one consistent, paged reference read of the whole partition. There is no
+live row to bracket. It lists the current family and previous prefixes named by deleted
+rows and applies the age rule above. Without `list`, the purge skips the reference read
+and frees only named versions. Either way, it reports foreign refs without deleting
+them. Young unnamed uploads can remain for the sweep. A partial stream purge can leave
+unreadable rows. Resume until `complete`.
 
 ### 11.7 Lifecycle rules
 

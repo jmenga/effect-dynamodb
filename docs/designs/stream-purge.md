@@ -104,7 +104,7 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
 | D6 | The order rows are deleted in | **in** | Fence; then events `L + 1 … H − 1` in ascending order, piece by piece; then command sentinels; then the oldest event, the head and the snapshot in one closing transaction, guarded as read, which also checks `H + 1` is absent (§4.3). | Head down; oldest first, ends included; descending middle. | Ascending keeps one invariant all the way: every event left unmarked has its successor. No cooperative writer can then land. The ends go last because they carry the fence, and one transaction makes the stream disappear at once. |
 | D7 | Pieces by `TransactWriteItems` | **in** | One transaction per piece: at most 99 deletes (contiguous ascending events, or sentinels) and one `ConditionCheck` that the oldest event still holds the mark the call saw (§4.4). | `BatchWriteItem`, 25 deletes a request, unprocessed items retried (`Entity.purge`'s, `Entity.ts:17978–18044`). | A batch's deletes land in no set order, and an unprocessed item can stay while its successor is gone, through the backoff and, when retries run out, until the next call. In that hole a writer at an unmarked event with no successor passes its contiguity check and lands as many events as the hole is wide, with its `additionalItems`, a sentinel and an unconditional inline snapshot replacing the fenced one: an `expectedVersion` taken from a lagging read model is enough, no stream load needed. One transaction per piece keeps §4.3's invariant at every moment, and its check binds the piece to the fence, so a stale or parallel call can't delete rows of a stream that replaced it. Cost: a transactional delete costs twice the write units of a plain one, on a rare operation, in a quarter of the requests; a `TransactionConflict` with a writer touching the oldest event is a lost race (D23). |
 | D8 | Objects before rows | **in** | For each piece: the own versions its rows name are deleted (`BlobStore.delete`), after the fence is seen again (D27), then the piece's transaction. The closing transaction's three rows likewise. Nothing is deleted from the store before the fence commits. | Rows first, objects once every row is gone (`Entity.purge`'s order). | One row names each stream object: an event's object key is its own row's (`BlobKeys.ts`, object hash over the row's sort key), and so is the snapshot's. A version deleted early is therefore one no other row can need. A re-run reads the row again and deletes the version again (`delete` of an absent ref succeeds). Rows first, interrupted, leaves the objects named by nothing: a store without `list` never finds them, and one with `list` keeps any less than the in-flight age old. The cost is that a retired row can name a deleted version until the purge finishes (D26, L5). |
-| D9 | The store step | **changed from issue** | In each call that reaches the end (its closing committed, the stream had no event and its strays were cleared, or the fence was found gone): `now` taken first; one consistent read of the whole partition, paged to the end, for the refs `R` any row holds; list the stream's family prefix and each leading prefix a row this call deleted named; delete each listed version not in `R` that a row this call deleted named or that is older than the in-flight age at `now`; then the final consistent read of the stream's rows (§4.5). No live-row bracket. | The issue's confirm-read bracket (a `GetItem` of the live row before and after). | A stream has no live row to bracket: after the closing transaction there is none, and the stream sweep already reads a stream's partition unbracketed (`BlobGc.ts:1297`), since events are immutable and a snapshot write uploads afresh, so no row can come to hold an existing version. Taking `now` before the reference read keeps a row written during a long read from losing its upload. The final read does the bracket's other job: a row that appears meanwhile is seen. |
+| D9 | The store step | **changed from issue** | A call reaches the end when its closing committed, it cleared the strays of a stream with no event, or it found the fence gone. On a store with `list`, take `now` first, then make one consistent read of the whole partition, paged to the end, for the refs `R` any row holds. List the stream's family prefix and each leading prefix a row this call deleted named. Delete each listed version outside `R` that a row this call deleted named or that is older than the in-flight age at `now`. With or without `list`, finish with the final consistent read of the stream's rows (§4.5). No live-row bracket. | The issue's confirm-read bracket (a `GetItem` of the live row before and after). | A stream has no live row to bracket: after the closing transaction there is none, and the stream sweep already reads a stream's partition unbracketed (`BlobGc.ts:1297`), since events are immutable and a snapshot write uploads afresh, so no row can come to hold an existing version. Taking `now` before the reference read keeps a row written during a long read from losing its upload. The final read does the bracket's other job: a row that appears meanwhile is seen. |
 | D10 | What the stream's rows are | **in** | What its reads select: rows of the stream's partition with one of its three types (`<stream>.event`, `<stream>.snapshot`, `<stream>.command`), in their sort-key ranges. A stream index's attributes are on its event items and go with them. | Every row of the partition. | Delete by stream id, never by partition (the issue): another member's rows can share a partition key text, and their rows are theirs. |
 | D11 | An own-row check | **out** | None: purge deletes what reads select, as every operation addresses what the current key text composes. | rekey's `streamKeys` readings: refuse a row none of whose readings composes the partition key (the first draft's `[EDD-9197]`); an exact comparison of the stored `streamId` text. | No operation checks whose row it finds (CLAUDE.md "Nothing is promised until `rekey` finishes"): on a table switched to `escapeKeys: true` and not rekeyed, `read` returns another id's rows from the partition and `append` conflicts with them, and purge deletes the same rows (L8). `streamKeys` composes under the 1.36, 1.37 and escaped schemas, machinery that belongs to `rekey` alone, and it answers `"ambiguous"` where readings disagree. An offloading stream can't meet such rows: offloading requires escaped text, and `rekey` refuses to move a pointer row. The guide says to run `rekey` to completion first. |
 | D12 | Projections, read models, tombstones, outbox items, head-proof records, `loadState` records | **out** | Not touched. The guides give the order: append a closing (erasure) event with `seal: true`, mapped to the projection's `removal`; wait until every consumer of the table's change feed has acknowledged its checkpoint past the stream's last record (not only until projection rows show the head) and command redeliveries have stopped; delete or reset any head-proof record; then purge. | Purge drives the projections' `removal`. | Purge doesn't know which projections read a stream: they're separate definitions, often on other tables or services. Projections take `INSERT` records only (`EventProjection.ts`), so a purge's `MODIFY` and `REMOVE` records don't reach them. A record delivered again after its event is purged fails, even one already applied, since an eager projection decodes before it checks what was applied (L6). |
@@ -347,7 +347,7 @@ stream's.
 
 ### 4.5 The store step
 
-Run by every call that reaches step 9:
+On a store with `list`, every call that reaches step 9 runs these steps.
 
 1. `now` is taken.
 2. One `Query` of the whole partition, every type, paged to the end: `R` is every pointer any
@@ -359,8 +359,8 @@ Run by every call that reaches step 9:
    modified before `now` minus the in-flight age (`GcSupport.purgeVersions`, which returns what it
    listed, deleted and kept as young). A younger unnamed one is `retainedYoung`.
 
-On a store without `list`, steps 3 and 4 delete nothing more: the named versions went with their
-pieces (D8, D15). Then the final read (§4.4 step 10) runs on every stream.
+On a store without `list`, skip steps 1 to 4. There is nothing to read or list because the
+named versions went with their pieces (D8, D15). The final read (§4.4 step 10) runs on every stream.
 
 Why the age rule is enough here: a row written after step 2 began is a new append or snapshot,
 and it names a version uploaded for it, at most `maxUploadAge` before the row, so younger than the
@@ -569,7 +569,8 @@ Shaped like `test/Entity.purge.offload.test.ts`:
 5. **Objects of rows outside the fence survive:** a non-cooperative append landing during the purge
    keeps its version until its own row is purged; a re-created stream's versions are all in the
    store and readable after the paused call of 6.1.14 and the re-creation of 6.1.13.
-6. **A store without `list`:** only the named versions are deleted; an old stray is left.
+6. **A store without `list`** deletes only the named versions, leaves an old stray and sends
+   no unfiltered query for partition references.
 7. **A restored table:** rows naming the source table's keys; own versions deleted, foreign refs
    listed in `report.foreign` and still in the store.
 8. **A stream that stopped offloading** (definition without `external`, rows with pointers):
@@ -753,11 +754,11 @@ fence from a cooperative writer, and no version a row outside the fence names is
   (`__edd_sealed__` and a `BOOL`, 15 bytes) of the 400 KB item limit can't take the fence: the
   purge fails with a diagnosed `ValidationError` naming it, before deleting anything. Such an item
   is at the limit an append can write; delete that stream's rows yourself.
-- **L16. The store step isn't bounded by `maxRows`.** The finishing call reads the whole partition
-  and lists the family into memory (`GcSupport.listAll`): its time and memory grow with the rows
-  left in the partition and the family's versions, normally few, since each piece deleted its own.
-  A call timed out there makes no progress on the next attempt either, so give the finishing call
-  room.
+- **L16. The store step isn't bounded by `maxRows`.** On a store with `list`, the finishing call
+  reads the whole partition and lists the family into memory (`GcSupport.listAll`). Its time and
+  memory grow with the rows left in the partition and the family's versions, normally few, since
+  each piece deleted its own. A call timed out there makes no progress on the next attempt either,
+  so give the finishing call room.
 - **L17. A paused call over a re-creation with the same mark.** The checks read the oldest event's mark,
   and a one-event fence (`true`) is the mark a stream sealed by its only event carries too. A call
   paused across another purge's close and a re-creation of the id as one sealing event can delete
@@ -883,3 +884,9 @@ unlikely in practice, the case became a named limit instead.
 | C10. Ids sharing one key | Named limit | L8 and §7 cover delimiters and casing. |
 | C11. No-event version check | Accepted | §§3.2 and 7 spell out when the comparison is skipped. |
 | C12. Lifecycle example | Accepted | §7 calls for prose and a link only. |
+
+### Implementation review, 2026-12-20
+
+| Finding | Verdict | What changed |
+|---|---|---|
+| IR-C2. Redundant partition read on a store without `list` | Accepted | The reference read moved inside the `list` branch (D9, §4.5, L16). |

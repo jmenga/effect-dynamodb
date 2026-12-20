@@ -7976,12 +7976,13 @@ pointer remains. An offloading stream requires escaped keys and a store.
 - **Objects before rows.** After seeing the fence again, delete each piece's own
   versions before committing its row deletes. The same holds for the closing, with
   the oldest event read last. A retired row can name a missing version, so a read can
-  fail with the store error. The only recovery is to finish purging. The finishing call
-  takes the time before reading all partition references consistently, then lists the
-  family under the current prefix and any earlier ones its deleted rows named. It frees
-  unreferenced own versions named by those rows or older than the in-flight age.
-  Without `list` only named versions are found. A missing or failing store on a stream
-  that stopped offloading causes a `ValidationError` with the `BlobStoreError` as cause.
+  fail with the store error. The only recovery is to finish purging. On a store with
+  `list`, the finishing call takes the time before reading all partition references
+  consistently, then lists the family under the current prefix and any earlier ones
+  its deleted rows named. It frees unreferenced own versions named by those rows or
+  older than the in-flight age. Without `list` it frees only named versions and skips
+  the reference read. A missing or failing store on a stream that stopped offloading
+  causes a `ValidationError` with the `BlobStoreError` as cause.
 - **Outcome.** `PurgeReport` counts rows and object versions processed in this call,
   including young uploads left for a sweep. `foreign` lists other tables' refs, never
   deleted. Resume after failure or while `complete` is false. The table holds the
