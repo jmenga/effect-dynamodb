@@ -187,8 +187,10 @@ export class StreamSealed extends Data.TaggedError("StreamSealed")<{
 }> {}
 ```
 
-- It is terminal: no append to this stream can ever succeed again. `commandHandler` never
-  retries it.
+- It is terminal for this stream. `commandHandler` never retries it. A
+  [stream purge](stream-purge.md) in progress also seals the stream. After it
+  completes the id is free for a new stream. During a purge a marked, lagging
+  snapshot can give its `asOfVersion` as the seal.
 - It is exported from `packages/schema/src/index.ts` and `packages/effect-dynamodb/src/index.ts`
   alongside `VersionConflict`.
 - It joins `AppendError` and `CommandHandlerErrors` (and so every handler's error channel). An
@@ -705,6 +707,10 @@ for `readLatest`'s unverified path, internally.
 `VersionConflict`s (§8.4), so an append-time `StreamSealed` propagates. The work is making sure
 the seal is **reported** rather than looping as a `VersionConflict`.
 
+- **Skip the fold on a sealed load** (#308). When the events or `readLatest` already
+  show a seal, the handler skips `evolve`. During a purge the history can have gaps
+  that break a reducer. The load sends the same requests and the after-load state
+  check and idempotency probe keep their order.
 - **Pre-decide check.** It runs after each load, and after the verified reload in the
   unverified flow (the `load(true)` at the "stale snapshot" branch). The loaded state carries
   `sealedVersion` when one of these holds:

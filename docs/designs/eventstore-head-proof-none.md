@@ -71,12 +71,14 @@ The event puts' `attribute_not_exists(pk)` still rejects a stale
 
 ### Why it is safe for a version read from the stream
 
-The library has no API that deletes an event: there is no stream delete or
-purge, and events have no TTL. The head therefore only grows. The version of an
-event read from the stream, consistent or not, was the head at some point. It
-can be stale (the event puts reject that) but never ahead (only a gap needs the
-check). The check adds nothing for such a caller beyond the seal clause, and
-that is duty 2.
+Only a [stream purge](stream-purge.md) deletes events. While purges are excluded
+the head only grows. An event read from the stream, consistent or not, can give
+a stale version (the event puts reject it) but never one ahead of the head.
+The check adds nothing for such a caller beyond the seal clause, which is duty 2.
+
+Stop these writers and let their requests settle before purging. Never append
+with `headProof: "none"` at a version read before a purge. The purge can leave
+a gap that the event put fills or free the id entirely.
 
 Which reads give an event's version: `read`, `readFrom`, `currentVersion`, and
 `readLatest` on a stream without a snapshot config. `readLatest` with a snapshot

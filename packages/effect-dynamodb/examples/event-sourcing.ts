@@ -1698,8 +1698,8 @@ const program = Effect.gen(function* () {
   // #region head-proof-none
   // A deposit reads the ledger in the same request, so it already knows what
   // the contiguity check would prove: the version of an event read from the
-  // stream is never ahead of the head. It takes over the check's other duty,
-  // the seal: it refuses when the last event it read is the sealing one.
+  // stream cannot be ahead of the head unless a purge intervenes. Stop this
+  // writer before purging. It refuses when the last event it read is sealed.
   const depositAtHead = (id: { accountId: string; generation: string }, amount: number) =>
     Effect.gen(function* () {
       const last = (yield* ledgers.read(id, { consistentRead: true })).at(-1)
@@ -1735,6 +1735,19 @@ const program = Effect.gen(function* () {
   yield* Console.log(
     `Deposit at v${deposited.version}; stale writer: ${lostRace._tag}; sealed ledger: ${refused._tag}`,
   )
+  // #region purge-stream
+  // Writers have stopped, and every consumer is past the closing event.
+  const options = { expectedVersion: sealedAt.version, maxRows: 1 }
+  let report = yield* ledgers.purge(closing, options)
+  while (!report.complete) {
+    report = yield* ledgers.purge(closing, options)
+  }
+  // If report.recreated is true, the id is in use again. Stop here.
+  // #endregion
+  assertEq(report.recreated, false, "the closed ledger was not recreated")
+  assertEq(yield* ledgers.currentVersion(closing, { consistentRead: true }), 0, "purged ledger")
+  assertEq(yield* ledgers.currentVersion(savings, { consistentRead: true }), 3, "other ledger")
+  yield* Console.log("Purged acc-9 generation 1. The savings ledger is still at v3.")
   yield* client.deleteTable({ TableName: ledgerConfig.name })
 
   // --- Cleanup ---

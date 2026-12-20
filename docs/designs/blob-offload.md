@@ -1352,7 +1352,8 @@ reused, under two conditions that make it safe:
 |---|---|
 | `versioned: { retain: true }` | snapshots copy pointers (no upload); a snapshot holds the version it captured |
 | `softDelete` | the tombstone copies pointers; `restore` writes them back; nothing uploads |
-| `purge` | after its DynamoDB deletes all succeed, re-reads the family and deletes the unreferenced own versions the purged rows named or that are provably not in flight; younger unnamed ones are left for the sweep (§11.6) |
+| `Entity.purge` | after its DynamoDB deletes all succeed, re-reads the family and deletes the unreferenced own versions the purged rows named or that are provably not in flight; younger unnamed ones are left for the sweep (§11.6) |
+| `stream.purge` | after seeing the fence, deletes own versions before their rows, then lists the family for unreferenced versions past the in-flight age (§11.6) |
 | `timeSeries` | one object per append, shared by current and event item (§6.8) |
 | `put` over an existing item | re-routes every offloaded field under the current config and uploads all of them. The docs point "change one field" at `update().set()` |
 
@@ -1958,7 +1959,7 @@ filtered by `__edd_e__`, as purge does. Ranges with no rows cost one read unit e
    | plain entity, aggregate edge (always — §11.2), EventStore snapshot | free the candidate directly. Sound because a superseded pointer is never written back (§6.4): every pointer a library write did not upload is pinned to the row still holding it |
    | `retain`, `softDelete` or `timeSeries` entity | the **confirm-read** below; free only candidates no row of the family holds |
    | `retain` live-row `MODIFY` | no candidates by construction (the same transaction wrote a snapshot holding the old value); skipped without reading |
-   | EventStore event | none (immutable; removed only by purge) |
+   | EventStore event | none (immutable, removed only by `stream.purge`) |
 
    `BlobGc.make({ reaper: { confirm: "always" } })` confirm-reads for every entity member,
    reading all five ranges. It is for an entity whose `retain` or `softDelete` was turned off
@@ -2134,7 +2135,7 @@ resumably. A table-wide sweep (Scan joined with S3 Inventory) remains out of sco
 
 ### 11.6 Purge
 
-`purge` deletes the family's rows first, as today, now also projecting the offloaded
+`Entity.purge` deletes the family's rows first, also projecting the offloaded
 attributes so it knows the set `N` of pointers the purged rows named. Only after every
 DynamoDB delete succeeded does it touch the store:
 
@@ -2150,9 +2151,19 @@ DynamoDB delete succeeded does it touch the store:
    sweep, which deletes them only once they are old enough and still unreferenced.
 4. On a store without `list`, steps 2–3 delete the versions in `N` that are not in `R`.
 
-A partial purge (a DynamoDB delete failed) leaves the store untouched. Purge is an explicit
+A partial entity purge (a DynamoDB delete failed) leaves the store untouched. Purge is an explicit
 "delete this item's data": it does not wait for any grace, and a point-in-time restore from
 before the purge reads `NotFound` for the purged versions (§11.8).
+
+**EventStore streams.** [`stream.purge`](stream-purge.md) retires one stream id using
+the existing seal marker. It deletes each piece's own versions after seeing the fence
+again and before the guarded row deletes. If interrupted it can read their pointers
+again, including on a store without `list`. The finishing call takes the time before
+one consistent, paged reference read of the whole partition. There is no live row to
+bracket. It lists the current family and previous prefixes named by deleted rows,
+applies the age rule above, and reports foreign refs without deleting them. Young
+unnamed uploads can remain for the sweep. A partial stream purge can leave unreadable
+rows. Resume until `complete`.
 
 ### 11.7 Lifecycle rules
 
@@ -2759,9 +2770,9 @@ existence tests, nothing DynamoDB evaluates depends on their contents.
 | `s3:GetObjectVersion` | reads by `VersionId`; `HeadObject` by `VersionId` (store-wide sweep); `CopyObject` source |
 | `s3:ListBucket` | so a missing version is `404 NotFound`, not `403 AccessDenied` (F12) |
 | `s3:DeleteObject` | optional: only the fallback of the store's cleanup of an object written to an unversioned bucket, a plain `DeleteObject` after the delete by `VersionId: "null"` is refused (§12.2) |
-| `s3:DeleteObjectVersion` | rollback, reaper, sweep, purge; the cleanup of a `null` version in a suspended bucket (§12.2) |
+| `s3:DeleteObjectVersion` | rollback, reaper, sweep, entity and stream purges, cleanup of a `null` version in a suspended bucket (§12.2) |
 | `s3:GetObjectVersionTagging`, `s3:PutObjectVersionTagging` | the sweep's unreferenced-since marks (§11.4) |
-| `s3:ListBucketVersions` | sweeps (per-item and store-wide); purge on S3 (lists the family) |
+| `s3:ListBucketVersions` | sweeps (per-item and store-wide), entity and stream purges on S3 (list the family) |
 | `kms:GenerateDataKey`, `kms:Decrypt` | SSE-KMS uploads (multipart needs both) and reads |
 
 The guide gives a policy scoped to `arn:aws:s3:::<bucket>/<prefix>*` for object actions, the

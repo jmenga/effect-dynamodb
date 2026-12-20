@@ -69,6 +69,7 @@ packages/effect-dynamodb/src/
 │   ├── OffloadValues.ts / OffloadTypes.ts / OffloadChange.ts # Lazy values (OffloadedValue, BlobHandle); offload type-level state; change classification + NEW_AND_OLD_IMAGES record check
 │   ├── BlobKeys.ts / BlobMetadata.ts / StoredPointer.ts # Hashed object keys, object metadata, the pointer a stored value holds
 │   ├── BlobStoreContract.ts / BlobCalls.ts / MemoryBlobStore.ts / Multipart.ts # Store contract + validation, store calls (spans, error mapping), the in-memory store, the multipart driver
+│   ├── StreamPurge.ts  # Seal fence, guarded ascending deletes and object cleanup for one EventStore stream id
 │   ├── GcSupport.ts    # What BlobGc and purge share: member row kinds, holder scans, confirm-read bracket
 │   ├── TransactWriteOps.ts # Shared builder + ConditionCheckOp for Transaction.transactWrite, workflow transitions (Transaction.transactWriteAppends) and EventStore.append additionalItems
 │   └── ...             # AggregateCursor, AggregateEdges, etc.
