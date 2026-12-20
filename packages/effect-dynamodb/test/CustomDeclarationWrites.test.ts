@@ -382,6 +382,7 @@ describe("a new write path can't go unnoticed", () => {
     "Entity.vectorSearch": "a read",
     "Entity.versions": "a read",
     "EventStream.currentVersion": "a read",
+    "EventStream.purge": "takes a stream id and writes only the seal marker",
     "EventStream.read": "a read",
     "EventStream.readFrom": "a read",
     "EventStream.readIndex": "a read",

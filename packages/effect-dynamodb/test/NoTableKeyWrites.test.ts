@@ -664,7 +664,7 @@ describe("no write sets a table key attribute", () => {
     }).pipe(Effect.provide(Layer.merge(table.layer, MainTable.layer({ name: "t" })))) as never
   })
 
-  it.effect("a stream's puts hold its partition, moved by rekey or not", () => {
+  it.effect("stream puts keep the partition and purge sets only the seal", () => {
     const schema = DynamoSchema.make({ name: "nokey", version: 1, escapeKeys: true })
     const Owner = Entity.make({
       model: Schema.Struct({ id: Schema.String, area: Schema.String }),
@@ -709,6 +709,13 @@ describe("no write sets a table key attribute", () => {
       for (const item of moved) expect(item.pk.S).toBe(pk)
       expectNoTableKeyWrite(table.requests)
       expect(yield* Events.currentVersion({ id: "a b" })).toBe(3)
+      const start = table.requests.length
+      expect((yield* Events.purge({ id: "a b" })).complete).toBe(true)
+      const purge = table.requests.slice(start)
+      expectNoTableKeyWrite(purge)
+      const marks = updatesIn(purge)
+      expect(marks).toHaveLength(3)
+      for (const mark of marks) expect(writtenBy(mark)).toEqual(["__edd_sealed__"])
     }).pipe(Effect.provide(Layer.merge(table.layer, MainTable.layer({ name: "t" })))) as never
   })
 })

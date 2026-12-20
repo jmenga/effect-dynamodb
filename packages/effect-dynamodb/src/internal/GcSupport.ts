@@ -1,6 +1,6 @@
 /**
  * @internal Garbage collection of offloaded values (#179, design §11): what
- * the collector (`BlobGc`) and `Entity.purge` share, and what each member
+ * the collector (`BlobGc`), `Entity.purge` and `EventStream.purge` share, and what each member
  * kind tells them about its rows.
  *
  * - **Ownership** (§11.2). A version is a member's **own** only when its key's
@@ -497,24 +497,33 @@ export const purgeVersions = (args: {
   readonly prefixes: Iterable<string>
   readonly referenced: ReadonlyMap<string, BlobRef>
   readonly now: number
-}): Effect.Effect<number, BlobStoreError> =>
+}): Effect.Effect<
+  { readonly listed: number; readonly deleted: number; readonly retainedYoung: number },
+  BlobStoreError
+> =>
   Effect.gen(function* () {
     const { store, ctx, referenced } = args
     const named = new Map(args.named.map((ref) => [refKey(ref), ref]))
-    let doomed: Array<BlobRef>
+    const doomed: Array<BlobRef> = []
+    let listed = 0
+    let retainedYoung = 0
     if (store.list === undefined) {
-      doomed = [...named.entries()].filter(([k]) => !referenced.has(k)).map(([, ref]) => ref)
+      for (const [k, ref] of named) {
+        if (!referenced.has(k)) doomed.push(ref)
+      }
     } else {
       const settledBefore = args.now - Duration.toMillis(inFlightAge(store))
-      const listed = yield* listAll(store, ctx, args.prefixes)
-      doomed = listed
-        .filter((version) => {
-          const k = refKey(version.ref)
-          if (referenced.has(k)) return false
-          return named.has(k) || version.lastModified.getTime() <= settledBefore
-        })
-        .map((version) => version.ref)
+      for (const version of yield* listAll(store, ctx, args.prefixes)) {
+        listed++
+        const k = refKey(version.ref)
+        if (referenced.has(k)) continue
+        if (named.has(k) || version.lastModified.getTime() <= settledBefore) {
+          doomed.push(version.ref)
+        } else {
+          retainedYoung++
+        }
+      }
     }
     yield* deleteRefs(store, ctx, doomed)
-    return doomed.length
+    return { listed, deleted: doomed.length, retainedYoung }
   })

@@ -23,6 +23,8 @@
  *   stream's final one (`StreamSealed` for any later append), and
  *   `stream.appendOp(...)` carries one stream's append — sealing or not — in
  *   another append's transaction
+ * - `purge` (#308) retires a stream and deletes its events, snapshot,
+ *   command sentinels and own offloaded objects in resumable pieces
  * - Stream indexes (`makeStream({ indexes })`): sub-streams ordered by a key
  *   derived from each event, on an LSI or GSI, each projecting all of the
  *   event, all but its metadata, or only its keys — `readIndex`,
@@ -109,7 +111,7 @@ import {
   Schedule,
   Schema,
 } from "effect"
-import { BlobStore } from "./BlobStore.js"
+import { type BlobRef, BlobStore } from "./BlobStore.js"
 import type { DynamoClient, DynamoClientError, DynamoClientService } from "./DynamoClient.js"
 import { attributeValueEquals } from "./internal/AttributeValueEquals.js"
 import { STREAM_FAMILY_SK } from "./internal/BlobKeys.js"
@@ -155,6 +157,7 @@ import { createPathBuilder } from "./internal/PathBuilder.js"
 import * as Rekey from "./internal/Rekey.js"
 import { notReadBack, type ReadBack, readBackOf } from "./internal/RoundTrip.js"
 import * as StateUseCheck from "./internal/StateUseCheck.js"
+import { purgeStream } from "./internal/StreamPurge.js"
 import { marshalOrFail } from "./internal/TransactableOps.js"
 import {
   type AppendWriteOp,
@@ -681,6 +684,49 @@ export type StreamWriteErrors<TOffloaded, Kind extends StreamOffloadKind = Strea
   ? never
   : BlobStoreError
 
+/** Bounds and initial head check for {@link EventStream.purge}. */
+export type PurgeOptions = {
+  /**
+   * At most this many rows deleted in pieces (events between the ends, command
+   * sentinels, strays). Positive safe integer, unbounded by default. The fence,
+   * closing transaction and final store work don't count.
+   */
+  readonly maxRows?: number | undefined
+  /**
+   * Non-negative safe integer. Start only while the head is this version.
+   * A mismatch gives `VersionConflict` with nothing written. The check skips
+   * a purge already in progress and a stream with no event (an unused id or
+   * a purge already closed). It stops at the first committed table write or
+   * the first store `delete` sent by this call.
+   */
+  readonly expectedVersion?: number | undefined
+}
+
+/** Work processed by one call. Parallel or resumed calls can count the same deletes. */
+export type PurgeReport = {
+  /** Call again while false. Young unnamed versions do not prevent completion. */
+  readonly complete: boolean
+  /** The id was used again after closing. The new stream was left intact. */
+  readonly recreated: boolean
+  /** Rows deleted by this call's committed transactions. */
+  readonly rows: { readonly events: number; readonly snapshots: number; readonly commands: number }
+  /** Own versions listed, deleted (including before row deletion), and left as young. */
+  readonly versions: {
+    readonly listed: number
+    readonly deleted: number
+    readonly retainedYoung: number
+  }
+  /** Other tables' versions named by the deleted rows. Never deleted. */
+  readonly foreign: ReadonlyArray<BlobRef>
+}
+
+type PurgeError<TOffloaded> =
+  | DynamoClientError
+  | ValidationError
+  | VersionConflict
+  | TransactionCancelled
+  | StreamWriteErrors<TOffloaded>
+
 /**
  * What a stream definition offloads, from its `storedAs` and `snapshot`
  * configs (`makeStream`'s inference of `EventStream`'s `TOffloaded`).
@@ -1044,9 +1090,10 @@ export interface AppendOptionsBase<
    *      ahead version writes its events past a gap that nothing fills. The
    *      version of an event read from the stream (`read`, `readFrom`,
    *      `currentVersion`, or `readLatest` on a stream without a snapshot
-   *      config, consistent or not) always meets this: events are never
-   *      deleted, so the head only grows, and such a version can be stale but
-   *      never ahead. `readLatest` with a snapshot can return the snapshot's
+   *      config, consistent or not) meets this until a purge. Only
+   *      {@link EventStream.purge} deletes events. Stop these writers and let
+   *      requests settle before purging. Never reuse a version read before a
+   *      purge. `readLatest` with a snapshot can return the snapshot's
    *      `asOfVersion`, which is only as trustworthy as the `writeSnapshot`
    *      callers: `writeSnapshot` does not check that its version's event
    *      exists. A version from anywhere else (a cache, a client's If-Match,
@@ -2617,6 +2664,18 @@ export interface EventStream<
   >
 
   /**
+   * Delete one stream's events, snapshot, command sentinels and own offloaded
+   * versions. Stop writers and drain change-feed consumers first. Once fenced,
+   * the stream is retired and objects can go before their rows. Resume after
+   * failure and call again while `complete` is false. The id is free after closing.
+   * See the offloaded storage guide's "Purging a stream".
+   */
+  purge(
+    streamId: StreamIdInput<TStreamIdFields>,
+    options?: PurgeOptions,
+  ): Effect.Effect<PurgeReport, PurgeError<TOffloaded>, DynamoClient | TableConfig>
+
+  /**
    * Append `events` after `expectedVersion`, atomically, in one transaction —
    * see {@link AppendOptions}.
    *
@@ -3447,9 +3506,14 @@ export const makeStream = <
    * pointers on every read and needs the store on every write. `bind`
    * checks the context it captures up front instead.
    */
+  const storeRequirements = streamStoreRequirements(
+    config.streamName,
+    offloadSettings,
+    schema.escapeKeys === true,
+  )
   const storeCheck = runtimeStoreCheck(
     `EventStore (first use of stream "${config.streamName}")`,
-    streamStoreRequirements(config.streamName, offloadSettings, schema.escapeKeys === true),
+    storeRequirements,
   )
   /**
    * The first operation run with a given compressor registry checks that it
@@ -3536,6 +3600,11 @@ export const makeStream = <
   // They are key attributes of the stream's table: the library adds none of its own under their
   // names (`Table.tableKeyAttributes`, #237).
   addTableKeyAttributes(config.table.Tag, indexAttributes)
+  /** For diagnosis, only after DynamoDB rejects a write. */
+  const streamKeyAttributes = () => ({
+    partition: ["pk", ...streamIndexes.map((idx) => idx.pk)],
+    sort: ["sk", ...streamIndexes.map((idx) => idx.sk)],
+  })
 
   // Build union schema from event schemas for decoding
   const eventUnion: Schema.Top =
@@ -3572,6 +3641,7 @@ export const makeStream = <
   /** Sort key of a command's idempotency sentinel. */
   const composeCommandSk = (commandId: string): string =>
     DynamoSchema.composeKey(schema, commandKeyLabel, [commandId], keyOptions)
+  const commandSkPrefix = `${DynamoSchema.composeKey(schema, commandKeyLabel, [], keyOptions)}#`
 
   /**
    * Every event SK begins with this; nothing else in the stream partition does.
@@ -3977,14 +4047,7 @@ export const makeStream = <
         : appendLimitError(diagnosis, original, tx)
     // The stream's own key attributes and the additional items', for the
     // key-size diagnosis.
-    const keys = () =>
-      mergeKeyAttributes(
-        {
-          partition: ["pk", ...streamIndexes.map((idx) => idx.pk)],
-          sort: ["sk", ...streamIndexes.map((idx) => idx.sk)],
-        },
-        tx.additional.keys(),
-      )
+    const keys = () => mergeKeyAttributes(streamKeyAttributes(), tx.additional.keys())
     if (isSingleEventPut(tx.items, tx.eventCount)) {
       return Effect.flatMap(makeWriteToken, (token) =>
         sendAppendPut(client, tx, token, streamIdStr, keys, diagnosed),
@@ -5183,10 +5246,7 @@ export const makeStream = <
           items.map((item, i) =>
             transactItemTarget(item, parts.tableName, ["pk", "sk"], sources[i]![0], sources[i]![1]),
           ),
-        keys: () => ({
-          partition: ["pk", ...streamIndexes.map((idx) => idx.pk)],
-          sort: ["sk", ...streamIndexes.map((idx) => idx.sk)],
-        }),
+        keys: streamKeyAttributes,
         verdict: (reasons) => streamAppendVerdict(reasons, layout),
       }
       return built
@@ -6192,6 +6252,48 @@ export const makeStream = <
       }),
   }
 
+  const purge = (streamId: StreamIdInput<TStreamIdFields>, options?: PurgeOptions) =>
+    Effect.gen(function* () {
+      const operation = "EventStore.purge"
+      const keysError = OffloadWrite.unescapedKeysError(operation, storeRequirements)
+      if (keysError !== undefined)
+        return yield* new ValidationError({ entityType, operation, cause: keysError })
+      const { maxRows, expectedVersion } = options ?? {}
+      const invalid = (name: string, value: number, range: string) =>
+        new ValidationError({
+          entityType,
+          operation,
+          cause: `[EDD-9196] ${name} must be a ${range} safe integer, got ${String(value)}.`,
+        })
+      if (maxRows !== undefined && (!Number.isSafeInteger(maxRows) || maxRows < 1)) {
+        return yield* invalid("maxRows", maxRows, "positive")
+      }
+      if (
+        expectedVersion !== undefined &&
+        (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
+      ) {
+        return yield* invalid("expectedVersion", expectedVersion, "non-negative")
+      }
+      const pk = yield* gcSupport.partitionOfKey(streamId, operation)
+      const { name: table } = yield* config.table.Tag
+      return yield* purgeStream(
+        {
+          member: gcSupport,
+          table,
+          pk,
+          streamId: composeStreamIdString(streamId as Record<string, unknown>),
+          commandType: commandEntityType,
+          eventSk: composeEventSk,
+          eventSkPrefix,
+          commandSkPrefix,
+          snapshotSk,
+          sealed: SEALED_ATTRIBUTE,
+          keys: streamKeyAttributes,
+        },
+        { maxRows, expectedVersion },
+      )
+    })
+
   // Cast rationale: makeStream builds the stream object from closures that capture
   // the generic config. The Table.Tag service has a dynamically-created tag whose R
   // type parameter is opaque, causing Effect.gen to infer `unknown` for R. The cast
@@ -6872,14 +6974,11 @@ export const makeStream = <
     snapshotConfig: snapshotSettings,
     storedAs: storage,
     offload: offloadSettings,
-    _storeRequirements: streamStoreRequirements(
-      config.streamName,
-      offloadSettings,
-      schema.escapeKeys === true,
-    ),
+    _storeRequirements: storeRequirements,
     indexes: indexSettings,
     writeSnapshot: checked(named("writeSnapshot", rooted(writeSnapshot))),
     readSnapshot: checked(named("readSnapshot", readSnapshot)),
+    purge: checked(named("purge", purge)),
     append: checked(named("append", rooted(append))),
     appendOp,
     read: checked(named("read", read)),
@@ -7008,6 +7107,12 @@ export interface BoundEventStream<
     | StreamReadErrors<TOffloaded, "state", StreamReadModeOf<Opt>>,
     never
   >
+
+  /** See {@link EventStream.purge}. */
+  purge(
+    streamId: StreamIdInput<TStreamIdFields>,
+    options?: PurgeOptions,
+  ): Effect.Effect<PurgeReport, PurgeError<TOffloaded>, never>
 
   /** See {@link EventStream.append}. */
   append<const TOps extends ReadonlyArray<AppendWriteOp> = ReadonlyArray<never>>(
@@ -7297,6 +7402,7 @@ export const bind = <
       writeSnapshot: (streamId, state, asOfVersion) =>
         provide(stream.writeSnapshot(streamId, state, asOfVersion)),
       readSnapshot: (streamId, options) => provide(stream.readSnapshot(streamId, options)),
+      purge: (streamId, options) => provide(stream.purge(streamId, options)),
       append: (streamId, events, expectedVersion, options) =>
         provide(stream.append(streamId, events, expectedVersion, options)),
       // Binding already checked the captured services. The outer client sends the items.
@@ -8559,8 +8665,12 @@ const makeCommandHandlerImpl = <
             snapshotAsOfVersion = latest.snapshot.value.asOfVersion
             state = latest.snapshot.value.state
           }
-          for (const event of latest.events) {
-            state = decider.evolve(state, event.data)
+          // A retired stream may be missing entire pieces (#308). Its state
+          // will be refused, and a reducer may require every event in order.
+          if (latest.seal === undefined) {
+            for (const event of latest.events) {
+              state = decider.evolve(state, event.data)
+            }
           }
           const loaded: Loaded = {
             state,
@@ -8575,8 +8685,13 @@ const makeCommandHandlerImpl = <
           return loaded
         }
         const events = yield* stream.read(streamId, readOptions)
-        for (const event of events) {
-          state = decider.evolve(state, event.data)
+        // Any sealing event (#166), not only the newest. As above, refuse
+        // without folding through a possible gap.
+        const sealedVersion = events.find((event) => event.sealed === true)?.version
+        if (sealedVersion === undefined) {
+          for (const event of events) {
+            state = decider.evolve(state, event.data)
+          }
         }
         const loaded: Loaded = {
           state,
@@ -8584,8 +8699,7 @@ const makeCommandHandlerImpl = <
           snapshotAsOfVersion: 0,
           verified: true,
           eventsAfterSnapshot: events.length,
-          // Any sealing event (#166), not only the newest.
-          sealedVersion: events.find((event) => event.sealed === true)?.version,
+          sealedVersion,
         }
         return loaded
       })
