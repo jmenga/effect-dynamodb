@@ -9448,6 +9448,7 @@ for unrelated errors and the collision was caught only at review.
 | 9181–9182 | Per-value shard layouts: tables supplied at run time (#287) |
 | 9183–9184 | EventStore `commandHandler` `checkStateUse`: the state contract checked (#290) |
 | 9187–9192 | DynamoDB workflow engine (#295): configuration, registration, wire compatibility, expiration, identity and payload limits |
+| 9196–9197 | EventStore stream `purge`: options, rows another stream id stored in the partition (#308) |
 
 | Code | Raised in | Condition |
 |------|-----------|-----------|
@@ -9619,11 +9620,13 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9193` | Workflow activation hook decision (#302, #306) | The driver refuses an invalid decision, an unsupported write, an item on an undeclared table or the workflow store's table, or a park reason other than a string of at most 1,024 UTF-8 bytes. Table checks include bound and unbound stream appends. The warning names the `workflow.problem` (`decision`, `write`, `table`, `store` or `reason`). Nothing is claimed and the ticket is deferred by `activation.retryMs`. |
 | `EDD-9194` | Workflow activation hook failure (#302, #306) | The warning names the `workflow.cause` (`HookFailure`, `HookDefect`, `HookInterrupted`, `HookTimeout`, `CallerItemsRefused` or `CallerConditionsLost`). A missing blob store or compressor for a stream discovered during the call or on first use gives `HookDefect`. A leading library code goes in `workflow.defect`, with no error text. Binding at layer construction fails there instead. An offloaded entity put without a store gives `CallerItemsRefused`. Conditions that keep losing until retries or time run out give `CallerConditionsLost`. Nothing is claimed and the ticket is deferred by `activation.retryMs`. A timeout imposed by the invocation budget remains `WorkflowDeadline`. |
 | `EDD-9195` | `DynamoWorkflow.activationFence` (#306), a defect when the effect runs | The fence was asked for where no DynamoDB activation is running, such as a workflow body on Effect's in-memory engine. There is no header row to check, so no check is returned and nothing is sent. Look at `DynamoWorkflow.currentActivation` first in code that also runs without one. Design: `docs/designs/workflow-activation-fence.md`. |
+| `EDD-9196` | `EventStore.ts` (`purge`; #308, `docs/designs/stream-purge.md` §3.2), a `ValidationError` before anything is read or sent | `stream.purge(streamId, options)` given an option it can't run under: a `maxRows` that isn't a positive safe integer, or an `expectedVersion` that isn't a non-negative safe integer. The message names the option and the value given. A typed caller can't pass a non-number; zero, fractions, negatives and untyped callers are why it is checked. |
+| `EDD-9197` | `EventStore.ts` (`purge`; #308, `docs/designs/stream-purge.md` §4.6), a `ValidationError` | A row the purge reads in the stream's partition (an event, the snapshot or a command sentinel) holds a stored `streamId` none of whose readings composes this partition key under the current key text: a row another stream id stored there under another key text (another `escapeKeys` setting, or 1.37.0 / 1.38.0), awaiting `rekey`. Met on the stream's head, oldest event or snapshot, it is refused before the fence, with nothing written; met on a later row, the call stops before it deletes that row's piece, and what earlier pieces deleted were the stream's own. The message names the row's key and stored id and says to run `rekey` first. |
 
 `EDD-9076` and `EDD-9077` also cover `DynamoModel.External` binary fields from #179 (the same
 condition — an attribute DynamoDB sees as one opaque value — raised by the same walker).
 
-Next free code: `9196` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
+Next free code: `9198` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
 
 ## 16. Consumed Capacity
 
