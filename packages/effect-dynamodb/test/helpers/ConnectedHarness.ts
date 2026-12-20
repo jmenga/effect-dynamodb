@@ -30,7 +30,7 @@ export const dynamoAvailable = async (): Promise<boolean> => {
   }
 }
 
-const ClientLayer = DynamoClient.layer({
+export const ClientLayer = DynamoClient.layer({
   region: "us-east-1",
   endpoint: ENDPOINT,
   credentials: { accessKeyId: "local", secretAccessKey: "local" },
