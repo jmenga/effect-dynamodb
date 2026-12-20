@@ -1,0 +1,1411 @@
+[
+  {
+    "command": "PutItem",
+    "input": {
+      "TableName": "quiet",
+      "Item": {
+        "pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#plain.event_1#0000000001"
+        },
+        "__edd_e__": {
+          "S": "plain.event"
+        },
+        "streamId": {
+          "S": "x #1"
+        },
+        "version": {
+          "N": "1"
+        },
+        "eventType": {
+          "S": "Added"
+        },
+        "data": {
+          "M": {
+            "_tag": {
+              "S": "Added"
+            },
+            "n": {
+              "N": "2"
+            }
+          }
+        },
+        "timestamp": {
+          "S": "2026-01-01T00:00:00.000Z"
+        },
+        "lsi1sk": {
+          "S": "2"
+        },
+        "__edd_wt__": {
+          "S": "<write-token>"
+        }
+      },
+      "ConditionExpression": "attribute_not_exists(pk)",
+      "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "ConditionCheck": {
+            "TableName": "quiet",
+            "Key": {
+              "pk": {
+                "S": "$quiet#v1#plain#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#plain.event_1#0000000001"
+              }
+            },
+            "ConditionExpression": "attribute_exists(#pk) AND attribute_not_exists(#sealed)",
+            "ExpressionAttributeNames": {
+              "#pk": "pk",
+              "#sealed": "__edd_sealed__"
+            },
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#plain#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#plain.event_1#0000000002"
+              },
+              "__edd_e__": {
+                "S": "plain.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "2"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "lsi1sk": {
+                "S": "2"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#plain#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#plain.event_1#0000000003"
+              },
+              "__edd_e__": {
+                "S": "plain.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "3"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "lsi1sk": {
+                "S": "2"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "PutItem",
+    "input": {
+      "TableName": "quiet",
+      "Item": {
+        "pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#plain.event_1#0000000004"
+        },
+        "__edd_e__": {
+          "S": "plain.event"
+        },
+        "streamId": {
+          "S": "x #1"
+        },
+        "version": {
+          "N": "4"
+        },
+        "eventType": {
+          "S": "Added"
+        },
+        "data": {
+          "M": {
+            "_tag": {
+              "S": "Added"
+            },
+            "n": {
+              "N": "2"
+            }
+          }
+        },
+        "timestamp": {
+          "S": "2026-01-01T00:00:00.000Z"
+        },
+        "lsi1sk": {
+          "S": "2"
+        },
+        "__edd_wt__": {
+          "S": "<write-token>"
+        }
+      },
+      "ConditionExpression": "attribute_not_exists(pk)",
+      "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#plain#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#plain.event_1#0000000005"
+              },
+              "__edd_e__": {
+                "S": "plain.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "5"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "lsi1sk": {
+                "S": "2"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "id": {
+                "S": "x #1"
+              },
+              "at": {
+                "N": "5"
+              },
+              "__edd_e__": {
+                "S": "Head"
+              },
+              "pk": {
+                "S": "$quiet#v1#head#id_x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#head"
+              }
+            },
+            "ConditionExpression": "(attribute_not_exists(#e0)) AND (attribute_not_exists(#e1))",
+            "ExpressionAttributeNames": {
+              "#e0": "pk",
+              "#e1": "sk"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+      "FilterExpression": "#eddE IN (:et0)",
+      "ExpressionAttributeNames": {
+        "#eddE": "__edd_e__",
+        "#pk": "pk",
+        "#sk": "sk"
+      },
+      "ExpressionAttributeValues": {
+        ":et0": {
+          "S": "plain.event"
+        },
+        ":pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        },
+        ":sk": {
+          "S": "$quiet#v1#plain.event_1#"
+        }
+      },
+      "ConsistentRead": true,
+      "ScanIndexForward": true
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#plain#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#plain.event_1#0000000006"
+              },
+              "__edd_e__": {
+                "S": "plain.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "6"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "lsi1sk": {
+                "S": "2"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "id": {
+                "S": "x #1"
+              },
+              "at": {
+                "N": "6"
+              },
+              "__edd_e__": {
+                "S": "Head"
+              },
+              "pk": {
+                "S": "$quiet#v1#head#id_x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#head"
+              }
+            },
+            "ConditionExpression": "#e0 = :e1",
+            "ExpressionAttributeNames": {
+              "#e0": "at"
+            },
+            "ExpressionAttributeValues": {
+              ":e1": {
+                "N": "5"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.event_1#0000000001"
+              },
+              "__edd_e__": {
+                "S": "inline.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "1"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.snapshot"
+              },
+              "__edd_e__": {
+                "S": "inline.snapshot"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "asOfVersion": {
+                "N": "1"
+              },
+              "state": {
+                "M": {
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.event_1#0000000002"
+              },
+              "__edd_e__": {
+                "S": "inline.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "2"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "ConditionCheck": {
+            "TableName": "quiet",
+            "Key": {
+              "pk": {
+                "S": "$quiet#v1#plain#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#plain.event_1#0000000006"
+              }
+            },
+            "ConditionExpression": "attribute_exists(#pk) AND attribute_not_exists(#sealed)",
+            "ExpressionAttributeNames": {
+              "#pk": "pk",
+              "#sealed": "__edd_sealed__"
+            },
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#plain#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#plain.event_1#0000000007"
+              },
+              "__edd_e__": {
+                "S": "plain.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "7"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "lsi1sk": {
+                "S": "2"
+              },
+              "__edd_sealed__": {
+                "BOOL": true
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.snapshot"
+              },
+              "__edd_e__": {
+                "S": "inline.snapshot"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "asOfVersion": {
+                "N": "2"
+              },
+              "state": {
+                "M": {
+                  "n": {
+                    "N": "4"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "#asOfVersion = :expectedVersion AND attribute_not_exists(#sealed)",
+            "ExpressionAttributeNames": {
+              "#asOfVersion": "asOfVersion",
+              "#sealed": "__edd_sealed__"
+            },
+            "ExpressionAttributeValues": {
+              ":expectedVersion": {
+                "N": "1"
+              }
+            },
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "GetItem",
+    "input": {
+      "TableName": "quiet",
+      "Key": {
+        "pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#inline.snapshot"
+        }
+      },
+      "ConsistentRead": true
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.event_1#0000000003"
+              },
+              "__edd_e__": {
+                "S": "inline.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "3"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.command#again"
+              },
+              "__edd_e__": {
+                "S": "inline.command"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "commandId": {
+                "S": "again"
+              },
+              "version": {
+                "N": "3"
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "_ttl": {
+                "N": "1767229200"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.snapshot"
+              },
+              "__edd_e__": {
+                "S": "inline.snapshot"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "asOfVersion": {
+                "N": "3"
+              },
+              "state": {
+                "M": {
+                  "n": {
+                    "N": "6"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "#asOfVersion = :expectedVersion AND attribute_not_exists(#sealed)",
+            "ExpressionAttributeNames": {
+              "#asOfVersion": "asOfVersion",
+              "#sealed": "__edd_sealed__"
+            },
+            "ExpressionAttributeValues": {
+              ":expectedVersion": {
+                "N": "2"
+              }
+            },
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "ConditionCheck": {
+            "TableName": "quiet",
+            "Key": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.event_1#0000000003"
+              }
+            },
+            "ConditionExpression": "attribute_exists(#pk) AND attribute_not_exists(#sealed)",
+            "ExpressionAttributeNames": {
+              "#pk": "pk",
+              "#sealed": "__edd_sealed__"
+            },
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.event_1#0000000004"
+              },
+              "__edd_e__": {
+                "S": "inline.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "4"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "__edd_sealed__": {
+                "BOOL": true
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.command#last"
+              },
+              "__edd_e__": {
+                "S": "inline.command"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "commandId": {
+                "S": "last"
+              },
+              "version": {
+                "N": "4"
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#inline#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#inline.snapshot"
+              },
+              "__edd_e__": {
+                "S": "inline.snapshot"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "asOfVersion": {
+                "N": "4"
+              },
+              "state": {
+                "M": {
+                  "n": {
+                    "N": "8"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              },
+              "__edd_sealed__": {
+                "BOOL": true
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "GetItem",
+    "input": {
+      "TableName": "quiet",
+      "Key": {
+        "pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#inline.snapshot"
+        }
+      },
+      "ConsistentRead": true
+    }
+  },
+  {
+    "command": "GetItem",
+    "input": {
+      "TableName": "quiet",
+      "Key": {
+        "pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#inline.event_1#0000000004"
+        }
+      },
+      "ConsistentRead": true
+    }
+  },
+  {
+    "command": "GetItem",
+    "input": {
+      "TableName": "quiet",
+      "Key": {
+        "pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#inline.command#last"
+        }
+      },
+      "ConsistentRead": true,
+      "ProjectionExpression": "#pk",
+      "ExpressionAttributeNames": {
+        "#pk": "pk"
+      }
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :first AND :snapshot",
+      "FilterExpression": "#e IN (:eventType, :snapshotType)",
+      "ExpressionAttributeNames": {
+        "#pk": "pk",
+        "#sk": "sk",
+        "#e": "__edd_e__"
+      },
+      "ExpressionAttributeValues": {
+        ":pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        ":first": {
+          "S": "$quiet#v1#inline.event_1#"
+        },
+        ":snapshot": {
+          "S": "$quiet#v1#inline.snapshot"
+        },
+        ":eventType": {
+          "S": "inline.event"
+        },
+        ":snapshotType": {
+          "S": "inline.snapshot"
+        }
+      },
+      "ScanIndexForward": false,
+      "ConsistentRead": true,
+      "Limit": 2
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+      "FilterExpression": "#eddE IN (:et0)",
+      "ExpressionAttributeNames": {
+        "#eddE": "__edd_e__",
+        "#pk": "pk",
+        "#sk": "sk"
+      },
+      "ExpressionAttributeValues": {
+        ":et0": {
+          "S": "plain.event"
+        },
+        ":pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        },
+        ":sk": {
+          "S": "$quiet#v1#plain.event_1#"
+        }
+      },
+      "ConsistentRead": true,
+      "ScanIndexForward": true
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :first AND :snapshot",
+      "FilterExpression": "#e IN (:eventType, :snapshotType)",
+      "ExpressionAttributeNames": {
+        "#pk": "pk",
+        "#sk": "sk",
+        "#e": "__edd_e__"
+      },
+      "ExpressionAttributeValues": {
+        ":pk": {
+          "S": "$quiet#v1#after#x%20%231"
+        },
+        ":first": {
+          "S": "$quiet#v1#after.event_1#"
+        },
+        ":snapshot": {
+          "S": "$quiet#v1#after.snapshot"
+        },
+        ":eventType": {
+          "S": "after.event"
+        },
+        ":snapshotType": {
+          "S": "after.snapshot"
+        }
+      },
+      "ScanIndexForward": false,
+      "ConsistentRead": true,
+      "Limit": 2
+    }
+  },
+  {
+    "command": "PutItem",
+    "input": {
+      "TableName": "quiet",
+      "Item": {
+        "pk": {
+          "S": "$quiet#v1#after#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#after.event_1#0000000001"
+        },
+        "__edd_e__": {
+          "S": "after.event"
+        },
+        "streamId": {
+          "S": "x #1"
+        },
+        "version": {
+          "N": "1"
+        },
+        "eventType": {
+          "S": "Added"
+        },
+        "data": {
+          "M": {
+            "_tag": {
+              "S": "Added"
+            },
+            "n": {
+              "N": "2"
+            }
+          }
+        },
+        "timestamp": {
+          "S": "2026-01-01T00:00:00.000Z"
+        },
+        "__edd_wt__": {
+          "S": "<write-token>"
+        }
+      },
+      "ConditionExpression": "attribute_not_exists(pk)",
+      "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+    }
+  },
+  {
+    "command": "PutItem",
+    "input": {
+      "TableName": "quiet",
+      "Item": {
+        "pk": {
+          "S": "$quiet#v1#after#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#after.snapshot"
+        },
+        "__edd_e__": {
+          "S": "after.snapshot"
+        },
+        "streamId": {
+          "S": "x #1"
+        },
+        "asOfVersion": {
+          "N": "1"
+        },
+        "state": {
+          "M": {
+            "n": {
+              "N": "2"
+            }
+          }
+        },
+        "timestamp": {
+          "S": "2026-01-01T00:00:00.000Z"
+        }
+      },
+      "ConditionExpression": "attribute_not_exists(#pk) OR #asOfVersion < :asOfVersion",
+      "ExpressionAttributeNames": {
+        "#pk": "pk",
+        "#asOfVersion": "asOfVersion"
+      },
+      "ExpressionAttributeValues": {
+        ":asOfVersion": {
+          "N": "1"
+        }
+      }
+    }
+  },
+  {
+    "command": "TransactWriteItems",
+    "input": {
+      "TransactItems": [
+        {
+          "ConditionCheck": {
+            "TableName": "quiet",
+            "Key": {
+              "pk": {
+                "S": "$quiet#v1#after#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#after.event_1#0000000001"
+              }
+            },
+            "ConditionExpression": "attribute_exists(#pk) AND attribute_not_exists(#sealed)",
+            "ExpressionAttributeNames": {
+              "#pk": "pk",
+              "#sealed": "__edd_sealed__"
+            },
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        },
+        {
+          "Put": {
+            "TableName": "quiet",
+            "Item": {
+              "pk": {
+                "S": "$quiet#v1#after#x%20%231"
+              },
+              "sk": {
+                "S": "$quiet#v1#after.event_1#0000000002"
+              },
+              "__edd_e__": {
+                "S": "after.event"
+              },
+              "streamId": {
+                "S": "x #1"
+              },
+              "version": {
+                "N": "2"
+              },
+              "eventType": {
+                "S": "Added"
+              },
+              "data": {
+                "M": {
+                  "_tag": {
+                    "S": "Added"
+                  },
+                  "n": {
+                    "N": "2"
+                  }
+                }
+              },
+              "timestamp": {
+                "S": "2026-01-01T00:00:00.000Z"
+              }
+            },
+            "ConditionExpression": "attribute_not_exists(pk)",
+            "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "PutItem",
+    "input": {
+      "TableName": "quiet",
+      "Item": {
+        "pk": {
+          "S": "$quiet#v1#after#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#after.snapshot"
+        },
+        "__edd_e__": {
+          "S": "after.snapshot"
+        },
+        "streamId": {
+          "S": "x #1"
+        },
+        "asOfVersion": {
+          "N": "2"
+        },
+        "state": {
+          "M": {
+            "n": {
+              "N": "4"
+            }
+          }
+        },
+        "timestamp": {
+          "S": "2026-01-01T00:00:00.000Z"
+        }
+      },
+      "ConditionExpression": "attribute_not_exists(#pk) OR #asOfVersion < :asOfVersion",
+      "ExpressionAttributeNames": {
+        "#pk": "pk",
+        "#asOfVersion": "asOfVersion"
+      },
+      "ExpressionAttributeValues": {
+        ":asOfVersion": {
+          "N": "2"
+        }
+      }
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+      "FilterExpression": "#eddE IN (:et0)",
+      "ExpressionAttributeNames": {
+        "#eddE": "__edd_e__",
+        "#pk": "pk",
+        "#sk": "sk"
+      },
+      "ExpressionAttributeValues": {
+        ":et0": {
+          "S": "plain.event"
+        },
+        ":pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        },
+        ":sk": {
+          "S": "$quiet#v1#plain.event_1#"
+        }
+      },
+      "ScanIndexForward": true
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+      "FilterExpression": "#eddE IN (:et0)",
+      "ExpressionAttributeNames": {
+        "#eddE": "__edd_e__",
+        "#pk": "pk",
+        "#sk": "sk"
+      },
+      "ExpressionAttributeValues": {
+        ":et0": {
+          "S": "plain.event"
+        },
+        ":pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        },
+        ":sk1": {
+          "S": "$quiet#v1#plain.event_1#0000000002"
+        },
+        ":sk2": {
+          "S": "$quiet#v1#plain.event_1#9999999999"
+        }
+      },
+      "ConsistentRead": true,
+      "ScanIndexForward": true
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+      "FilterExpression": "#eddE IN (:et0)",
+      "ExpressionAttributeNames": {
+        "#eddE": "__edd_e__",
+        "#pk": "pk",
+        "#sk": "sk"
+      },
+      "ExpressionAttributeValues": {
+        ":et0": {
+          "S": "plain.event"
+        },
+        ":pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        },
+        ":sk": {
+          "S": "$quiet#v1#plain.event_1#"
+        }
+      },
+      "Limit": 1,
+      "ScanIndexForward": false
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :first AND :snapshot",
+      "FilterExpression": "#e IN (:eventType, :snapshotType)",
+      "ExpressionAttributeNames": {
+        "#pk": "pk",
+        "#sk": "sk",
+        "#e": "__edd_e__"
+      },
+      "ExpressionAttributeValues": {
+        ":pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        ":first": {
+          "S": "$quiet#v1#inline.event_1#"
+        },
+        ":snapshot": {
+          "S": "$quiet#v1#inline.snapshot"
+        },
+        ":eventType": {
+          "S": "inline.event"
+        },
+        ":snapshotType": {
+          "S": "inline.snapshot"
+        }
+      },
+      "ScanIndexForward": false,
+      "Limit": 2
+    }
+  },
+  {
+    "command": "GetItem",
+    "input": {
+      "TableName": "quiet",
+      "Key": {
+        "pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#inline.snapshot"
+        }
+      }
+    }
+  },
+  {
+    "command": "GetItem",
+    "input": {
+      "TableName": "quiet",
+      "Key": {
+        "pk": {
+          "S": "$quiet#v1#inline#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#inline.event_1#0000000004"
+        }
+      }
+    }
+  },
+  {
+    "command": "GetItem",
+    "input": {
+      "TableName": "quiet",
+      "Key": {
+        "pk": {
+          "S": "$quiet#v1#after#x%20%231"
+        },
+        "sk": {
+          "S": "$quiet#v1#after.snapshot"
+        }
+      },
+      "ConsistentRead": true
+    }
+  },
+  {
+    "command": "Query",
+    "input": {
+      "TableName": "quiet",
+      "IndexName": "lsi1",
+      "KeyConditionExpression": "#pk = :pk",
+      "FilterExpression": "#eddE IN (:et0)",
+      "ExpressionAttributeNames": {
+        "#eddE": "__edd_e__",
+        "#pk": "pk"
+      },
+      "ExpressionAttributeValues": {
+        ":et0": {
+          "S": "plain.event"
+        },
+        ":pk": {
+          "S": "$quiet#v1#plain#x%20%231"
+        }
+      },
+      "ScanIndexForward": true
+    }
+  }
+]
