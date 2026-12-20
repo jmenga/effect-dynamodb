@@ -697,7 +697,10 @@ export type PurgeOptions = {
    * A mismatch gives `VersionConflict` with nothing written. The check skips
    * a purge already in progress and a stream with no event (an unused id or
    * a purge already closed). It stops at the first committed table write or
-   * the first store `delete` sent by this call.
+   * the first store `delete` sent by this call. A call that only saw another
+   * purge's fence still checks on retry. If that purge closed and the id was
+   * reused at another head, the call fails with `VersionConflict` before it
+   * can report `recreated`.
    */
   readonly expectedVersion?: number | undefined
 }
@@ -706,7 +709,7 @@ export type PurgeOptions = {
 export type PurgeReport = {
   /** Call again while false. Young unnamed versions do not prevent completion. */
   readonly complete: boolean
-  /** The id was used again after closing. The new stream was left intact. */
+  /** The final read found event 1 after closing. Stop purging this id. */
   readonly recreated: boolean
   /** Rows deleted by this call's committed transactions. */
   readonly rows: { readonly events: number; readonly snapshots: number; readonly commands: number }
@@ -2667,7 +2670,8 @@ export interface EventStream<
    * Delete one stream's events, snapshot, command sentinels and own offloaded
    * versions. Stop writers and drain change-feed consumers first. Once fenced,
    * the stream is retired and objects can go before their rows. Resume after
-   * failure and call again while `complete` is false. The id is free after closing.
+   * failure and call again while `complete` is false. Reuse the id only after
+   * all purge calls have returned and redeliveries have stopped.
    * See the offloaded storage guide's "Purging a stream".
    */
   purge(

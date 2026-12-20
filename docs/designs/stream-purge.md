@@ -44,23 +44,25 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
    except versions of rows a stale call deleted by key (L17). A consistent `read`, `readFrom`,
    `readLatest`, `currentVersion` or `readSnapshot` made after it, with nothing written to the
    id since, answers as for a stream that never existed.
-2. From the fence's commit to the closing transaction, no cooperative writer lands an event, at
-   any moment: each piece is one transaction, so the fence is whole between any two requests. The
-   one exception is a `headProof: "snapshot"` writer after a `writeSnapshot` has replaced the
-   fenced snapshot (L2). The verdicts are §4.8's: `StreamSealed` at the head and the version below
-   it, `VersionConflict` elsewhere and `StreamSealed` on reload, and `commandHandler` refusing
-   before `decide`; on an offloading stream, a load that meets a retired row whose object went
-   first fails with the store's error instead (L5).
-3. No object a row outside the fence names is deleted: a row of another stream id, of another
-   member, or of a stream begun under the id after the purge closed. A version is deleted only
+2. From the fence's commit to the closing transaction, no cooperative writer lands an event.
+   Each piece is one transaction, so the fence is whole between requests. A `writeSnapshot` that
+   replaces the fenced snapshot can let a `headProof: "snapshot"` writer through (L2). A stale
+   closing can also open a new stream that another purge fenced with the same ends (L17).
+   While the fence holds, §4.8 gives `StreamSealed` at the head and the version below it,
+   `VersionConflict` elsewhere and `StreamSealed` on reload. The `commandHandler` refuses before
+   `decide`. On an offloading stream, a load that meets a retired row whose object went first
+   fails with the store's error instead (L5).
+3. Purge leaves objects named by rows outside the fence alone. This covers rows of another
+   stream id, of another member, or of a stream begun under the id after the purge closed,
+   except when a call is still running as the id is reused (L17). A version is deleted only
    when a row the purge read named it and, after that read, the call saw the fence still
    standing (D27), or when the store lists it, no row of the partition references it, and it is
    older than the in-flight age. A retired row can name a deleted version until the purge
    finishes (D26, L5).
 4. A purge interrupted anywhere (a failure, a timeout, an interruption, `maxRows`) finishes when
    called again. Nothing it needs is kept outside the table. Once a call has seen the fence stand,
-   it never fences a stream whose oldest event is unmarked, so a call that finds the fence gone
-   partway stops rather than purging what replaced it (`recreated`).
+   it never fences a stream whose oldest event is unmarked. It leaves that replacement alone
+   and reports `recreated` or, on a head mismatch before its first write, `VersionConflict` (D28).
 5. `append`, `appendOp`, `commandHandler`, `writeSnapshot` and every read send exactly the
    requests they sent at `v1.52.0`. The fence adds no read, write or condition to them.
    `commandHandler`'s one change is in what it computes: a load that shows a seal is refused
@@ -99,10 +101,10 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
 | D1 | Operation and placement | **in** | `stream.purge(streamId, options?)` on `EventStream` (`R = DynamoClient \| TableConfig`) and `BoundEventStream` (`R = never`), as the issue suggests. | A `BlobGc` operation; a table operation (`db.tables.T.purgeStream`). | Every other per-stream operation is on the stream, and purge deletes rows first and objects only as part of that. `BlobGc` frees objects and never deletes rows. |
 | D2 | What stops an append while the purge runs | **in** | A fence made of the marker `append` already checks: the head gets `__edd_sealed__ = true`, the oldest event `__edd_sealed__ = false` and the snapshot `true`, in one opening transaction that also checks event `H + 1` is absent (§4.2). | (a) No fence, a documented limit. (b) A new purge attribute every append checks. (c) Delete with no marks, head down or oldest first. (d) A placeholder row at `H + 1`. (e) rekey's move pattern alone (mark event 1). | (a) leaves a hole any stale writer refills, and a head-down purge reuses versions. (b) changes every append's request, which this design must not (§1.5). (c) fails as §4.3 shows. (d) stops even `"none"` writers at the head, but reads that take the newest row (`currentVersion`, a `Limit: 1` head read) and the change feed would meet a row that isn't an event. (e) `__edd_moved__` is rekey's own guard, and no append reads it. The shape of rekey's flip (one transaction conditioned on the head + 1 being absent) is kept. |
 | D3 | `true` on the head, `false` on the oldest event | **in** | The head's `true` is a seal: a racing writer gets `StreamSealed`, and loads report the seal. The oldest event's `false` fails the contiguity check (`attribute_not_exists(#sealed)`) but is not read as a seal (`=== true`, `EventStore.ts:3811`, `5856`; `sealedVersionOf`, `1849`). | `true` on both; another value on the head. | With `true` on the oldest event, readers take the oldest marked event as the seal (`5854–5857`), so every load would report a seal at version 1 and log events past it. Any value but `true` on the head makes a racing writer's failure a `VersionConflict`, which `commandHandler` retries until its schedule ends. Nothing else reads the marker: it appears only in `EventStore.ts` (a grep of every package's `src`), read by value in reads and `sealedVersionOf`, and by presence only in append's conditions and rekey's flip, which tests the head's (`6680–6683`), and the head carries `true`. |
-| D4 | What a writer sees | **in** | During the purge: `StreamSealed` at the head, at the version below it (its first put lands on the head) and at the snapshot proof; `VersionConflict` elsewhere, then `StreamSealed` on reload; the whole matrix is §4.8. After it: an append at version 0 creates a new stream, which a purge call still running leaves and reports (`recreated`, D28). `StreamSealed`'s JSDoc and the seal guide say a purge in progress seals the stream for good, and the id is free once the purge completes. | Refuse appends to a purged id for ever (a tombstone row). | A tombstone is a row left behind by a purge that is meant to leave nothing, and every append would have to check it. |
+| D4 | What a writer sees | **in** | During the purge: `StreamSealed` at the head, at the version below it (its first put lands on the head) and at the snapshot proof; `VersionConflict` elsewhere, then `StreamSealed` on reload; the whole matrix is §4.8. After it: an append at version 0 creates a new stream. A purge call still running normally leaves it and reports `recreated` (see D28 and L17 for exceptions). `StreamSealed`'s JSDoc and the seal guide say a purge in progress seals the stream for good, and the id is free once the purge completes. | Refuse appends to a purged id for ever (a tombstone row). | A tombstone is a row left behind by a purge that is meant to leave nothing, and every append would have to check it. |
 | D5 | Optional `expectedVersion` | **in** | Compared with the head before the call writes anything, on each pass until its first committed table write or first store `delete` sent: a different head is `VersionConflict { expectedVersion, actualVersion }`, with nothing written by that call. Not compared on a purge in progress, nor on a stream with no event, nor after the call's first write (a retry after a later lost race doesn't compare). | Compare on every read, after the call's writes included; none (always purge what is there). | A caller can refuse to start purging a stream that moved. Once fenced, the stream is retired whatever the caller passes (D26), so refusing to go on saves nothing, and a non-cooperative straggler landed above the fence would refuse every later call. Comparing only before the call's first write is what keeps "nothing written" true (§1.8). |
 | D6 | The order rows are deleted in | **in** | Fence; then events `L + 1 … H − 1` in ascending order, piece by piece; then command sentinels; then the oldest event, the head and the snapshot in one closing transaction, guarded as read, which also checks `H + 1` is absent (§4.3). | Head down; oldest first, ends included; descending middle. | Ascending keeps one invariant all the way: every event left unmarked has its successor. No cooperative writer can then land. The ends go last because they carry the fence, and one transaction makes the stream disappear at once. |
-| D7 | Pieces by `TransactWriteItems` | **in** | One transaction per piece: at most 99 deletes (contiguous ascending events, or sentinels) and one `ConditionCheck` that the oldest event still holds the mark the call saw (§4.4). | `BatchWriteItem`, 25 deletes a request, unprocessed items retried (`Entity.purge`'s, `Entity.ts:17978–18044`). | A batch's deletes land in no set order, and an unprocessed item can stay while its successor is gone, through the backoff and, when retries run out, until the next call. In that hole a writer at an unmarked event with no successor passes its contiguity check and lands as many events as the hole is wide, with its `additionalItems`, a sentinel and an unconditional inline snapshot replacing the fenced one: an `expectedVersion` taken from a lagging read model is enough, no stream load needed. One transaction per piece keeps §4.3's invariant at every moment, and its check binds the piece to the fence, so a stale or parallel call can't delete rows of a stream that replaced it. Cost: a transactional delete costs twice the write units of a plain one, on a rare operation, in a quarter of the requests; a `TransactionConflict` with a writer touching the oldest event is a lost race (D23). |
+| D7 | Pieces by `TransactWriteItems` | **in** | One transaction per piece: at most 99 deletes (contiguous ascending events, or sentinels) and one `ConditionCheck` that the oldest event still holds the mark the call saw (§4.4). | `BatchWriteItem`, 25 deletes a request, unprocessed items retried (`Entity.purge`'s, `Entity.ts:17978–18044`). | A batch's deletes land in no set order, and an unprocessed item can stay while its successor is gone, through the backoff and, when retries run out, until the next call. In that hole a writer at an unmarked event with no successor passes its contiguity check and lands as many events as the hole is wide, with its `additionalItems`, a sentinel and an unconditional inline snapshot replacing the fenced one: an `expectedVersion` taken from a lagging read model is enough, no stream load needed. One transaction per piece keeps §4.3's invariant at every moment, and its check binds the piece to the fence, so a stale or parallel call can't delete rows of an unmarked replacement (L17). Cost: a transactional delete costs twice the write units of a plain one, on a rare operation, in a quarter of the requests; a `TransactionConflict` with a writer touching the oldest event is a lost race (D23). |
 | D8 | Objects before rows | **in** | For each piece: the own versions its rows name are deleted (`BlobStore.delete`), after the fence is seen again (D27), then the piece's transaction. The closing transaction's three rows likewise. Nothing is deleted from the store before the fence commits. | Rows first, objects once every row is gone (`Entity.purge`'s order). | One row names each stream object: an event's object key is its own row's (`BlobKeys.ts`, object hash over the row's sort key), and so is the snapshot's. A version deleted early is therefore one no other row can need. A re-run reads the row again and deletes the version again (`delete` of an absent ref succeeds). Rows first, interrupted, leaves the objects named by nothing: a store without `list` never finds them, and one with `list` keeps any less than the in-flight age old. The cost is that a retired row can name a deleted version until the purge finishes (D26, L5). |
 | D9 | The store step | **changed from issue** | A call reaches the end when its closing committed, it cleared the strays of a stream with no event, or it found the fence gone. On a store with `list`, take `now` first, then make one consistent read of the whole partition, paged to the end, for the refs `R` any row holds. List the stream's family prefix and each leading prefix a row this call deleted named. Delete each listed version outside `R` that a row this call deleted named or that is older than the in-flight age at `now`. With or without `list`, finish with the final consistent read of the stream's rows (§4.5). No live-row bracket. | The issue's confirm-read bracket (a `GetItem` of the live row before and after). | A stream has no live row to bracket: after the closing transaction there is none, and the stream sweep already reads a stream's partition unbracketed (`BlobGc.ts:1297`), since events are immutable and a snapshot write uploads afresh, so no row can come to hold an existing version. Taking `now` before the reference read keeps a row written during a long read from losing its upload. The final read does the bracket's other job: a row that appears meanwhile is seen. |
 | D10 | What the stream's rows are | **in** | What its reads select: rows of the stream's partition with one of its three types (`<stream>.event`, `<stream>.snapshot`, `<stream>.command`), in their sort-key ranges. A stream index's attributes are on its event items and go with them. | Every row of the partition. | Delete by stream id, never by partition (the issue): another member's rows can share a partition key text, and their rows are theirs. |
@@ -122,8 +124,8 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
 | D24 | Appends and reads unchanged, pinned | **in** | A test records every request `append`, `appendOp` (inside another append's `additionalItems`), `commandHandler` (each head proof, sealing, idempotent, inline snapshot), `writeSnapshot` and the reads send, against a fixture generated once from the published 1.52.0 and never regenerated, with random values (write tokens, `ClientRequestToken`) masked and a fixed clock. | Review only. | §1.5 is the promise that lets this design fence with no change to append. Only a pinned fixture keeps it. |
 | D25 | Not on `DynamoClient.make` or `BlobGc` | **out** | Streams are bound through `EventStore.bind`, and `BlobGc` doesn't delete rows. | | Nothing asked for, nothing gained. |
 | D26 | The fence is the point of no return | **in** | From the fence's commit the stream is retired: sealed for good, losing its middle a piece at a time, each piece's objects before its rows. A failed or abandoned purge is recovered only by finishing it; nothing restores the stream. The guide says so, and says to quiesce writers and consumers first. | Keep each row's references durably until its guarded delete commits, so a failed purge leaves every remaining row readable. | After the first piece the stream's middle is gone whatever the order, so a failed purge never leaves a stream worth keeping readable. Durable references would be a second record of progress the table already holds, for rows the caller asked to destroy. |
-| D27 | Objects only after the fence is seen again | **in** | Before deleting the objects of rows it has read, a call reads the oldest event again (a consistent `GetItem`) and stops if the mark it saw is gone; on a stream with no event it reads event 1 and stops if it exists. The closing reads the head and the snapshot first and the oldest event last, so its own read is that sight. | Require one purge per id at a time, and no reuse of the id until every call has returned (a named limit). | A row read before a later sight of the fence is the fenced stream's, or a row of a stream a purge closed in between: retired either way, since only a purge closes a stream. So a delayed or parallel call can't delete the objects of a stream begun under the id while it was paused. It costs one `GetItem` per piece that names own versions, and a caller running purges from an at-least-once queue can't promise exclusive execution. |
-| D28 | Strays of a stream with no event, and re-creation | **in** | On a stream with no event (only sentinels or a snapshot, or what a closed purge left), each transaction deleting them also checks event 1 is absent. A stream begun meanwhile cancels it, and the call leaves that stream and reports `recreated: true`. A call that has seen the fence stand and then finds the oldest event unmarked (the fence gone) does the same. | Delete them unconditionally. | An append at version 0 can land event 1 and its sentinel between the purge's read and its delete, and an unconditional delete would take the new sentinel and leave event 1 without its idempotency. The check costs one slot of a transaction the deletes already need. |
+| D27 | Objects only after the fence is seen again | **in** | Before deleting the objects of rows it has read, a call reads the oldest event again (a consistent `GetItem`) and stops if the mark it saw is gone; on a stream with no event it reads event 1 and stops if it exists. The closing reads the head and the snapshot first and the oldest event last, so its own read is that sight. | Require one purge per id at a time, and no reuse of the id until every call has returned (a named limit). | A row read before a later sight of the fence normally belongs to the fenced stream or to one a purge closed in between. Either way the row is retired, since only a purge closes a stream. A stream begun as one sealing event is the exception. Its mark matches a one-event fence, so a call still running when the id is reused can take it for one and delete its objects (L17). It costs one `GetItem` per piece that names own versions, and a caller running purges from an at-least-once queue can't promise exclusive execution. |
+| D28 | Strays of a stream with no event, and re-creation | **in** | On a stream with no event (only sentinels or a snapshot, or what a closed purge left), each transaction deleting them also checks event 1 is absent. A stream begun meanwhile cancels it, and the call leaves that stream and reports `recreated: true`. A call that has seen the fence stand and then finds the oldest event unmarked (the fence gone) does the same, with one exception. If it wrote nothing itself and passed `expectedVersion`, a retry compares the head first (§4.4 step 4 before step 5). A different head gives `VersionConflict { actualVersion }` even though the other purge closed. | Delete them unconditionally. | An append at version 0 can land event 1 and its sentinel between the purge's read and its delete, and an unconditional delete would take the new sentinel and leave event 1 without its idempotency. The check costs one slot of a transaction the deletes already need. |
 | D29 | Write diagnosis and table keys | **in** | Every purge write (fence, pieces, closing, strays) goes through `diagnoseFailure` with the request sent (`SentWrite`), the stream's key attributes and targets naming each item: once before the race mapping with `only: ["RepeatedItem"]`, once after it. The fence's `Update`s set only `__edd_sealed__`, and the purge joins `NoTableKeyWrites.test.ts`. No limit is pre-checked. | Map cancellations by reason only. | CLAUDE.md (#144): DynamoDB's rejections are diagnosed, never pre-checked, and every new write builder joins the table-key test. The purge's requests never repeat a key (the closing sends one `Delete` when `L = H`), but the rule doesn't depend on that. |
 | D30 | `commandHandler` refuses a sealed load before folding | **in** | In `loadUnchecked` (`EventStore.ts:8492–8587`), a load whose events or `readLatest` show a seal skips the `evolve` fold and goes to `refuseSealed`. The requests are the same. | Unchanged (it folds every loaded event, then refuses), a named limit. | Mid-purge a load returns the oldest event, the head and what is left between, so a reducer that needs every event can throw before the seal is reported, turning the promised `StreamSealed` into a defect. A sealed stream's fold is discarded anyway. `failIfCommitted` is untouched, and `checkStateUse`'s after-load check (`EventStore.ts:8897`, before `refuseSealed`) still runs, though on a sealed load there is no fold for it to catch changing a shared `initialState`. A `loadState` record without a `sealedVersion` still reaches `decide`; its append is then refused by the fence under the default proof, and not at all under the non-cooperative ones (L1). |
 | D31 | Escaped text for an unbound offloading stream | **in** | `purge` of an unbound stream that offloads, on a schema without `escapeKeys: true`, fails with the `ValidationError` `[EDD-9146]` unbound writes give, before anything is read (`OffloadWrite.unescapedKeysError`). A bound one is refused at bind, as now. | Rely on the first-use check. | The first-use check covers the store only (`runtimeStoreCheck`, `EventStore.ts:360–380`), and unbound writes raise `[EDD-9146]` where they route an upload (`routeItem`, `4374–4398`), which a purge never does. The family prefix it lists is hashed from the key text, so the requirement holds for every operation that frees objects. |
@@ -184,7 +186,7 @@ anything else is a `ValidationError` with `[EDD-9196]`, before anything is read.
 interface PurgeReport {
   /** The purge is finished (§4.7, D18). Call again while false. */
   readonly complete: boolean
-  /** A stream begun under the id at version 0 after the purge closed was found and left. */
+  /** The final read found event 1 after closing. Stop purging this id. */
   readonly recreated: boolean
   /** Rows this call's committed transactions deleted. */
   readonly rows: { readonly events: number; readonly snapshots: number; readonly commands: number }
@@ -390,21 +392,27 @@ So:
 - **Two calls in parallel** delete the same pieces. Deletes of absent rows succeed, so both may
   count them (§3.3). One closing commits; the other's is cancelled, reads again, finds no event and
   finishes through steps 8 to 11.
-- **A call paused** across another purge's close and a new stream under the id finds, at its next
-  check or sight of the fence, the oldest event unmarked (the new stream), or marked by another
-  purge (whose rows are retired too), and deletes nothing of a stream no purge fenced (L17). Under
-  another purge's fence its piece is still a prefix of what is left above the oldest event, since
-  it reads ascending from there: if it reaches that purge's head it takes every event below it too,
-  and the stream left is its oldest event, still marked, which that purge marks as its head and
-  closes. Versions of the new stream's rows deleted by key this way are subject to L17.
-- **After the closing,** what the final read finds was written since or during the purge:
-  event 1 is a stream begun at version 0 after the closing (`recreated: true`, left); anything
-  else (a sentinel, a snapshot, an event past a gap) is a stray, `complete: false`, and the next
-  call deletes it.
+- **A call paused** after seeing a fence can resume after another purge closes and someone
+  reuses the id. At its next check, an unmarked oldest event protects the new stream. A stream
+  no purge fenced can still lose rows if its only event sealed it, since that event carries a
+  one-event fence's mark (L17). Under another purge's matching fence a stale piece can delete
+  rows by key. The closing checks only the ends' marks, the snapshot as read and the absence of the
+  head's successor. If the ends match, it can delete both while the new stream's middle remains.
+  With one sealing event it can delete that event, then clear the snapshot and sentinels as
+  strays. L17 describes which object versions go with those rows. A call that hasn't yet seen a
+  fence purges whatever it finds (L12, L17).
+- **After the closing,** the final read treats event 1 as a stream begun at version 0 after
+  the closing (`recreated: true`, left). Without event 1, any rows it finds are strays
+  (`complete: false`) for the next call to delete. L17 explains how a stale closing can
+  leave retired events in either case.
 - **`expectedVersion`** is compared only before a call commits a table write or sends a store
-  `delete`, never on a purge in progress (D5). A straggler a non-cooperative writer lands above the fence doesn't refuse the next call. After a
-  purge has closed, a later call's `expectedVersion` refuses a stream re-created at another head
-  and a non-cooperative writer's event past the closed purge alike (L12).
+  `delete`, never on a purge in progress (D5). A straggler a non-cooperative writer lands above
+  the fence doesn't refuse the next call. After a purge has closed, a later call's `expectedVersion`
+  refuses a stream re-created at another head and a non-cooperative writer's event past the
+  closed purge alike (L12). A call that met another call's fence and wrote nothing still compares
+  on retry. If that purge closed and the id was reused at another head, the comparison fails with
+  `VersionConflict` before the call can report `recreated` (D28). The closed purge's events are
+  gone. Check which stream now holds the id before purging again without `expectedVersion`.
 
 ### 4.8 What readers and writers see
 
@@ -458,7 +466,7 @@ retired (D26): a failure leaves less of it, never more, and the next call finish
 | after a piece's store deletes, before its transaction | retired rows naming deleted versions (L5) | reads them again, deletes the versions again (idempotent), then the rows |
 | a store `delete` that removed some versions and failed (`BlobStoreError`, or `ValidationError` on a stream that doesn't offload) | the piece's rows, some naming deleted versions (L5) | as above |
 | a piece's transaction cancelled by a lost race | the piece | (within the call) reads the ends again and goes on |
-| a piece's transaction cancelled because the fence is gone | another call closed the purge | (within the call) no event: steps 8 to 11; a new stream: left, `recreated: true` |
+| a piece's transaction cancelled because the fence is gone | another call closed the purge | With no event, steps 8 to 11. An unmarked replacement is left, with `recreated: true` or `VersionConflict` (D28). See L17 for repeated marks. |
 | `maxRows` spent | the rows not reached; `complete: false` | goes on from `L + 1` |
 | after the closing's store deletes, before its transaction | `L`, `H`, the snapshot naming deleted versions (L5) | deletes them again, then closes |
 | closing transaction cancelled by a lost race | as before it, a version or two of the ends' objects gone | (within the call) reads again, re-fences, deletes an old head as a piece, closes; three attempts, then `complete: false` |
@@ -759,13 +767,30 @@ fence from a cooperative writer, and no version a row outside the fence names is
   memory grow with the rows left in the partition and the family's versions, normally few, since
   each piece deleted its own. A call timed out there makes no progress on the next attempt either,
   so give the finishing call room.
-- **L17. A paused call over a re-creation with the same mark.** The checks read the oldest event's mark,
-  and a one-event fence (`true`) is the mark a stream sealed by its only event carries too. A call
-  paused across another purge's close and a re-creation of the id as one sealing event can delete
-  that stream's sentinels. If another purge has fenced the new stream with the same mark, a
-  stale piece can delete its rows by key while freeing only the old stream's versions. The new
-  stream's versions then have no row naming them. Even a `complete: true` report can leave them
-  as `retainedYoung` for the age rule of a later store step or a sweep.
+- **L17. A call still running when the id is reused.** Marks and versions can repeat across
+  streams. They don't identify which stream wrote them. A call paused across another purge's
+  close and a re-creation of the id can act on the new stream.
+  - Before it has seen a fence, the call purges the stream it finds, as a fresh call does (L12).
+    Its fence can land when the new head matches the version it read. `expectedVersion` refuses
+    a new stream at a different head.
+  - A stream sealed by its only event carries the same mark (`true`) as a one-event fence.
+    A stale piece can delete its sentinels. A stale closing can delete its event too, then the
+    purge can clear its snapshot and sentinels as strays. The call frees the objects of rows
+    it read after the re-creation. An event version it didn't read is left for the age rule.
+  - If another purge fenced the new stream with the same ends, a stale piece can delete its rows
+    by key. A stale closing can delete the oldest event, head and snapshot while the middle is
+    still there. Cooperative writers can now append (§1.2). An append at version 0 writes event 1
+    and one at `H − 1` writes event `H`, mixing new and retired events under one id. The purge
+    that fenced the replacement finds its oldest event unmarked and stops with `complete: false`
+    (a later call purges what is left), or `recreated: true` once event 1 is back.
+  - When a stale call deletes rows by key, it frees only the versions it read. The new stream's
+    other versions lose their references. Even a `complete: true` report can leave them as
+    `retainedYoung` for the age rule of a later store step or a sweep.
+
+  Reuse an id only after every purge call on it has returned and the queue can no longer
+  redeliver one. A redelivered call that starts after reuse targets the new stream (L12).
+  Pass the closed stream's head as `expectedVersion` from a queue. This protects a replacement
+  at a different head, but the same version can recur.
 - **L18. Global Tables.** On a multi-Region eventually consistent table, conditions are local and
   last-writer-wins replication can restore a deleted event. Stop writers in every region, let
   replication settle and purge in one region. Version-id deletes free only that region's bucket.
@@ -889,4 +914,10 @@ unlikely in practice, the case became a named limit instead.
 
 | Finding | Verdict | What changed |
 |---|---|---|
+| IR-S1. Different ids can compose the same key | Rejected | The key-text contract applies to purge (L8). The owner declined an own-row check (§10.4). |
+| IR-S2. A delayed purge can delete a newly created stream | Real, named limit | The fence and closing rely on marks and versions that can repeat. L17 now covers calls paused before fencing and the loss of a single sealing event and its objects (§1.3, D27, §4.7). An incarnation token would add machinery for id reuse the guide forbids and could not stop a redelivered call started after reuse. Timestamps can repeat. |
+| IR-C1. A stale closing reopens a fenced replacement's middle | Real, reproduced, named limit | L17 and §1.2 describe the mixed history. Checking that `H − 1` is absent would address only a race requiring three purges and premature id reuse. It would leave the single sealing event and the call paused before fencing unprotected. |
 | IR-C2. Redundant partition read on a store without `list` | Accepted | The reference read moved inside the `list` branch (D9, §4.5, L16). |
+| IR-C3. A conflict can precede `recreated` | Real, contrived, named limit | D28 and §4.7 document why a call that wrote nothing can still fail with `VersionConflict`. The order of checks stays the same. |
+| IR-C4. Missing store checked before escaped keys | Rejected | Matches unbound `append`. Sections 3.1 and 3.4 give the order. |
+| IR-C5. Unconsumed changeset | Rejected for this step | Release sequencing is decided at PR time. |

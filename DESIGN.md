@@ -7954,8 +7954,10 @@ pointer remains. An offloading stream requires escaped keys and a store.
   items and application records alone. Command idempotency ends with its sentinel.
 - **Start condition.** `expectedVersion` checks the head on each pass until the first
   committed table write or first store `delete` sent. A `VersionConflict` means this
-  call wrote nothing. Skip the check without a head or while a purge is in progress
-  (the marked oldest event is below the head). Invalid bounds are `[EDD-9196]`.
+  call wrote nothing. It can also mean that another purge, whose fence this call
+  saw, closed and the id was reused at another head. Skip the check without a head
+  or while a purge is in progress (the marked oldest event is below the head).
+  Invalid bounds are `[EDD-9196]`.
 - **The fence retires the stream.** One transaction checks that the head's successor
   is absent and sets `__edd_sealed__` to `true` on the head and any snapshot and to
   `false` on a distinct oldest event, preserving a real seal there. A present marker
@@ -7991,12 +7993,18 @@ pointer remains. An offloading stream requires escaped keys and a store.
   write. Event 1 found after closing means `complete: true, recreated: true` and ends
   the loop. A call that has seen a fence never fences an unmarked replacement stream.
 
-Keep the id unused until all calls return. A later call targets the stream it finds,
-and a stale call can meet the same mark again and leave young versions for a sweep
-when it deletes rows by key. Copies need a distinct table name or bucket. On Global
-Tables stop writers in every region, let replication settle, purge in one region and
-clean up other regions' stores after row deletion replicates. Backups, exports and
-change feed records have independent retention.
+Keep the id unused until all calls return and purge redeliveries have stopped.
+A later call targets the stream it finds. A call still running when the id is reused
+can purge the new stream too. Before it sees a fence it purges what it finds.
+A stale closing can delete a stream begun as one sealing event. If another purge
+fences a replacement with matching ends, a stale closing can delete both ends while
+the middle remains, reopening it to appends. Rows deleted by key can leave young
+versions for a sweep.
+
+Copies need a distinct table name or bucket. On Global Tables stop writers in every
+region, let replication settle, purge in one region and clean up other regions' stores
+after row deletion replicates. Backups, exports and change feed records have independent
+retention.
 
 See [the stream purge design](docs/designs/stream-purge.md) for the writer verdicts,
 interruption points and limits, especially repeated marks and regional replication.
