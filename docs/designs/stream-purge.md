@@ -1,7 +1,7 @@
 # Design: purging an event stream (#308)
 
-**Status:** proposed, revised after an adversarial review (§13 gives each finding's disposition).
-Every scoping decision in §2 is a recommendation; §10 is left for the owner's verdicts.
+**Status:** accepted 2026-12-20 (§10 records the owner's decisions), revised after an adversarial
+review (§13 gives each finding's disposition).
 **Decision asked for:** add `stream.purge(streamId, options?)` to `EventStream` and
 `BoundEventStream`: it deletes one stream's events, snapshot and command sentinels and frees
 their offloaded objects, bounded and resumable, behind a fence made only of what `append`
@@ -729,7 +729,23 @@ fence from a cooperative writer, and no version a row outside the fence names is
 
 ## 10. Owner decisions
 
-_None yet._
+Recorded 2026-12-20. Every scoping decision in §2, D1 to D31, is accepted as written, with these
+answers to §11's questions:
+
+1. **Eager projections are not changed.** A store failure on a purged stream's version stays a
+   held record; L6 stays a named limit, and the guide's order (a sealing erasure event, every
+   consumer's checkpoint past the stream, then purge) avoids it.
+2. **`maxRows` has no default**, as `Entity.purge`; `Effect.timeout` is the bound.
+3. **D30 ships in this change:** `commandHandler` refuses a sealed load before folding its events,
+   with the same requests.
+4. **No own-row check (D11 stays out).** Purge deletes what reads select under the current key
+   text, with no comparison of the stored `streamId` and no `rekey` readings. L8 stays a named
+   limit, and the guide says to run `rekey` to completion before purging and not alongside it.
+
+The design review of 2026-12-20 (findings C3 to C12) amends the design: throttling cancellations
+are resent with backoff (D23), a Global Tables limit, the IAM actions a purging role needs, the
+first store delete counted as a call's first write (D5), and the test-plan and wording fixes.
+They are applied with the implementation.
 
 ## 11. Open questions
 
