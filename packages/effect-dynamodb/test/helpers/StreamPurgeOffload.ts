@@ -1,6 +1,7 @@
 /** #308 store scenarios run unchanged against memory and a versioned MinIO bucket. */
 import { expect, it } from "@effect/vitest"
 import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
+import { isAwsTransactionCancelled } from "@effect-dynamodb/schema/Errors.js"
 import { crc64nvme } from "@effect-dynamodb/schema/internal/Crc64Nvme.js"
 import { Context, Effect, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
@@ -29,6 +30,7 @@ import {
   type OnTable,
   partition,
   pause,
+  phase,
   pk,
   sk,
   snap,
@@ -185,6 +187,43 @@ export const offloadSuite = (
     ),
   )
 
+  it.effect("GC ignores the purge token and keeps every version named by a fenced row", () =>
+    run(({ table, store, prefix }) =>
+      Effect.gen(function* () {
+        yield* mixed
+        const before = yield* partition(table)
+        const held = yield* pause(Files.purge(id), at("fence"), "after")
+        const after = yield* partition(table)
+        const changes = after.flatMap((row, i) =>
+          row.__edd_pt__ === undefined
+            ? []
+            : [
+                {
+                  eventName: "MODIFY" as const,
+                  dynamodb: {
+                    StreamViewType: "NEW_AND_OLD_IMAGES" as const,
+                    OldImage: before[i]!,
+                    NewImage: row,
+                  },
+                },
+              ],
+        )
+        expect(changes).toHaveLength(3)
+        const gc = yield* BlobGc.make({ streams: { Files }, reaper: { gracePeriod: 0 } })
+        expect(yield* gc.reap(changes)).toMatchObject({ candidates: 0, freed: 0 })
+        yield* TestClock.adjust("2 hours")
+        expect(yield* gc.sweepPartition("Files", id)).toMatchObject({
+          listed: 5,
+          referenced: 5,
+          marked: 0,
+          deleted: 0,
+        })
+        expect(yield* list(store, prefix)).toHaveLength(5)
+        expect(yield* held.resume).toMatchObject(empty)
+      }),
+    ),
+  )
+
   for (const where of ["delete", "partial", "list"] as const) {
     it.effect(
       `resumes after a ${where} store failure, with the row and store outcomes visible`,
@@ -294,6 +333,119 @@ export const offloadSuite = (
     )
   }
 
+  it.effect("distinguishes a single sealed event from a purge fence at the same version", () =>
+    run(({ table, store, prefix }) =>
+      Effect.gen(function* () {
+        // With no snapshot or sentinel, only the event's purge token can
+        // distinguish the streams. A seal still requires the version check.
+        const stream = EventStore.makeStream({ ...base, storedAs: offloading.storedAs })
+        const write = stream.append(id, [large(1)], 0, { seal: true })
+        yield* write
+        const before = yield* stream.readLatest(id, consistent)
+        expect(before.events).toHaveLength(1)
+        const purge = stream.purge(id, { expectedVersion: 2 })
+        expect(yield* purge.pipe(Effect.flip)).toMatchObject({
+          _tag: "VersionConflict",
+          actualVersion: 1,
+        })
+        const opener = yield* pause(stream.purge(id), at("fence"), "after")
+        yield* opener.interrupt
+        expect(yield* stream.readLatest(id, consistent)).toStrictEqual(before)
+        const held = yield* pause(purge, at("closing"))
+        expect(yield* stream.purge(id)).toMatchObject(empty)
+        yield* write
+        const row = (yield* stored(table, sk(1)))!
+        expect(row.__edd_sealed__).toEqual({ BOOL: true })
+        expect(row.__edd_pt__).toBeUndefined()
+        const version = pointerOf(row.data)!.ref
+        expect(yield* held.resume).toMatchObject({
+          complete: true,
+          recreated: true,
+          rows: { events: 0, snapshots: 0, commands: 0 },
+        })
+        expect(yield* partition(table)).toEqual([row])
+        expect(yield* list(store, prefix)).toEqual([version])
+        expect((yield* stream.read(id, consistent))[0]?.data).toEqual(large(1))
+      }),
+    ),
+  )
+
+  // Reuse the keys, seal marks, versions, command id and snapshot timestamp.
+  // The old call must also stop when a third purge has fenced the replacement
+  // but has yet to drain its middle.
+  for (const replacement of ["one sealing event", "another fence"] as const) {
+    for (const stage of ["closing", "piece", "object check"] as const) {
+      it.effect(`a stale ${stage} leaves every row and version under ${replacement}`, () =>
+        run(({ table, store, prefix }) =>
+          Effect.gen(function* () {
+            const single = replacement === "one sealing event"
+            const write = (seal: boolean) =>
+              single
+                ? Files.append(id, [large(1)], 0, {
+                    seal,
+                    snapshot: { n: 1, text: long },
+                    idempotency: { commandId: "written" },
+                  })
+                : mixed
+            yield* write(false)
+            const cancellations: Array<string> = []
+            const purge = withGate(Files.purge(id), (op, input, send) => {
+              if (op !== "transactWriteItems") return send
+              return Effect.tapError(send, (error) =>
+                Effect.sync(() => {
+                  const cause: unknown = error.cause
+                  if (
+                    isAwsTransactionCancelled(cause) &&
+                    cause.CancellationReasons?.some((r) => r?.Code === "ConditionalCheckFailed")
+                  )
+                    cancellations.push(phase(input))
+                }),
+              )
+            })
+            // Stall *before* reading the replacement's pointers to exercise
+            // D27, or *after* freeing the original versions to test DynamoDB.
+            let heads = 0
+            const held = yield* pause(
+              purge,
+              stage === "object check"
+                ? (op, input) =>
+                    op === "query" &&
+                    (single
+                      ? input.ScanIndexForward === false && ++heads === 2
+                      : input.ExpressionAttributeValues[":low"] !== undefined)
+                : at(stage),
+            )
+            const old = (yield* stored(table, sk(1)))!.__edd_pt__?.S
+            expect(yield* Files.purge(id)).toMatchObject(empty)
+            yield* write(true)
+            const next = single ? undefined : yield* pause(Files.purge(id), at("fence"), "after")
+            const before = yield* partition(table)
+            const versions = yield* list(store, prefix)
+            expect(versions).toHaveLength(single ? 2 : 5)
+            yield* TestClock.adjust("2 hours")
+            const result = yield* held.resume
+            expect(result).toMatchObject({ complete: true, recreated: true })
+            expect(cancellations).toEqual(stage === "object check" ? [] : [stage])
+            if (stage === "object check") expect(result.versions.deleted).toBe(0)
+            expect(yield* partition(table)).toEqual(before)
+            expect(yield* list(store, prefix)).toEqual(versions)
+            expect(yield* Files.read(id, consistent)).toHaveLength(single ? 1 : 5)
+            expect((yield* Files.readSnapshot(id))._tag).toBe("Some")
+            expect(old).toMatch(/^[0-9a-f]{32}$/)
+            const fresh = (yield* stored(table, sk(1)))!.__edd_pt__?.S
+            if (next === undefined) expect(fresh).toBeUndefined()
+            else {
+              expect(fresh).toMatch(/^[0-9a-f]{32}$/)
+              expect(fresh).not.toBe(old)
+              expect(yield* next.resume).toMatchObject({ ...empty, rows: expectedRows })
+              expect(yield* list(store, prefix)).toEqual([])
+            }
+          }),
+        ),
+      )
+    }
+  }
+
   it.effect(
     "a stream begun after closing is reported and its event, snapshot and sentinel survive",
     () =>
@@ -316,11 +468,13 @@ export const offloadSuite = (
   )
 
   it.effect(
-    "a store delete ends expectedVersion checks even without a table commit by this call",
+    "a call adopting a one-event fence leaves a different head after its store delete",
     () =>
       run(({ store, prefix }) =>
         Effect.gen(function* () {
           yield* Files.append(id, [large(1)], 0, { seal: true, snapshot: { n: 1, text: long } })
+          const opener = yield* pause(Files.purge(id), at("fence"), "after")
+          yield* opener.interrupt
           const held = yield* pause(Files.purge(id, { expectedVersion: 1 }), at("closing"))
           expect(yield* list(store, prefix)).toEqual([])
           expect(yield* Files.purge(id)).toMatchObject(empty)

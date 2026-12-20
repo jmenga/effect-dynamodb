@@ -2156,8 +2156,9 @@ A partial entity purge (a DynamoDB delete failed) leaves the store untouched. Pu
 before the purge reads `NotFound` for the purged versions (§11.8).
 
 **EventStore streams.** [`stream.purge`](stream-purge.md) retires one stream id using
-the existing seal marker. It deletes each piece's own versions after seeing the fence
-again and before the guarded row deletes. If interrupted it can read their pointers
+the existing seal marker and a random purge token. After reading a piece's pointers,
+it checks the oldest event's mark and token again before deleting the named own versions
+and then their rows. If interrupted it can read their pointers
 again, including on a store without `list`. With `list`, the finishing call takes the
 time before one consistent, paged reference read of the whole partition. There is no
 live row to bracket. It lists the current family and previous prefixes named by deleted

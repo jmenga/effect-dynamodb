@@ -1,14 +1,16 @@
 import type { TransactWriteItem } from "@aws-sdk/client-dynamodb"
 import { describe, expect, it } from "@effect/vitest"
+import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { Effect, Layer } from "effect"
-import type { DynamoClient } from "../src/DynamoClient.js"
+import { DynamoClient } from "../src/DynamoClient.js"
 import * as EventStore from "../src/EventStore.js"
-import type { TableConfig } from "../src/Table.js"
+import * as Table from "../src/Table.js"
 import { InMemoryClient, resetStore } from "./helpers/InMemoryTables.js"
 import { mockDynamoClientLayer } from "./helpers/MockDynamoClient.js"
 import { makeRecordingTable } from "./helpers/RecordingTable.js"
 import {
   at,
+  base,
   cleared,
   command,
   consistent,
@@ -26,11 +28,12 @@ import {
   seed,
   sk,
   snap,
+  state,
   suite,
   withGate,
 } from "./helpers/StreamPurge.js"
 
-const run = <A, E>(effect: Effect.Effect<A, E, DynamoClient | TableConfig>) =>
+const run = <A, E>(effect: Effect.Effect<A, E, DynamoClient | Table.TableConfig>) =>
   Effect.gen(function* () {
     resetStore()
     return yield* effect
@@ -40,6 +43,51 @@ const run = <A, E>(effect: Effect.Effect<A, E, DynamoClient | TableConfig>) =>
 
 describe("stream purge", () => {
   suite((body) => run(body("main")), false)
+
+  it("reserves the purge token for the stream and omits it from index projections", () => {
+    const index = { index: "lsi1", key: () => "event", projection: "withoutMetadata" } as const
+    const indexed = (sk: string) =>
+      EventStore.makeStream({ ...base, indexes: { byEvent: { ...index, sk } } })
+    expect(() => indexed("__edd_pt__")).toThrow(/\[EDD-9064\].*__edd_pt__/)
+    const definitions = JSON.stringify(EventStore.indexDefinitions(indexed("lsi1sk")))
+    expect(definitions).toContain("NonKeyAttributes")
+    expect(definitions).not.toContain("__edd_pt__")
+  })
+
+  it.effect("rekey preserves a stopped purge's token on the moved event and snapshot rows", () => {
+    const table = makeRecordingTable()
+    const previous = Table.make({
+      schema: DynamoSchema.make({ name: "purge", version: 1, escapeKeys: false }),
+      entities: {},
+    })
+    const stream = EventStore.makeStream({
+      ...base,
+      table: previous,
+      snapshot: { schema: state, mode: "inline" },
+    })
+    return Effect.gen(function* () {
+      yield* stream.append(id, [event(1), event(2)], 0, { snapshot: { n: 2, text: "" } })
+      const held = yield* pause(stream.purge(id), at("fence"), "after")
+      yield* held.interrupt
+      const original = yield* partition("main", "$purge#v1#totals#one #1")
+      const token = original[0]!.__edd_pt__!.S!
+      const db = yield* DynamoClient.make({ entities: {}, tables: { Main } })
+      const report = yield* db.tables.Main.rekey({ streams: [Inline] })
+      expect(report.conflicts).toEqual([])
+      expect(report.moved.stream).toBe(3)
+      expect((yield* partition("main")).map((row) => row.__edd_pt__?.S)).toEqual([
+        token,
+        token,
+        token,
+      ])
+      expect(yield* Inline.purge(id)).toMatchObject({ ...empty, rows: { events: 2, snapshots: 1 } })
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(table.layer, previous.layer({ name: "main" }), Main.layer({ name: "main" })),
+        { local: true },
+      ),
+    )
+  })
 
   it.effect(
     "reads the ends oldest last, fences, drains ascending 99-row transactions, then closes",
@@ -72,6 +120,10 @@ describe("stream purge", () => {
               } else if (values[":prefix"]?.S === command) sequence.push("commands")
               else if (values[":prefix"]) {
                 expect(input.Limit).toBe(1)
+                expect(input.ProjectionExpression).toBe(
+                  "#pk, #sk, #type, #version, #data, #sealed, #pt",
+                )
+                expect(input.ExpressionAttributeNames["#pt"]).toBe("__edd_pt__")
                 sequence.push(input.ScanIndexForward ? "oldest" : "head")
               } else sequence.push("final")
             }
@@ -103,15 +155,24 @@ describe("stream purge", () => {
             TableName: "main",
             Key: { pk: { S: pk }, sk: { S: value } },
           })
+          const token = writes[0]![0]!.Update!.ExpressionAttributeValues![":token"]!
+          expect(token.S).toMatch(/^[0-9a-f]{32}$/)
           const mark = (value: string, seal: boolean) => ({
             Update: {
               ...key(value),
               UpdateExpression: seal
-                ? "SET #sealed = :true"
-                : "SET #sealed = if_not_exists(#sealed, :false)",
-              ConditionExpression: "attribute_exists(#pk)",
-              ExpressionAttributeNames: { "#pk": "pk", "#sealed": "__edd_sealed__" },
-              ExpressionAttributeValues: { [seal ? ":true" : ":false"]: { BOOL: seal } },
+                ? "SET #sealed = :true, #pt = :token"
+                : "SET #sealed = if_not_exists(#sealed, :false), #pt = :token",
+              ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#pt)",
+              ExpressionAttributeNames: {
+                "#pk": "pk",
+                "#sealed": "__edd_sealed__",
+                "#pt": "__edd_pt__",
+              },
+              ExpressionAttributeValues: {
+                [seal ? ":true" : ":false"]: { BOOL: seal },
+                ":token": token,
+              },
             },
           })
           const above = {
@@ -129,9 +190,9 @@ describe("stream purge", () => {
           ])
           const guarded = (n: number) => ({
             ...key(sk(n)),
-            ConditionExpression: "#sealed = :mark",
-            ExpressionAttributeNames: { "#sealed": "__edd_sealed__" },
-            ExpressionAttributeValues: { ":mark": { BOOL: n === 250 } },
+            ConditionExpression: "#sealed = :mark AND #pt = :token",
+            ExpressionAttributeNames: { "#sealed": "__edd_sealed__", "#pt": "__edd_pt__" },
+            ExpressionAttributeValues: { ":mark": { BOOL: n === 250 }, ":token": token },
           })
           const batch = (keys: Array<string>) => [
             ...keys.map((value) => ({ Delete: key(value) })),
@@ -152,16 +213,18 @@ describe("stream purge", () => {
               Delete: {
                 ...key(snap),
                 ConditionExpression:
-                  "#asOfVersion = :version AND #timestamp = :time AND #sealed = :mark",
+                  "#asOfVersion = :version AND #timestamp = :time AND #sealed = :mark AND #pt = :token",
                 ExpressionAttributeNames: {
                   "#asOfVersion": "asOfVersion",
                   "#timestamp": "timestamp",
                   "#sealed": "__edd_sealed__",
+                  "#pt": "__edd_pt__",
                 },
                 ExpressionAttributeValues: {
                   ":version": { N: "250" },
                   ":time": { S: "1970-01-01T00:00:00.000Z" },
                   ":mark": { BOOL: true },
+                  ":token": token,
                 },
               },
             },

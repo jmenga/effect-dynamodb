@@ -1,6 +1,6 @@
 /**
  * #308, docs/designs/stream-purge.md §4. The oldest event and the head
- * carry the fence until they disappear together. Delete the middle from
+ * carry one purge token until they disappear together. Delete the middle from
  * the low end in transactions, so every unmarked event keeps its successor.
  * No cursor, decoded value or change to the append protocol is needed.
  */
@@ -34,6 +34,8 @@ import {
 
 const operation = "EventStore.purge"
 const pieceSize = TRANSACT_WRITE_ITEMS_LIMIT - 1
+/** A seal can recur under a reused id. Only the purge writes this token. */
+export const PURGE_TOKEN_ATTRIBUTE = "__edd_pt__"
 type Row = Record<string, AttributeValue>
 type Stream = {
   readonly member: Gc.StreamGcSupport
@@ -46,6 +48,7 @@ type Stream = {
   readonly commandSkPrefix: string
   readonly snapshotSk: string
   readonly sealed: string
+  readonly makeToken: Effect.Effect<string>
   readonly keys: () => KeyAttributes
 }
 
@@ -55,6 +58,9 @@ type Range = { readonly prefix: string } | { readonly low: string; readonly high
 
 const key = (s: Stream, sk: string): Row => ({ pk: { S: s.pk }, sk: { S: sk } })
 const keyOf = (row: Row): Row => ({ pk: row.pk!, sk: row.sk! })
+const tokenOf = (row: Row | undefined) => row?.[PURGE_TOKEN_ATTRIBUTE]?.S
+const sealedWith = (s: Stream, row: Row, token: string) =>
+  row[s.sealed]?.BOOL === true && tokenOf(row) === token
 
 /** Read raw attributes, including pointers left by a previous storage config. */
 const reads = (s: Stream, client: DynamoClientService) => {
@@ -88,14 +94,14 @@ const reads = (s: Stream, client: DynamoClientService) => {
             ? "#pk = :pk AND begins_with(#sk, :prefix)"
             : "#pk = :pk AND #sk BETWEEN :low AND :high",
           FilterExpression: "#type = :type",
-          ProjectionExpression: `#pk, #sk, #type, #version, #data${isEnd ? ", #sealed" : ""}`,
+          ProjectionExpression: `#pk, #sk, #type, #version, #data${isEnd ? ", #sealed, #pt" : ""}`,
           ExpressionAttributeNames: {
             "#pk": "pk",
             "#sk": "sk",
             "#type": "__edd_e__",
             "#version": "version",
             "#data": "data",
-            ...(isEnd ? { "#sealed": sealed } : {}),
+            ...(isEnd ? { "#sealed": sealed, "#pt": PURGE_TOKEN_ATTRIBUTE } : {}),
           },
           ExpressionAttributeValues: toAttributeMap({
             ":pk": s.pk,
@@ -200,38 +206,50 @@ const absent = (s: Stream, version: number): TransactWriteItem => ({
   },
 })
 
-const marked = (s: Stream, end: End) => ({
+const marked = (s: Stream, end: End, token: string) => ({
   TableName: s.table,
   Key: keyOf(end.row),
-  ConditionExpression: "#sealed = :mark",
-  ExpressionAttributeNames: { "#sealed": s.sealed },
-  ExpressionAttributeValues: { ":mark": { BOOL: end.mark! } },
+  ConditionExpression: "#sealed = :mark AND #pt = :token",
+  ExpressionAttributeNames: { "#sealed": s.sealed, "#pt": PURGE_TOKEN_ATTRIBUTE },
+  ExpressionAttributeValues: { ":mark": { BOOL: end.mark! }, ":token": { S: token } },
 })
 
-const fenceItems = (s: Stream, { oldest, head, snapshot }: Fence): Array<TransactWriteItem> => {
+const fenceItems = (
+  s: Stream,
+  { oldest, head, snapshot }: Fence,
+  token: string,
+): Array<TransactWriteItem> => {
   const mark = (row: Row, seal: boolean): TransactWriteItem => ({
     Update: {
       TableName: s.table,
       Key: keyOf(row),
       UpdateExpression: seal
-        ? "SET #sealed = :true"
-        : "SET #sealed = if_not_exists(#sealed, :false)",
-      ConditionExpression: "attribute_exists(#pk)",
-      ExpressionAttributeNames: { "#pk": "pk", "#sealed": s.sealed },
-      ExpressionAttributeValues: { [seal ? ":true" : ":false"]: { BOOL: seal } },
+        ? "SET #sealed = :true, #pt = :token"
+        : "SET #sealed = if_not_exists(#sealed, :false), #pt = :token",
+      ConditionExpression: "attribute_exists(#pk) AND attribute_not_exists(#pt)",
+      ExpressionAttributeNames: { "#pk": "pk", "#sealed": s.sealed, "#pt": PURGE_TOKEN_ATTRIBUTE },
+      ExpressionAttributeValues: {
+        [seal ? ":true" : ":false"]: { BOOL: seal },
+        ":token": { S: token },
+      },
     },
   })
-  const items: Array<TransactWriteItem> = []
-  if (oldest.version !== head.version && oldest.mark === undefined)
-    items.push(mark(oldest.row, false))
-  if (snapshot !== undefined && snapshot[s.sealed]?.BOOL !== true) items.push(mark(snapshot, true))
-  if (head.mark === true && items.length === 0) return []
-  items.unshift(absent(s, head.version + 1))
-  if (head.mark !== true) items.unshift(mark(head.row, true))
+  // D32. An opener must claim even an already sealed row. An extension
+  // must still own L when it stamps a new head or replacement snapshot.
+  const opening = tokenOf(oldest.row) === undefined
+  const distinct = oldest.version !== head.version
+  const markHead = opening || (distinct && !sealedWith(s, head.row, token))
+  const markSnapshot = snapshot !== undefined && !sealedWith(s, snapshot, token)
+  if (!markHead && !markSnapshot) return []
+  const items: Array<TransactWriteItem> = [absent(s, head.version + 1)]
+  if (markHead) items.unshift(mark(head.row, true))
+  if (!opening) items.push({ ConditionCheck: marked(s, oldest, token) })
+  else if (distinct) items.push(mark(oldest.row, false))
+  if (markSnapshot) items.push(mark(snapshot, true))
   return items
 }
 
-const deleteSnapshot = (s: Stream, row: Row): TransactWriteItem => {
+const deleteSnapshot = (s: Stream, row: Row, token?: string): TransactWriteItem => {
   const marker = row[s.sealed]
   return {
     Delete: {
@@ -239,16 +257,19 @@ const deleteSnapshot = (s: Stream, row: Row): TransactWriteItem => {
       Key: keyOf(row),
       ConditionExpression:
         "#asOfVersion = :version AND #timestamp = :time AND " +
-        (marker === undefined ? "attribute_not_exists(#sealed)" : "#sealed = :mark"),
+        (marker === undefined ? "attribute_not_exists(#sealed)" : "#sealed = :mark") +
+        (token === undefined ? "" : " AND #pt = :token"),
       ExpressionAttributeNames: {
         "#asOfVersion": "asOfVersion",
         "#timestamp": "timestamp",
         "#sealed": s.sealed,
+        ...(token === undefined ? {} : { "#pt": PURGE_TOKEN_ATTRIBUTE }),
       },
       ExpressionAttributeValues: {
         ":version": row.asOfVersion!,
         ":time": row.timestamp!,
         ...(marker === undefined ? {} : { ":mark": marker }),
+        ...(token === undefined ? {} : { ":token": { S: token } }),
       },
     },
   }
@@ -337,10 +358,11 @@ const transact = (
   )
 }
 
-type Binding =
-  | { readonly kind: "piece"; readonly oldest: End }
-  | { readonly kind: "closing"; readonly fence: Fence }
+type Guard =
+  | { readonly kind: "piece"; readonly oldest: End; readonly token: string }
   | { readonly kind: "strays" }
+
+type Binding = Guard | { readonly kind: "closing"; readonly fence: Fence; readonly token: string }
 
 const deletes = (
   s: Stream,
@@ -349,9 +371,9 @@ const deletes = (
 ): Array<TransactWriteItem> => {
   if (binding.kind === "closing") {
     const { oldest, head, snapshot } = binding.fence
-    const items: Array<TransactWriteItem> = [{ Delete: marked(s, oldest) }]
-    if (oldest.version !== head.version) items.push({ Delete: marked(s, head) })
-    if (snapshot !== undefined) items.push(deleteSnapshot(s, snapshot))
+    const items: Array<TransactWriteItem> = [{ Delete: marked(s, oldest, binding.token) }]
+    if (oldest.version !== head.version) items.push({ Delete: marked(s, head, binding.token) })
+    if (snapshot !== undefined) items.push(deleteSnapshot(s, snapshot, binding.token))
     items.push(absent(s, head.version + 1))
     return items
   }
@@ -362,7 +384,9 @@ const deletes = (
         : { Delete: { TableName: s.table, Key: keyOf(row) } },
   )
   items.push(
-    binding.kind === "strays" ? absent(s, 1) : { ConditionCheck: marked(s, binding.oldest) },
+    binding.kind === "strays"
+      ? absent(s, 1)
+      : { ConditionCheck: marked(s, binding.oldest, binding.token) },
   )
   return items
 }
@@ -420,6 +444,16 @@ export const purgeStream = (
         return { store: store.value, ctx }
       })
 
+    // D27. The closing reads L last and checks all its rows together.
+    const stillBound = (binding: Guard) =>
+      Effect.gen(function* () {
+        if (binding.kind === "strays") return (yield* read.get(s.eventSk(1))) === undefined
+        const current = yield* read.get(s.eventSk(binding.oldest.version))
+        return (
+          current?.[s.sealed]?.BOOL === binding.oldest.mark && tokenOf(current) === binding.token
+        )
+      })
+
     // A version is owned by one row. Free it while that row can still name
     // it on resumption, but only after observing the fence AFTER the row
     // read. The closing already did this by reading the oldest event last.
@@ -434,7 +468,6 @@ export const purgeStream = (
           const isState = row.__edd_e__?.S === s.member.snapshotType
           const pointer = Gc.pointerOf(isState ? row.state : row.data)
           if (pointer === undefined) continue
-          sawPointer = true
           if (own.length === 0) state = isState
           const leading = Gc.leadingPrefix(pointer.ref.key, segment(), Gc.FAMILY_REST)
           if (leading === undefined) copied.push(pointer.ref)
@@ -444,14 +477,10 @@ export const purgeStream = (
           }
         }
         if (own.length + copied.length > 0) {
+          if (binding.kind !== "closing" && !(yield* stillBound(binding))) return false
+          sawPointer = true
           const { store, ctx } = yield* storeFor(state, own[0] ?? copied[0])
           if (own.length > 0) {
-            if (binding.kind === "piece") {
-              const current = yield* read.get(s.eventSk(binding.oldest.version))
-              if (current?.[s.sealed]?.BOOL !== binding.oldest.mark) return false
-            } else if (binding.kind === "strays" && (yield* read.get(s.eventSk(1))) !== undefined) {
-              return false
-            }
             yield* Gc.deleteRefs(store, ctx, own)
             versions.deleted += own.length
           }
@@ -472,7 +501,7 @@ export const purgeStream = (
 
     // Only spend the budget on committed pieces. At zero, probe for one
     // more row so a call that spent its last slot can still close.
-    const drain = (type: string, range: Range, binding: Binding, snapshot?: Row) =>
+    const drain = (type: string, range: Range, binding: Guard, snapshot?: Row) =>
       Effect.gen(function* () {
         let cursor: Row | undefined
         let state = snapshot
@@ -490,20 +519,42 @@ export const purgeStream = (
             batch.push(...page.rows)
           }
           if (batch.length === 0) return "done" as const
-          if (remaining === 0) {
-            // No transaction will check event 1. Don't invite a caller to
-            // loop on the new stream's snapshot or command sentinels.
-            if (binding.kind === "strays" && (yield* read.get(s.eventSk(1))) !== undefined)
-              return "done" as const
-            return "bounded" as const
-          }
+          if (remaining === 0) return "bounded" as const
           if (!(yield* remove(batch, binding))) return "race" as const
           if (!full && cursor === undefined) return "done" as const
         }
       })
 
+    const finish = Effect.gen(function* () {
+      if (offloads || sawPointer) {
+        const { store, ctx } = yield* storeFor(
+          s.member.event === undefined && s.member.snapshot !== undefined,
+        )
+        // Without list, the pieces already freed the named versions (D8, D15).
+        // Only a listing needs the partition's remaining references.
+        if (store.list !== undefined) {
+          // A concurrent upload may land during a long read. Judge its age
+          // at the START of that read. Every type in the partition protects refs.
+          const now = yield* Clock.currentTimeMillis
+          const referenced = yield* read.referenced
+          prefixes.add((s.member.prefix ?? store.prefix) + segment())
+          const result = yield* Gc.purgeVersions({ store, ctx, named, prefixes, referenced, now })
+          versions.listed = result.listed
+          versions.deleted += result.deleted
+          versions.retainedYoung = result.retainedYoung
+        }
+      }
+      return { rows, versions, foreign, ...(yield* read.finalRead) }
+    })
+
+    // At maxRows and after the last lost race there is no next transaction
+    // to check the fence. Never invite a caller to loop on a replacement.
+    const stop = (guard: Guard) =>
+      Effect.flatMap(stillBound(guard), (active) => (active ? Effect.succeed(incomplete) : finish))
+
     const commands = { prefix: s.commandSkPrefix }
-    let retired = false
+    const noEvents = { kind: "strays" } as const
+    let heldToken: string | undefined
     let closed = false
     for (;;) {
       const { head, oldest, snapshot } = yield* read.ends
@@ -511,15 +562,18 @@ export const purgeStream = (
         // Once empty, never start purging a stream that appeared meanwhile.
         if (oldest !== undefined) break
         closed = true
-        const result = yield* drain(s.commandType, commands, { kind: "strays" }, snapshot)
+        const result = yield* drain(s.commandType, commands, noEvents, snapshot)
         if (result === "done") break
         if (result === "race" && retry("strays")) continue
-        return incomplete
+        return yield* stop(noEvents)
       }
-      const inProgress = oldest.mark !== undefined && oldest.version !== head.version
+      // The three reads can straddle a close and re-creation. Keep the
+      // first token observed, even if it was on the head or snapshot.
+      heldToken ??= tokenOf(head.row) ?? tokenOf(snapshot) ?? tokenOf(oldest.row)
+      if (heldToken !== tokenOf(oldest.row)) break
       if (
         !wrote() &&
-        !inProgress &&
+        heldToken === undefined &&
         options.expectedVersion !== undefined &&
         options.expectedVersion !== head.version
       ) {
@@ -530,24 +584,25 @@ export const purgeStream = (
           actualVersion: head.version,
         })
       }
-      if (retired && oldest.mark === undefined) break
-      // An existing fence counts even when a new head or snapshot still
-      // needs marking and another call closes first.
-      if (oldest.mark !== undefined) retired = true
-      const fence = fenceItems(s, { head, oldest, snapshot })
+      // A proposed token belongs to this call only if the opening commits.
+      // On a lost race read again and adopt the winner's token.
+      const token = heldToken ?? (yield* s.makeToken)
+      const binding: Guard = {
+        kind: "piece",
+        oldest: { ...oldest, mark: oldest.version === head.version || (oldest.mark ?? false) },
+        token,
+      }
+      const fence = fenceItems(s, { head, oldest, snapshot }, token)
       if (fence.length > 0) {
         if (!(yield* transact(s, client, fence, committed))) {
           if (retry("fence")) continue
-          return incomplete
+          if (heldToken === undefined) return incomplete
+          return yield* stop(binding)
         }
         fences++
         races.fence = 0
       }
-      retired = true
-      const binding: Binding = {
-        kind: "piece",
-        oldest: { ...oldest, mark: oldest.version === head.version || (oldest.mark ?? false) },
-      }
+      heldToken = token
       if (head.version - oldest.version >= 2) {
         const middle = yield* drain(
           s.member.eventType,
@@ -559,29 +614,30 @@ export const purgeStream = (
         )
         if (middle !== "done") {
           if (middle === "race" && retry("piece")) continue
-          return incomplete
+          return yield* stop(binding)
         }
       }
       const sentinels = yield* drain(s.commandType, commands, binding)
       if (sentinels !== "done") {
         if (sentinels === "race" && retry("piece")) continue
-        return incomplete
+        return yield* stop(binding)
       }
 
       // Re-read before closing. A writer outside the append protocol can
       // move the head or replace the snapshot. Re-fence and drain again.
       const last = yield* read.ends
-      if (last.oldest !== undefined && last.oldest.mark === undefined) break
+      if (last.oldest !== undefined && tokenOf(last.oldest.row) !== token) break
       if (
         last.oldest === undefined ||
         last.head === undefined ||
         last.oldest.version !== oldest.version ||
+        last.oldest.mark !== binding.oldest.mark ||
         last.head.version !== head.version ||
-        last.head.mark !== true ||
-        (last.snapshot !== undefined && last.snapshot[s.sealed]?.BOOL !== true)
+        !sealedWith(s, last.head.row, token) ||
+        (last.snapshot !== undefined && !sealedWith(s, last.snapshot, token))
       ) {
         if (retry("closing")) continue
-        return incomplete
+        return yield* stop(binding)
       }
       const ends = [last.oldest.row]
       if (last.head.version !== last.oldest.version) ends.push(last.head.row)
@@ -590,42 +646,20 @@ export const purgeStream = (
         !(yield* remove(ends, {
           kind: "closing",
           fence: { oldest: last.oldest, head: last.head, snapshot: last.snapshot },
+          token,
         }))
       ) {
         if (retry("closing")) continue
-        return incomplete
+        return yield* stop(binding)
       }
       closed = true
-      const strays = yield* drain(
-        s.commandType,
-        commands,
-        { kind: "strays" },
-        yield* read.snapshot(),
-      )
+      const strays = yield* drain(s.commandType, commands, noEvents, yield* read.snapshot())
       if (strays === "done") break
       if (strays === "race" && retry("strays")) continue
-      return incomplete
+      return yield* stop(noEvents)
     }
 
-    if (offloads || sawPointer) {
-      const { store, ctx } = yield* storeFor(
-        s.member.event === undefined && s.member.snapshot !== undefined,
-      )
-      // Without list, the pieces already freed the named versions (D8, D15).
-      // Only a listing needs the partition's remaining references.
-      if (store.list !== undefined) {
-        // A concurrent upload may land during a long read. Judge its age
-        // at the START of that read. Every type in the partition protects refs.
-        const now = yield* Clock.currentTimeMillis
-        const referenced = yield* read.referenced
-        prefixes.add((s.member.prefix ?? store.prefix) + segment())
-        const result = yield* Gc.purgeVersions({ store, ctx, named, prefixes, referenced, now })
-        versions.listed = result.listed
-        versions.deleted += result.deleted
-        versions.retainedYoung = result.retainedYoung
-      }
-    }
-    return { rows, versions, foreign, ...(yield* read.finalRead) }
+    return yield* finish
   }).pipe(
     Effect.catchTag(
       "BlobStoreError",

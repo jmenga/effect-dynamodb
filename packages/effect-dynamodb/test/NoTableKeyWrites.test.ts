@@ -664,7 +664,7 @@ describe("no write sets a table key attribute", () => {
     }).pipe(Effect.provide(Layer.merge(table.layer, MainTable.layer({ name: "t" })))) as never
   })
 
-  it.effect("stream puts keep the partition and purge sets only the seal", () => {
+  it.effect("stream puts keep the partition and purge sets only the seal and purge token", () => {
     const schema = DynamoSchema.make({ name: "nokey", version: 1, escapeKeys: true })
     const Owner = Entity.make({
       model: Schema.Struct({ id: Schema.String, area: Schema.String }),
@@ -715,7 +715,7 @@ describe("no write sets a table key attribute", () => {
       expectNoTableKeyWrite(purge)
       const marks = updatesIn(purge)
       expect(marks).toHaveLength(3)
-      for (const mark of marks) expect(writtenBy(mark)).toEqual(["__edd_sealed__"])
+      for (const mark of marks) expect(writtenBy(mark)).toEqual(["__edd_sealed__", "__edd_pt__"])
     }).pipe(Effect.provide(Layer.merge(table.layer, MainTable.layer({ name: "t" })))) as never
   })
 })

@@ -157,7 +157,7 @@ import { createPathBuilder } from "./internal/PathBuilder.js"
 import * as Rekey from "./internal/Rekey.js"
 import { notReadBack, type ReadBack, readBackOf } from "./internal/RoundTrip.js"
 import * as StateUseCheck from "./internal/StateUseCheck.js"
-import { purgeStream } from "./internal/StreamPurge.js"
+import { PURGE_TOKEN_ATTRIBUTE, purgeStream } from "./internal/StreamPurge.js"
 import { marshalOrFail } from "./internal/TransactableOps.js"
 import {
   type AppendWriteOp,
@@ -697,10 +697,8 @@ export type PurgeOptions = {
    * A mismatch gives `VersionConflict` with nothing written. The check skips
    * a purge already in progress and a stream with no event (an unused id or
    * a purge already closed). It stops at the first committed table write or
-   * the first store `delete` sent by this call. A call that only saw another
-   * purge's fence still checks on retry. If that purge closed and the id was
-   * reused at another head, the call fails with `VersionConflict` before it
-   * can report `recreated`.
+   * the first store `delete` sent by this call. A call that saw a fence
+   * leaves a replacement stream alone, whatever its version.
    */
   readonly expectedVersion?: number | undefined
 }
@@ -2029,6 +2027,7 @@ const STREAM_OWNED_ATTRIBUTES: ReadonlyArray<string> = [
   "commandId",
   SEALED_ATTRIBUTE,
   WRITE_TOKEN_ATTRIBUTE,
+  PURGE_TOKEN_ATTRIBUTE,
   MOVED_ATTRIBUTE,
   DEFAULT_TTL_ATTRIBUTE_NAME,
 ]
@@ -2670,8 +2669,9 @@ export interface EventStream<
    * Delete one stream's events, snapshot, command sentinels and own offloaded
    * versions. Stop writers and drain change-feed consumers first. Once fenced,
    * the stream is retired and objects can go before their rows. Resume after
-   * failure and call again while `complete` is false. Reuse the id only after
-   * all purge calls have returned and redeliveries have stopped.
+   * failure and call again while `complete` is false. Once a call sees or
+   * commits a fence, it leaves a re-created stream alone. A fresh call, or
+   * one still without a fence, targets the stream it finds.
    * See the offloaded storage guide's "Purging a stream".
    */
   purge(
@@ -3255,7 +3255,8 @@ interface AppendParts {
  * @throws `[EDD-9064]` when an index attribute is one the stream writes itself
  *   (`pk`, `sk`, `__edd_e__`, `streamId`, `version`, `eventType`, `data`,
  *   `metadata`, `timestamp`, `asOfVersion`, `state`, `commandId`, the seal
- *   marker `__edd_sealed__`, or the default TTL attribute `_ttl`). A custom `TableConfig.ttlAttributeName`
+ *   marker `__edd_sealed__`, write token `__edd_wt__`, purge token `__edd_pt__`,
+ *   move marker `__edd_moved__` or the default TTL attribute `_ttl`). A custom `TableConfig.ttlAttributeName`
  *   is only known at runtime: an index attribute equal to it fails each append
  *   with `ValidationError`.
  * @throws `[EDD-9065]` when two indexes share a physical index name or an
@@ -3810,7 +3811,7 @@ export const makeStream = <
       raw.__edd_e__ !== entityType
         ? Effect.succeed(raw)
         : Effect.as(loadEventRows([raw], modes, "EventStore.select"), raw),
-    { reads: ["__edd_e__"], attributes: ["data"] },
+    { reads: ["__edd_e__"], attributes: ["data"], hidden: [PURGE_TOKEN_ATTRIBUTE] },
   )
 
   /** Decode an event's wire `data` through the event schemas. */
@@ -6292,6 +6293,7 @@ export const makeStream = <
           commandSkPrefix,
           snapshotSk,
           sealed: SEALED_ATTRIBUTE,
+          makeToken: makeWriteToken,
           keys: streamKeyAttributes,
         },
         { maxRows, expectedVersion },

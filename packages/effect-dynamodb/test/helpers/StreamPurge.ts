@@ -12,6 +12,8 @@ import { DynamoClient, type DynamoClientService } from "../../src/DynamoClient.j
 import * as Entity from "../../src/Entity.js"
 import * as EventStore from "../../src/EventStore.js"
 import { itemBytes } from "../../src/internal/ItemSize.js"
+import { fromAttributeMap } from "../../src/Marshaller.js"
+import * as Query from "../../src/Query.js"
 import * as Table from "../../src/Table.js"
 import { type Around, gatedClient } from "./GatedClient.js"
 import { awsTransactionCanceled, DDB_ITEM_SIZE_UPDATE } from "./MockDynamoClient.js"
@@ -387,9 +389,18 @@ export const suite = (onTable: OnTable, connected: boolean) => {
             return send
           })
           const held = yield* pause(purge, at("fence"), "after")
-          expect((yield* stored(table, sk(1)))?.__edd_sealed__).toEqual({ BOOL: count === 1 })
-          expect((yield* stored(table, sk(count)))?.__edd_sealed__).toEqual({ BOOL: true })
-          expect((yield* stored(table, snap))?.__edd_sealed__).toEqual({ BOOL: true })
+          const first = yield* stored(table, sk(1))
+          const token = first?.__edd_pt__?.S
+          expect(token).toMatch(/^[0-9a-f]{32}$/)
+          expect(first?.__edd_sealed__).toEqual({ BOOL: count === 1 })
+          for (const key of [sk(count), snap]) {
+            expect(yield* stored(table, key)).toMatchObject({
+              __edd_sealed__: { BOOL: true },
+              __edd_pt__: { S: token },
+            })
+          }
+          if (count > 2) expect(yield* stored(table, sk(2))).not.toHaveProperty("__edd_pt__")
+          expect(yield* stored(table, `${command}write #0`)).not.toHaveProperty("__edd_pt__")
           expect(
             yield* Plain.append(id, [event(count + 1)], count).pipe(Effect.flip),
           ).toMatchObject(rejected(count))
@@ -411,6 +422,80 @@ export const suite = (onTable: OnTable, connected: boolean) => {
       ),
     )
   }
+
+  it.effect("keeps the purge token out of reads, projections and decoded stream images", () =>
+    run((table) =>
+      Effect.gen(function* () {
+        const stream = EventStore.makeStream({
+          ...base,
+          metadata: Schema.Struct({ by: Schema.String }),
+          snapshot: { schema: state, mode: "inline" },
+        })
+        const metadata = { by: "writer" }
+        const data = event(1, "sealed")
+        const snapshot = { n: 1, text: "current" }
+        yield* stream.append(id, [data], 0, { seal: true, metadata, snapshot })
+        const before = yield* stream.read(id, consistent)
+        const latest = yield* Inline.readLatest(id, consistent)
+        expect(before[0]).toMatchObject({ data, metadata, sealed: true })
+        const held = yield* pause(Inline.purge(id), at("fence"), "after")
+        const row = (yield* stored(table, sk(1)))!
+        const token = row.__edd_pt__?.S
+        expect(token).toMatch(/^[0-9a-f]{32}$/)
+        expect((yield* stored(table, snap))?.__edd_pt__?.S).toBe(token)
+        expect(yield* stream.read(id, consistent)).toStrictEqual(before)
+        expect(yield* Inline.read(id, consistent)).toStrictEqual(before)
+        expect(yield* Inline.readFrom(id, 0, consistent)).toStrictEqual(before)
+        expect(yield* Inline.readSnapshot(id)).toStrictEqual(latest.snapshot)
+        for (const verifySnapshot of [true, false]) {
+          expect(yield* Inline.readLatest(id, { ...consistent, verifySnapshot })).toStrictEqual(
+            latest,
+          )
+        }
+        const query = Inline.query.events(id).pipe(Query.consistentRead)
+        expect(yield* Query.collect(query)).toStrictEqual(before)
+        expect(yield* query.pipe(Query.select(["version", "__edd_pt__"]), Query.collect)).toEqual([
+          { version: 1 },
+        ])
+        // A projection may copy the selected fields before returning them.
+        expect(
+          yield* Query.collect(
+            Query.selectProjected(query, [["version"], ["__edd_pt__"]], (raw) => ({ ...raw })),
+          ),
+        ).toEqual([{ version: 1 }])
+        expect(
+          yield* query.pipe(
+            Query.selectPaths([["data"], ["metadata"], ["__edd_pt__"]]),
+            Query.collect,
+          ),
+        ).toEqual([{ data: { ...data }, metadata }])
+        for (const image of [row, fromAttributeMap(row)]) {
+          expect(Option.getOrThrow(yield* Inline.decodeStreamImage(image))).toStrictEqual(before[0])
+          expect(
+            Option.getOrThrow(yield* Inline.decodeStreamImage(image, { raw: true })),
+          ).toStrictEqual({ ...before[0], rawData: { ...data } })
+        }
+        const evolved: Array<unknown> = []
+        const projection = EventStore.projection({
+          stream,
+          readModel: Proofs,
+          key: (key) => ({ id: key.id }),
+          initial: (key) => ({ id: key.id, head: 0 }),
+          checkpoint: "head",
+          evolve: (state, event) => {
+            evolved.push(event)
+            return Effect.succeed(state)
+          },
+        })
+        yield* projection.processBatch(
+          [{ eventName: "INSERT", dynamodb: { SequenceNumber: "1", NewImage: row } }],
+          { source: "lambda" },
+        )
+        expect(evolved).toStrictEqual(before)
+        expect(yield* held.resume).toMatchObject(empty)
+      }),
+    ),
+  )
 
   for (const piece of [0, 1, 2, 3]) {
     it.effect(
@@ -550,15 +635,51 @@ export const suite = (onTable: OnTable, connected: boolean) => {
     ),
   )
 
-  it.effect("two parallel purges both finish and only one closing commits", () =>
+  it.effect("a losing opener adopts the winning token without overwriting it", () =>
     run((table) =>
       Effect.gen(function* () {
         yield* seed(4)
+        const proposed: Array<string> = []
+        const checked: Array<string> = []
+        const delayed = yield* pause(
+          withGate(Inline.purge(id), (op, input, send) => {
+            if (op !== "transactWriteItems") return send
+            const items = (input as TransactWriteItemsCommandInput).TransactItems!
+            if (phase(input) === "fence")
+              proposed.push(items[0]!.Update!.ExpressionAttributeValues![":token"]!.S!)
+            if (phase(input) === "piece")
+              checked.push(items.at(-1)!.ConditionCheck!.ExpressionAttributeValues![":token"]!.S!)
+            return send
+          }),
+          at("fence"),
+        )
+        const winner = yield* pause(Inline.purge(id), at("fence"), "after")
+        const token = (yield* stored(table, sk(1)))!.__edd_pt__!.S!
+        expect(yield* delayed.resume).toMatchObject({ ...empty, rows: { events: 4 } })
+        expect(proposed).toHaveLength(1)
+        expect(proposed[0]).not.toBe(token)
+        expect(checked).toEqual([token, token])
+        expect(yield* winner.resume).toMatchObject(empty)
+        yield* cleared()
+      }),
+    ),
+  )
+
+  it.effect("two calls adopt one standing fence and both finish with only one closing commit", () =>
+    run((table) =>
+      Effect.gen(function* () {
+        yield* seed(4)
+        const opener = yield* pause(Inline.purge(id), at("fence"), "after")
+        const token = (yield* stored(table, sk(1)))!.__edd_pt__!.S!
+        yield* opener.interrupt
         let attempted = 0
         let committed = 0
         const purge = () =>
           withGate(Inline.purge(id), (op, input, send) => {
-            if (op !== "transactWriteItems" || phase(input) !== "closing") return send
+            if (op !== "transactWriteItems") return send
+            expect(phase(input)).not.toBe("fence")
+            if (phase(input) !== "closing") return send
+            expect(input.TransactItems[0].Delete.ExpressionAttributeValues[":token"].S).toBe(token)
             attempted++
             return Effect.tap(send, () =>
               Effect.sync(() => {
@@ -575,6 +696,75 @@ export const suite = (onTable: OnTable, connected: boolean) => {
       }),
     ),
   )
+
+  for (const atHead of [true, false]) {
+    it.effect(
+      `remembers the first token read on the ${atHead ? "head" : "snapshot"} across reuse`,
+      () =>
+        run((table) =>
+          Effect.gen(function* () {
+            yield* seed(3)
+            const opener = yield* pause(Inline.purge(id), at("fence"), "after")
+            yield* opener.interrupt
+            // A head past the fence has no token. The snapshot is then the
+            // first row from which the reader learns the purge's identity.
+            if (!atHead) yield* Plain.append(id, [event(4)], 3, { headProof: "none" })
+            const held = yield* pause(
+              Inline.purge(id, { expectedVersion: atHead ? 3 : 4 }),
+              (op, input) =>
+                atHead
+                  ? op === "query" && input.ScanIndexForward === false
+                  : op === "getItem" && input.Key.sk.S === snap,
+              "after",
+            )
+            expect(yield* Inline.purge(id)).toMatchObject(empty)
+            yield* seed(2)
+            const before = yield* partition(table)
+            expect(yield* held.resume).toMatchObject(recreated)
+            expect(yield* partition(table)).toEqual(before)
+          }),
+        ),
+    )
+  }
+
+  it.effect("checks the token before reporting more work at the maxRows boundary", () =>
+    run((table) =>
+      Effect.gen(function* () {
+        yield* seed(4)
+        const held = yield* pause(Inline.purge(id, { maxRows: 1 }), at("piece"), "after")
+        expect(yield* Inline.purge(id)).toMatchObject(empty)
+        yield* seed(4)
+        const before = yield* partition(table)
+        expect(yield* held.resume).toMatchObject({ ...recreated, rows: { events: 1 } })
+        expect(yield* partition(table)).toEqual(before)
+      }),
+    ),
+  )
+
+  for (const stage of ["piece", "closing"] as const) {
+    it.effect(`recognizes reuse when the last ${stage} attempt loses its fence`, () =>
+      run((table) =>
+        Effect.gen(function* () {
+          yield* seed(4)
+          let attempts = 0
+          const held = yield* pause(
+            withGate(Inline.purge(id), (op, input, send) =>
+              op === "transactWriteItems" && phase(input) === stage && ++attempts < 3
+                ? failTransaction("TransactionConflict")
+                : send,
+            ),
+            at(stage, 3),
+          )
+          expect(yield* Inline.purge(id)).toMatchObject(empty)
+          yield* seed(4)
+          const before = yield* partition(table)
+          expect(yield* held.resume).toMatchObject(recreated)
+          expect(attempts).toBe(3)
+          expect(yield* partition(table)).toEqual(before)
+        }),
+      ),
+    )
+  }
 
   for (const before of ["commands", "snapshot", "closed", "budget spent"] as const) {
     it.effect(`protects event 1 and its sentinel when the id is reused (${before})`, () =>
@@ -621,6 +811,25 @@ export const suite = (onTable: OnTable, connected: boolean) => {
       }),
     ),
   )
+
+  for (const changed of ["head", "snapshot"] as const) {
+    it.effect(`a delayed extension of the ${changed} cannot stamp a same-head replacement`, () =>
+      run((table) =>
+        Effect.gen(function* () {
+          yield* seed(4)
+          expect((yield* Inline.purge(id, { maxRows: 1 })).complete).toBe(false)
+          if (changed === "head") yield* Plain.append(id, [event(5)], 4, { headProof: "none" })
+          else yield* Inline.writeSnapshot(id, { n: 5, text: "later" }, 5)
+          const held = yield* pause(Inline.purge(id), at("fence"))
+          expect(yield* Inline.purge(id)).toMatchObject(empty)
+          yield* seed(changed === "head" ? 5 : 4)
+          const before = yield* partition(table)
+          expect(yield* held.resume).toMatchObject(recreated)
+          expect(yield* partition(table)).toEqual(before)
+        }),
+      ),
+    )
+  }
 
   for (const count of [4, 6]) {
     it.effect(`a stale piece cannot touch a re-created stream at version ${count}`, () =>

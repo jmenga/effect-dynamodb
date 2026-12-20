@@ -7954,30 +7954,35 @@ pointer remains. An offloading stream requires escaped keys and a store.
   items and application records alone. Command idempotency ends with its sentinel.
 - **Start condition.** `expectedVersion` checks the head on each pass until the first
   committed table write or first store `delete` sent. A `VersionConflict` means this
-  call wrote nothing. It can also mean that another purge, whose fence this call
-  saw, closed and the id was reused at another head. Skip the check without a head
-  or while a purge is in progress (the marked oldest event is below the head).
-  Invalid bounds are `[EDD-9196]`.
+  call wrote nothing. Skip the check without a head or on a purge in progress.
+  A seal alone still requires the check. Invalid bounds are `[EDD-9196]`.
 - **The fence retires the stream.** One transaction checks that the head's successor
   is absent and sets `__edd_sealed__` to `true` on the head and any snapshot and to
-  `false` on a distinct oldest event, preserving a real seal there. A present marker
-  stops the contiguity check, but only `true` reads as a seal. Existing appends and
+  `false` on a distinct oldest event, preserving a real seal there. The same transaction
+  sets one fresh `__edd_pt__` on all those rows, including any already sealed. This
+  stream-owned token uses the write-token generator (128 random bits, 32 hex digits).
+  A racing opener cannot overwrite it. A call adopts the first token it sees or commits
+  and keeps it across retries. Extending the fence to a new head or snapshot checks
+  the oldest event's mark and token. The marker stops the contiguity check, but only
+  `true` reads as a seal. Readers and projections omit the token. Existing appends and
   reads send their unchanged requests. A command load that finds a seal skips the fold
   before refusing the command, since a partially purged history can have gaps.
 - **Bounded progress.** Each transaction deletes up to 99 middle events in ascending
-  order or up to 99 sentinels and checks the oldest event's observed mark. Every
+  order or up to 99 sentinels and checks the oldest event's mark and token. Every
   remaining unmarked event keeps its successor. No cooperative writer can land between
   requests. A snapshot replacement can reopen a snapshot proof. Old writers, record
   proofs and `headProof: "none"` can bypass the fence. Re-read and conditionally delete
-  the two ends and snapshot together, still checking the head's successor. With no
-  events, guard stray deletes by event 1's absence. `maxRows` limits the middle events,
-  sentinels and strays per call, with no default limit. The fence, closing and store
-  step are outside the bound. Conditional failures and transaction conflicts re-read
-  the ends for up to three attempts per transaction. Pure throttling cancellations
-  retry the same transaction up to five times with jittered exponential backoff.
-- **Objects before rows.** After seeing the fence again, delete each piece's own
-  versions before committing its row deletes. The same holds for the closing, with
-  the oldest event read last. A retired row can name a missing version, so a read can
+  the two ends and snapshot together, requiring the token on each row and checking
+  the head's successor. With no events, guard stray deletes by event 1's absence.
+  `maxRows` limits the middle events, sentinels and strays per call, with no default
+  limit. The fence, closing and store step are outside the bound. Conditional failures
+  and transaction conflicts re-read the ends for up to three attempts per transaction.
+  Pure throttling cancellations retry the same transaction up to five times with
+  jittered exponential backoff.
+- **Objects before rows.** After reading the pointers and confirming the same mark
+  and token on the oldest event, delete each piece's own versions before committing
+  its row deletes. For the closing, read the oldest event last and check all tokens.
+  A retired row can name a missing version, so a read can
   fail with the store error. The only recovery is to finish purging. On a store with
   `list`, the finishing call takes the time before reading all partition references
   consistently, then lists the family under the current prefix and any earlier ones
@@ -7991,15 +7996,14 @@ pointer remains. An offloading stream requires escaped keys and a store.
   progress. A final consistent read giving `complete: true, recreated: false` found no
   stream rows. Subsequent consistent reads answer as for an unused id until a new
   write. Event 1 found after closing means `complete: true, recreated: true` and ends
-  the loop. A call that has seen a fence never fences an unmarked replacement stream.
+  the loop. At the row or retry bound, a call that holds a token checks the fence
+  again before returning `complete: false`.
 
-Keep the id unused until all calls return and purge redeliveries have stopped.
-A later call targets the stream it finds. A call still running when the id is reused
-can purge the new stream too. Before it sees a fence it purges what it finds.
-A stale closing can delete a stream begun as one sealing event. If another purge
-fences a replacement with matching ends, a stale closing can delete both ends while
-the middle remains, reopening it to appends. Rows deleted by key can leave young
-versions for a sweep.
+Once a call has seen or committed a fence it leaves a replacement and its objects
+intact, even at identical versions. A new stream has no purge token, even if its first
+event seals it. A purge of that stream has its own token. A fresh or redelivered call
+and a call still without a fence target the stream they find. Wait for those calls to
+finish before reusing an id. A new stream can reach the same `expectedVersion`.
 
 Copies need a distinct table name or bucket. On Global Tables stop writers in every
 region, let replication settle, purge in one region and clean up other regions' stores
@@ -8007,7 +8011,7 @@ after row deletion replicates. Backups, exports and change feed records have ind
 retention.
 
 See [the stream purge design](docs/designs/stream-purge.md) for the writer verdicts,
-interruption points and limits, especially repeated marks and regional replication.
+interruption points and limits, including id reuse and regional replication.
 
 ### Large Commands — Stepped Commands
 
@@ -9584,7 +9588,7 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9061` | `internal/TransactableOps.ts` | An `update` of an entity with `vectorIndexes` in a transaction — recomputing the embedding needs the `Embedder` service, which the transact path does not provide |
 | `EDD-9062` | `EventStore.ts` | `snapshot.mode` is neither `"after-append"` nor `"inline"` |
 | `EDD-9063` | `EventStore.ts` | Malformed stream index: a `type` other than `"lsi"` / `"gsi"`, a `gsi` without `pk`, an `lsi` with `pk`, `partition` or `snapshot`, an empty `index` / `sk` / `pk`, a `key` / `partition` / `snapshot` that is not a function, a `snapshot` without `partition` or on a stream without a snapshot config, a `projection` other than `"all"` / `"withoutMetadata"` / `"keys"`, or a member an index entry does not declare |
-| `EDD-9064` | `EventStore.ts` | A stream index attribute collides with an attribute the stream writes itself (`pk`, `sk`, `__edd_e__`, `streamId`, `version`, `eventType`, `data`, `metadata`, `timestamp`, `asOfVersion`, `state`, `commandId`, `_ttl`, `__edd_sealed__`) |
+| `EDD-9064` | `EventStore.ts` | A stream index attribute collides with an attribute the stream writes itself (`pk`, `sk`, `__edd_e__`, `streamId`, `version`, `eventType`, `data`, `metadata`, `timestamp`, `asOfVersion`, `state`, `commandId`, `_ttl`, `__edd_sealed__`, `__edd_wt__`, `__edd_pt__`, `__edd_moved__`) |
 | `EDD-9065` | `EventStore.ts` | Two indexes of one stream share a physical index name or an attribute, or a GSI's `pk` and `sk` are the same attribute |
 | `EDD-9066` | `EventStore.ts` | `readIndex` / `query.index` called with a name the stream does not declare (a defect; unreachable from typed code) |
 | `EDD-9067` | `EventStore.ts` | `indexDefinitions` given two streams that define the same physical index differently (type, key attributes or projection); a derived partition or snapshot entry is not part of the definition |
