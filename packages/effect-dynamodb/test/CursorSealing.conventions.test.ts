@@ -49,3 +49,8 @@ it("documents the layerConfig code change from M1 to M2", () => {
   expect(section(3)).toMatch(/Config<string>.*M1.*M2.*code change/)
   expect(guide).toMatch(/M1 to M2.*`seal`.*code deployment.*acceptUnsealed/)
 })
+
+it("names the unguarded wire helpers and both ways to seal a new page", () => {
+  expect(limit(20)).toMatch(/CursorWire\.ts.*Query\.execute.*CursorSeal\.sealPage/)
+  expect(section(7)).toContain("named limit 20")
+})

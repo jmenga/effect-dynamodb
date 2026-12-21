@@ -285,7 +285,9 @@ of `internal/Cursor.js` in `src`, in any form: a namespace (`Query.ts`'s `Cursor
 imported, outside the allow-listed functions (today seven sites, each behind the seal or the open). It
 does the same for `CursorSeal.withoutSealing` and `CursorSeal.acceptingOpened` (the two `EventStore`
 reads; the planned list of #305). So a new emitter, acceptor or bypass can't skip sealing unnoticed,
-whatever its import looks like.
+whatever its import looks like. It doesn't check `internal/CursorWire.ts`, whose base64 and wire
+helpers the planners and `rekey`'s operator token use. Cursor text built from them on a new page
+path outside `Query.execute` would not be noticed (named limit 20).
 
 ## 8. Rollout and rotation
 
@@ -879,3 +881,7 @@ Recorded 2026-12-21.
     refusal is reported. So a query refused for a key value no key can hold (`EDD-9096` and the
     like) that also carries a cursor which doesn't open fails with the cursor's `EDD-9094` refusal,
     where 1.52.0 reported the key's. Both are `ValidationError`s, and nothing is sent either way.
+20. **The guard checks the codec and skips the wire helpers.** `internal/CursorWire.ts` (base64,
+    base64url, wire keys) is imported by the codec, the seal, `RangePlanner` and `Rekey` without a
+    guard. A new page path must return its cursor through `Query.execute` or call
+    `CursorSeal.sealPage` itself. The guard can't see one that builds text from the wire helpers.
