@@ -1,0 +1,1140 @@
+{
+  "cases": [
+    {
+      "name": "legacy",
+      "cursor": "eyJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wMSJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifSwiZ3NpMXBrIjp7IlMiOiIkcGFnaW5nI3YxI2FjdGl2aXR5I2FjY291bnRpZF9hLTEifSwiZ3NpMXNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZV8xI2RldmljZWlkX2QtMDEifX0=",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-01"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi1pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              },
+              "gsi1sk": {
+                "S": "$paging#v1#device_1#deviceid_d-01"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "binary",
+      "cursor": "v2.eyJ2IjoyLCJrIjp7InBrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZSNkZXZpY2VpZF9kLTA3In0sInNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZSJ9LCJnc2kzcGsiOnsiUyI6IiRwYWdpbmcjdjEjZGV2aWNlI2FjY291bnRpZF9hLTEifSwiZ3NpM3NrIjp7IkIiOiJPdz09In19fQ",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi3",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi3pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi3",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi3pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-07"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi3pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              "gsi3sk": {
+                "B": {
+                  "0": 59
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "cursor": "eyJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wMyJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifSwiZ3NpMXBrIjp7IlMiOiIkcGFnaW5nI3YxI2FjdGl2aXR5I2FjY291bnRpZF9hLTEifSwiZ3NpMXNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZV8xI2RldmljZWlkX2QtMDMifX0=",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0) AND (#e0 = :e1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#e0": "fleet",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":e1": {
+                "S": "f-1"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 4,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0) AND (#e0 = :e1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#e0": "fleet",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":e1": {
+                "S": "f-1"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 4,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-03"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi1pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              },
+              "gsi1sk": {
+                "S": "$paging#v1#device_1#deviceid_d-03"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "overread",
+      "cursor": "eyJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wMSJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifSwiZ3NpMXBrIjp7IlMiOiIkcGFnaW5nI3YxI2FjdGl2aXR5I2FjY291bnRpZF9hLTEifSwiZ3NpMXNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZV8xI2RldmljZWlkX2QtMDEifX0=",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0) AND (#e0 = :e1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#e0": "fleet",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":e1": {
+                "S": "f-2"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 6,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0) AND (#e0 = :e1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#e0": "fleet",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":e1": {
+                "S": "f-2"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 6,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-01"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi1pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              },
+              "gsi1sk": {
+                "S": "$paging#v1#device_1#deviceid_d-01"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "scan",
+      "cursor": "eyJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wMSJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifX0=",
+      "sent": [
+        {
+          "command": "Scan",
+          "input": {
+            "TableName": "paging",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              }
+            },
+            "Limit": 2
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Scan",
+          "input": {
+            "TableName": "paging",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              }
+            },
+            "Limit": 2,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-01"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "collection",
+      "cursor": "eyJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wMSJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifSwiZ3NpMXBrIjp7IlMiOiIkcGFnaW5nI3YxI2FjdGl2aXR5I2FjY291bnRpZF9hLTEifSwiZ3NpMXNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZV8xI2RldmljZWlkX2QtMDEifX0=",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0, :et1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":et1": {
+                "S": "Notice"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi1",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0, :et1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi1pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":et1": {
+                "S": "Notice"
+              },
+              ":pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-01"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi1pk": {
+                "S": "$paging#v1#activity#accountid_a-1"
+              },
+              "gsi1sk": {
+                "S": "$paging#v1#device_1#deviceid_d-01"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "history",
+      "cursor": "eyJwayI6eyJTIjoiJHBhZ2luZyN2MSNyZWFkaW5nI2RldmljZWlkX2QtMDAifSwic2siOnsiUyI6IiRwYWdpbmcjdjEjcmVhZGluZyNlIzAwMDAwMDAwMDAwMDAwMDEifX0=",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "pk",
+              "#sk": "sk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Reading"
+              },
+              ":pk": {
+                "S": "$paging#v1#reading#deviceid_d-00"
+              },
+              ":sk": {
+                "S": "$paging#v1#reading#e#"
+              }
+            },
+            "Limit": 1,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "pk",
+              "#sk": "sk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Reading"
+              },
+              ":pk": {
+                "S": "$paging#v1#reading#deviceid_d-00"
+              },
+              ":sk": {
+                "S": "$paging#v1#reading#e#"
+              }
+            },
+            "Limit": 1,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#reading#deviceid_d-00"
+              },
+              "sk": {
+                "S": "$paging#v1#reading#e#0000000000000001"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "skip",
+      "cursor": "v2.eyJ2IjoyLCJmIjoiMDg3MDQwNDkiLCJzIjoic2tpcC1zY2FuIiwidCI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZmxlZXRfZi0xIyJ9LCJrIjp7InBrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZSNkZXZpY2VpZF9kLTA3In0sInNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZSJ9LCJnc2kycGsiOnsiUyI6IiRwYWdpbmcjdjEjZGV2aWNlI2FjY291bnRpZF9hLTEifSwiZ3NpMnNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZSNmbGVldF9mLTEjeF8wMDAwMDAwMDAwMDAwMDA3In19fQ",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi2",
+            "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+            "ProjectionExpression": "#sk",
+            "ExpressionAttributeNames": {
+              "#pk": "gsi2pk",
+              "#sk": "gsi2sk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              ":sk1": {
+                "S": "$paging#v1#device#"
+              },
+              ":sk2": {
+                "S": "$paging#v1#device#￿"
+              }
+            },
+            "Limit": 1,
+            "ScanIndexForward": true
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi2",
+            "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi2pk",
+              "#sk": "gsi2sk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              ":sk1": {
+                "S": "$paging#v1#device#fleet_f-1#x_0000000000000001"
+              },
+              ":sk2": {
+                "S": "$paging#v1#device#fleet_f-1#￿"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi2",
+            "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi2pk",
+              "#sk": "gsi2sk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              ":sk1": {
+                "S": "$paging#v1#device#fleet_f-1#x_0000000000000001"
+              },
+              ":sk2": {
+                "S": "$paging#v1#device#fleet_f-1#￿"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-07"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi2pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              "gsi2sk": {
+                "S": "$paging#v1#device#fleet_f-1#x_0000000000000007"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "jump",
+      "cursor": "v2.eyJ2IjoyLCJmIjoiM2JlMzQ3NzIiLCJzIjoianVtcCIsImsiOnsiZ3NpM3BrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZSNhY2NvdW50aWRfYS0xIn0sImdzaTNzayI6eyJCIjoiT3c9PSJ9LCJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wNyJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifX19",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi3",
+            "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+            "FilterExpression": "#eddE IN (:et0) AND (#e0 >= :e1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#e0": "x",
+              "#pk": "gsi3pk",
+              "#sk": "gsi3sk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":e1": {
+                "N": "1"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              ":sk1": {
+                "B": {
+                  "0": 2
+                }
+              },
+              ":sk2": {
+                "B": {
+                  "0": 255
+                }
+              }
+            },
+            "Limit": 16,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi3",
+            "KeyConditionExpression": "#pk = :pk AND #sk BETWEEN :sk1 AND :sk2",
+            "FilterExpression": "#eddE IN (:et0) AND (#e0 >= :e1)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#e0": "x",
+              "#pk": "gsi3pk",
+              "#sk": "gsi3sk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":e1": {
+                "N": "1"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              ":sk1": {
+                "B": {
+                  "0": 59
+                }
+              },
+              ":sk2": {
+                "B": {
+                  "0": 255
+                }
+              }
+            },
+            "Limit": 16,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "gsi3pk": {
+                "S": "$paging#v1#device#accountid_a-1"
+              },
+              "gsi3sk": {
+                "B": {
+                  "0": 59
+                }
+              },
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-07"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "shards",
+      "cursor": "v2.eyJ2IjoyLCJmIjoiNTZhOTMxZmMiLCJzIjoia2V5IiwieiI6WzAseyJnc2k0c2siOnsiUyI6IiRwYWdpbmcjdjEjZGV2aWNlI3hfMDAwMDAwMDAwMDAwMDAwMSJ9LCJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wMSJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifX0seyJwayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UjZGV2aWNlaWRfZC0wMiJ9LCJzayI6eyJTIjoiJHBhZ2luZyN2MSNkZXZpY2UifSwiZ3NpNHNrIjp7IlMiOiIkcGFnaW5nI3YxI2RldmljZSN4XzAwMDAwMDAwMDAwMDAwMDIifX1dLCJjIjoiNTc0NGY5NmIifQ",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi4",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi4pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#!3.0#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi4",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi4pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#!3.1#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi4",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi4pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#!3.2#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi4",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi4pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#!3.0#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi4",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi4pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#!3.1#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "gsi4sk": {
+                "S": "$paging#v1#device#x_0000000000000001"
+              },
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-01"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi4pk": {
+                "S": "$paging#v1#device#!3.1#accountid_a-1"
+              }
+            }
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi4",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi4pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#!3.2#accountid_a-1"
+              }
+            },
+            "Limit": 2,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-02"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi4sk": {
+                "S": "$paging#v1#device#x_0000000000000002"
+              },
+              "gsi4pk": {
+                "S": "$paging#v1#device#!3.2#accountid_a-1"
+              }
+            }
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi4",
+            "KeyConditionExpression": "#pk = :pk",
+            "FilterExpression": "#eddE IN (:et0)",
+            "ExpressionAttributeNames": {
+              "#eddE": "__edd_e__",
+              "#pk": "gsi4pk"
+            },
+            "ExpressionAttributeValues": {
+              ":et0": {
+                "S": "Device"
+              },
+              ":pk": {
+                "S": "$paging#v1#device#!3.1#accountid_a-1"
+              }
+            },
+            "Limit": 1,
+            "ScanIndexForward": true,
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#device#deviceid_d-04"
+              },
+              "sk": {
+                "S": "$paging#v1#device"
+              },
+              "gsi4pk": {
+                "S": "$paging#v1#device#!3.1#accountid_a-1"
+              },
+              "gsi4sk": {
+                "S": "$paging#v1#device#x_0000000000000004"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list",
+      "cursor": "eyJwayI6eyJTIjoiJHBhZ2luZyN2MSNmbGVldCNhIn0sInNrIjp7IlMiOiIkcGFnaW5nI3YxI2ZsZWV0In0sImdzaTVwayI6eyJTIjoiJHBhZ2luZyN2MSNmbGVldGxpc3QjYS0xIn0sImdzaTVzayI6eyJTIjoiJHBhZ2luZyN2MSNmbGVldGxpc3QjYWxwaGEifX0=",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi5",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "gsi5pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleetlist#a-1"
+              }
+            },
+            "Limit": 1
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleet#a"
+              }
+            }
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi5",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "gsi5pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleetlist#a-1"
+              }
+            },
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#fleet#a"
+              },
+              "sk": {
+                "S": "$paging#v1#fleet"
+              },
+              "gsi5pk": {
+                "S": "$paging#v1#fleetlist#a-1"
+              },
+              "gsi5sk": {
+                "S": "$paging#v1#fleetlist#alpha"
+              }
+            },
+            "Limit": 1
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleet#b"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "unicodeList",
+      "cursor": "v2.eyJ2IjoyLCJrIjp7InBrIjp7IlMiOiIkcGFnaW5nI3YxI2ZsZWV0I2IifSwic2siOnsiUyI6IiRwYWdpbmcjdjEjZmxlZXQifSwiZ3NpNXBrIjp7IlMiOiIkcGFnaW5nI3YxI2ZsZWV0bGlzdCNhLTEifSwiZ3NpNXNrIjp7IlMiOiIkcGFnaW5nI3YxI2ZsZWV0bGlzdCNi5pel5pysIn19fQ",
+      "sent": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi5",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "gsi5pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleetlist#a-1"
+              }
+            },
+            "Limit": 2
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleet#a"
+              }
+            }
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleet#b"
+              }
+            }
+          }
+        }
+      ],
+      "resumed": [
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "IndexName": "gsi5",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "gsi5pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleetlist#a-1"
+              }
+            },
+            "ExclusiveStartKey": {
+              "pk": {
+                "S": "$paging#v1#fleet#b"
+              },
+              "sk": {
+                "S": "$paging#v1#fleet"
+              },
+              "gsi5pk": {
+                "S": "$paging#v1#fleetlist#a-1"
+              },
+              "gsi5sk": {
+                "S": "$paging#v1#fleetlist#b日本"
+              }
+            },
+            "Limit": 2
+          }
+        },
+        {
+          "command": "Query",
+          "input": {
+            "TableName": "paging",
+            "KeyConditionExpression": "#pk = :pk",
+            "ExpressionAttributeNames": {
+              "#pk": "pk"
+            },
+            "ExpressionAttributeValues": {
+              ":pk": {
+                "S": "$paging#v1#fleet#c"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "refusals": [
+    {
+      "cursor": "%%%",
+      "query": {
+        "entityType": "Device",
+        "operation": "query.startFrom",
+        "cause": "[EDD-9094] The cursor does not belong to this query: it is not a cursor a query returned. A cursor resumes only the query that returned it — the same index, pinned composites, .within() bounds and direction.",
+        "_tag": "ValidationError"
+      },
+      "list": {
+        "entityType": "Fleet",
+        "operation": "list",
+        "cause": "[EDD-9094] Aggregate \"Fleet\": the cursor is not one a list returned. A cursor is opaque: pass back the text of a previous `list` result's `cursor`, unchanged, to the same list. Nothing was sent.",
+        "_tag": "ValidationError"
+      },
+      "sent": []
+    },
+    {
+      "cursor": "v2.!",
+      "query": {
+        "entityType": "Device",
+        "operation": "query.startFrom",
+        "cause": "[EDD-9094] The cursor does not belong to this query: it is not a cursor a query returned. A cursor resumes only the query that returned it — the same index, pinned composites, .within() bounds and direction.",
+        "_tag": "ValidationError"
+      },
+      "list": {
+        "entityType": "Fleet",
+        "operation": "list",
+        "cause": "[EDD-9094] Aggregate \"Fleet\": the cursor is not one a list returned. A cursor is opaque: pass back the text of a previous `list` result's `cursor`, unchanged, to the same list. Nothing was sent.",
+        "_tag": "ValidationError"
+      },
+      "sent": []
+    },
+    {
+      "cursor": "e30=",
+      "query": {
+        "entityType": "Device",
+        "operation": "query.startFrom",
+        "cause": "[EDD-9094] The cursor does not belong to this query: it is not a cursor a query returned. A cursor resumes only the query that returned it — the same index, pinned composites, .within() bounds and direction.",
+        "_tag": "ValidationError"
+      },
+      "list": {
+        "entityType": "Fleet",
+        "operation": "list",
+        "cause": "[EDD-9094] Aggregate \"Fleet\": the cursor is not one a list returned. A cursor is opaque: pass back the text of a previous `list` result's `cursor`, unchanged, to the same list. Nothing was sent.",
+        "_tag": "ValidationError"
+      },
+      "sent": []
+    }
+  ]
+}
