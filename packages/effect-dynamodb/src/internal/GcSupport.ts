@@ -8,7 +8,9 @@
  *   member computes from its own physical table name and the row's partition
  *   and family, whatever leading prefix stands in front of them (an earlier
  *   `offload.prefix` or store prefix keeps a version own). Any other pointer a
- *   row holds is **foreign**: never a candidate, never listed, never deleted.
+ *   row holds is **foreign**. GC and entity purge leave it alone. Stream
+ *   purge can explicitly delete the pinned version before its row, without
+ *   adding any foreign prefix to the listing here.
  * - **Holders.** Every pointer-shaped value on any top-level attribute of a
  *   row counts as a holder ({@link pointersOfRow}) — configured offloaded
  *   attribute or not — so a field whose `external` was switched off (§4.7)

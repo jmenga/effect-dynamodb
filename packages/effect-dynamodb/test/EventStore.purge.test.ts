@@ -255,6 +255,14 @@ describe("stream purge", () => {
           expect(String(error.cause)).toContain(String(value))
         }
       }
+      for (const deleteForeign of ["true", "false", 1, 0, null]) {
+        // @ts-expect-error untyped callers cannot opt in with a truthy value
+        const error = yield* Inline.purge(id, { deleteForeign }).pipe(Effect.flip)
+        expect(error._tag).toBe("ValidationError")
+        if (error._tag !== "ValidationError") continue
+        expect(String(error.cause)).toContain("[EDD-9196] deleteForeign")
+        expect(String(error.cause)).toContain(String(deleteForeign))
+      }
     }).pipe(
       Effect.provide(Layer.merge(mockDynamoClientLayer({}), Main.layer({ name: "main" })), {
         local: true,

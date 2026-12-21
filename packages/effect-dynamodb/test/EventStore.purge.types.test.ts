@@ -35,7 +35,7 @@ const id = { id: "a" }
 it.effect("purge preserves the stream id, error and service types on both handles", () =>
   Effect.gen(function* () {
     resetStore()
-    const options: EventStore.PurgeOptions = { maxRows: 1, expectedVersion: 0 }
+    const options: EventStore.PurgeOptions = { maxRows: 1, expectedVersion: 0, deleteForeign: true }
     const inline = Plain.purge(id, options)
     expectTypeOf<Effect.Error<typeof inline>>().toEqualTypeOf<Failure>()
     expectTypeOf<Effect.Services<typeof inline>>().toEqualTypeOf<DynamoClient | Table.TableConfig>()
@@ -66,14 +66,17 @@ it.effect("purge preserves the stream id, error and service types on both handle
   ),
 )
 
-it("rejects unknown options, a foreign deletion switch and misspelled ids", () => {
+it("rejects unknown options, non-boolean deleteForeign and misspelled ids", () => {
   // @ts-expect-error maxRows counts sentinels as well as events
   const events: EventStore.PurgeOptions = { maxEvents: 2 }
-  // @ts-expect-error foreign versions are only reported
+  // @ts-expect-error foreign is a report field
   const copied: EventStore.PurgeOptions = { foreign: "delete" }
+  // @ts-expect-error deleting foreign versions requires an explicit boolean
+  const invalid: EventStore.PurgeOptions = { deleteForeign: "true" }
   // @ts-expect-error the id is the same one append accepts
   const badId: Parameters<typeof Plain.purge>[0] = { other: "x" }
   expectTypeOf(events).toEqualTypeOf<EventStore.PurgeOptions>()
   expectTypeOf(copied).toEqualTypeOf<EventStore.PurgeOptions>()
+  expectTypeOf(invalid).toEqualTypeOf<EventStore.PurgeOptions>()
   expectTypeOf(badId).toEqualTypeOf<{ readonly id: string }>()
 })

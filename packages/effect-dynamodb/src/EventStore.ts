@@ -684,7 +684,7 @@ export type StreamWriteErrors<TOffloaded, Kind extends StreamOffloadKind = Strea
   ? never
   : BlobStoreError
 
-/** Bounds and initial head check for {@link EventStream.purge}. */
+/** Options for {@link EventStream.purge}. */
 export type PurgeOptions = {
   /**
    * At most this many rows deleted in pieces (events between the ends, command
@@ -701,6 +701,16 @@ export type PurgeOptions = {
    * leaves a replacement stream alone, whatever its version.
    */
   readonly expectedVersion?: number | undefined
+  /**
+   * Also delete foreign object versions named by the stream's rows. Defaults
+   * to false. Only the exact keys and version ids in the pointers are deleted
+   * through the current BlobStore. No foreign prefix is listed.
+   *
+   * **On a copied or restored table with a live source, this deletes the
+   * source's live data.** Use the same setting on every call,
+   * including retries. Once a row is gone, its pointer is gone too.
+   */
+  readonly deleteForeign?: boolean | undefined
 }
 
 /** Work processed by one call. Parallel or resumed calls can count the same deletes. */
@@ -711,13 +721,15 @@ export type PurgeReport = {
   readonly recreated: boolean
   /** Rows deleted by this call's committed transactions. */
   readonly rows: { readonly events: number; readonly snapshots: number; readonly commands: number }
-  /** Own versions listed, deleted (including before row deletion), and left as young. */
   readonly versions: {
+    /** Versions listed under this stream's own family. */
     readonly listed: number
+    /** Successful deletes, including opted-in foreign versions and versions already gone. */
     readonly deleted: number
+    /** Young unnamed uploads left for a sweep. */
     readonly retainedYoung: number
   }
-  /** Other tables' versions named by the deleted rows. Never deleted. */
+  /** Foreign versions this call left in the store. Empty with `deleteForeign: true`. */
   readonly foreign: ReadonlyArray<BlobRef>
 }
 
@@ -2666,12 +2678,15 @@ export interface EventStream<
   >
 
   /**
-   * Delete one stream's events, snapshot, command sentinels and own offloaded
+   * Delete one stream's events, snapshot, command sentinels and its own offloaded
    * versions. Stop writers and drain change-feed consumers first. Once fenced,
-   * the stream is retired and objects can go before their rows. Resume after
-   * failure and call again while `complete` is false. Once a call sees or
-   * commits a fence, it leaves a re-created stream alone. A fresh call, or
-   * one still without a fence, targets the stream it finds.
+   * the stream is retired. Each piece and the closing delete the named versions
+   * before the rows, regardless of age. Foreign versions are kept by default.
+   * On a restored table, `deleteForeign: true` can delete the source's live data.
+   * After a failure or while `complete` is false, call again with the same
+   * `deleteForeign` setting. Once a call sees or commits a fence, it leaves a
+   * re-created stream alone. A fresh call, or one still without a fence,
+   * targets the stream it finds.
    * See the offloaded storage guide's "Purging a stream".
    */
   purge(
@@ -6263,21 +6278,24 @@ export const makeStream = <
       const keysError = OffloadWrite.unescapedKeysError(operation, storeRequirements)
       if (keysError !== undefined)
         return yield* new ValidationError({ entityType, operation, cause: keysError })
-      const { maxRows, expectedVersion } = options ?? {}
-      const invalid = (name: string, value: number, range: string) =>
+      const { maxRows, expectedVersion, deleteForeign } = options ?? {}
+      const invalid = (name: keyof PurgeOptions, value: unknown, expected: string) =>
         new ValidationError({
           entityType,
           operation,
-          cause: `[EDD-9196] ${name} must be a ${range} safe integer, got ${String(value)}.`,
+          cause: `[EDD-9196] ${name} must be a ${expected}, got ${String(value)}.`,
         })
       if (maxRows !== undefined && (!Number.isSafeInteger(maxRows) || maxRows < 1)) {
-        return yield* invalid("maxRows", maxRows, "positive")
+        return yield* invalid("maxRows", maxRows, "positive safe integer")
       }
       if (
         expectedVersion !== undefined &&
         (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
       ) {
-        return yield* invalid("expectedVersion", expectedVersion, "non-negative")
+        return yield* invalid("expectedVersion", expectedVersion, "non-negative safe integer")
+      }
+      if (deleteForeign !== undefined && typeof deleteForeign !== "boolean") {
+        return yield* invalid("deleteForeign", deleteForeign, "boolean")
       }
       const pk = yield* gcSupport.partitionOfKey(streamId, operation)
       const { name: table } = yield* config.table.Tag
@@ -6296,7 +6314,7 @@ export const makeStream = <
           makeToken: makeWriteToken,
           keys: streamKeyAttributes,
         },
-        { maxRows, expectedVersion },
+        { maxRows, expectedVersion, deleteForeign },
       )
     })
 

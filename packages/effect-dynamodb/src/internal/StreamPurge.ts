@@ -409,6 +409,7 @@ export const purgeStream = (
     const rows = { events: 0, snapshots: 0, commands: 0 }
     const versions = { listed: 0, deleted: 0, retainedYoung: 0 }
     const foreign: Array<BlobRef> = []
+    const deleteForeign = options.deleteForeign === true
     const incomplete: PurgeReport = { complete: false, recreated: false, rows, versions, foreign }
     let remaining = options.maxRows ?? Infinity
     // A new piece has a fresh budget. A successful re-fence after the
@@ -454,9 +455,9 @@ export const purgeStream = (
         )
       })
 
-    // A version is owned by one row. Free it while that row can still name
-    // it on resumption, but only after observing the fence AFTER the row
-    // read. The closing already did this by reading the oldest event last.
+    // D8, D14. Free pinned versions while the rows still name them on
+    // resumption. A copy may share versions with its source. Only an explicit
+    // opt-in includes those refs, never their prefixes, in the store work.
     const remove = (batch: ReadonlyArray<Row>, binding: Binding) =>
       Effect.gen(function* () {
         const own: Array<BlobRef> = []
@@ -468,8 +469,9 @@ export const purgeStream = (
           const isState = row.__edd_e__?.S === s.member.snapshotType
           const pointer = Gc.pointerOf(isState ? row.state : row.data)
           if (pointer === undefined) continue
-          if (own.length === 0) state = isState
           const leading = Gc.leadingPrefix(pointer.ref.key, segment(), Gc.FAMILY_REST)
+          // Attribute for the first ref passed to storeFor, preferring own.
+          if (own.length === 0 && (leading !== undefined || copied.length === 0)) state = isState
           if (leading === undefined) copied.push(pointer.ref)
           else {
             own.push(pointer.ref)
@@ -480,10 +482,11 @@ export const purgeStream = (
           if (binding.kind !== "closing" && !(yield* stillBound(binding))) return false
           sawPointer = true
           const { store, ctx } = yield* storeFor(state, own[0] ?? copied[0])
-          if (own.length > 0) {
-            yield* Gc.deleteRefs(store, ctx, own)
-            versions.deleted += own.length
-          }
+          const refs = deleteForeign && copied.length > 0 ? own.concat(copied) : own
+          // BlobStore.delete is idempotent. A retry counts even a version
+          // the interrupted call already removed. Never fetch it first.
+          yield* Gc.deleteRefs(store, ctx, refs)
+          versions.deleted += refs.length
         }
         if (!(yield* transact(s, client, deletes(s, batch, binding), committed))) return false
         races[binding.kind] = 0
@@ -493,7 +496,7 @@ export const purgeStream = (
           else rows.commands++
         }
         if (binding.kind !== "closing") remaining -= batch.length
-        foreign.push(...copied)
+        if (!deleteForeign) foreign.push(...copied)
         named.push(...own)
         for (const prefix of families) prefixes.add(prefix)
         return true

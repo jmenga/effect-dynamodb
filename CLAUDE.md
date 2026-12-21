@@ -231,7 +231,7 @@ Don't:
 ### EventStore Operations
 
 - `stream.purge` (#308) uses the seal marker that append already checks. Keep every existing writer and reader request unchanged. A command load showing a seal skips `evolve` and refuses before `decide`, preserving duplicate-command precedence.
-- A fence retires the stream. Write one random `__edd_pt__` on every marked row, including an existing seal. Keep the first token seen or committed. Check the oldest event's mark and token for ascending pieces, fence extensions and object deletes, and each row's token when closing both ends and the snapshot together. Free objects before rows. Resume until `complete`. A call that saw the fence leaves a re-created stream alone. A call still without a fence targets the stream it finds. See `.claude/rules/eventstore.md`, `.claude/rules/storage.md` and `docs/designs/stream-purge.md`.
+- A fence retires the stream. Write one random `__edd_pt__` on every marked row, including an existing seal. Keep the first token seen or committed. Check the oldest event's mark and token for ascending pieces, fence extensions and object deletes, and each row's token when closing both ends and the snapshot together. Free named own versions regardless of age before their rows. Keep foreign refs by default. Only `deleteForeign: true` deletes the exact foreign versions, never by listing. Resume with the same setting until `complete`. A call that saw the fence leaves a re-created stream alone. A call still without a fence targets the stream it finds. See `.claude/rules/eventstore.md`, `.claude/rules/storage.md` and `docs/designs/stream-purge.md`.
 
 ## Documentation Code Examples
 

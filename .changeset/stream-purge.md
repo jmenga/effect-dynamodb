@@ -15,6 +15,11 @@ commits a purge fence, it leaves a replacement stream and its objects alone.
 Wait for calls that have yet to see a fence and for redeliveries to stop
 before reusing the id.
 
+Each piece and the closing delete named versions before their rows, even
+for recent uploads. A copied or restored table keeps and reports foreign
+versions by default. Set `deleteForeign: true` on every call only if no
+other table needs the pinned versions. This can delete the source's live data.
+
 When a load shows a seal, `commandHandler` now refuses the command before
 folding the events. This keeps a partial purge from passing a history with
 gaps to the reducer. Existing writers and readers send the same requests.

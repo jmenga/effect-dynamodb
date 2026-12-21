@@ -3,7 +3,7 @@ import { expect, it } from "@effect/vitest"
 import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import { isAwsTransactionCancelled } from "@effect-dynamodb/schema/Errors.js"
 import { crc64nvme } from "@effect-dynamodb/schema/internal/Crc64Nvme.js"
-import { Context, Effect, Layer, Stream } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import * as BlobGc from "../../src/BlobGc.js"
 import {
@@ -14,6 +14,7 @@ import {
 } from "../../src/BlobStore.js"
 import { DynamoClient } from "../../src/DynamoClient.js"
 import * as EventStore from "../../src/EventStore.js"
+import { refKey } from "../../src/internal/BlobCalls.js"
 import { familyPrefix, STREAM_FAMILY_SK } from "../../src/internal/BlobKeys.js"
 import { pointerOf, refsOfRows } from "../../src/internal/GcSupport.js"
 import type { TableConfig } from "../../src/Table.js"
@@ -61,11 +62,11 @@ const list = (store: BlobStoreService, prefix: string) =>
   Stream.runCollect(store.list!(prefix)).pipe(Effect.map((items) => items.map((item) => item.ref)))
 
 /** A completed upload whose row never landed. */
-const stray = (store: BlobStoreService, prefix: string) => {
+const upload = (store: BlobStoreService, key: string) => {
   const body = new TextEncoder().encode("unreferenced")
   return Effect.map(
     store.put({
-      key: `${prefix}${"a".repeat(32)}`,
+      key,
       body,
       contentLength: body.length,
       checksum: Effect.succeed({ algorithm: "crc64nvme", value: crc64nvme(body) }),
@@ -75,6 +76,9 @@ const stray = (store: BlobStoreService, prefix: string) => {
     (result) => result.ref,
   )
 }
+
+const stray = (store: BlobStoreService, prefix: string) =>
+  upload(store, `${prefix}${"a".repeat(32)}`)
 
 const unavailable = () => new BlobStoreFailure({ reason: "Unavailable", cause: "injected" })
 const failing = (
@@ -96,13 +100,36 @@ const failing = (
       }
 
 type Setup = { table: string; store: BlobStoreService; prefix: string }
+type Scenario<A> = (
+  setup: A,
+) => Effect.Effect<void, unknown, DynamoClient | TableConfig | BlobStore>
+
+// A restore copies the rows, preserving their pointers. The copy appends
+// under its own table name. Both the middle (2, 3, 4) and closing (1, 5,
+// snapshot) now name two foreign versions and one young version of their own.
+const restore = (source: string, setup: Setup) =>
+  Effect.gen(function* () {
+    const original = yield* EventStore.bind(Files).pipe(
+      Effect.provide(Main.layer({ name: source }), { local: true }),
+    )
+    yield* original.append(id, [large(1), large(2), large(3)], 0, {
+      snapshot: { n: 3, text: long },
+    })
+    const client = yield* DynamoClient
+    const sourceRows = yield* partition(source)
+    const foreign = [...refsOfRows(sourceRows).values()]
+    expect(foreign).toHaveLength(4)
+    for (const row of sourceRows) yield* client.putItem({ TableName: setup.table, Item: row })
+    yield* Files.append(id, [large(4), large(5)], 3)
+    expect(yield* list(setup.store, setup.prefix)).toHaveLength(2)
+    return { ...setup, original, foreign, sourcePrefix: family(source, setup.store.prefix) }
+  })
+
 export const offloadSuite = (
   onTable: OnTable,
   layer: (prefix: string) => Layer.Layer<BlobStore>,
 ) => {
-  const run = (
-    body: (setup: Setup) => Effect.Effect<void, unknown, DynamoClient | TableConfig | BlobStore>,
-  ) =>
+  const run = (body: Scenario<Setup>) =>
     onTable((table) =>
       Effect.gen(function* () {
         // S3 timestamps uploads with wall time. Only move the reader's clock
@@ -115,6 +142,11 @@ export const offloadSuite = (
           local: true,
         }),
       ),
+    )
+
+  const onCopy = (body: Scenario<Effect.Success<ReturnType<typeof restore>>>) =>
+    onTable((source) =>
+      run((setup) => Effect.flatMap(restore(source, setup), (copy) => body(copy))),
     )
 
   it.effect(
@@ -526,38 +558,238 @@ export const offloadSuite = (
   it.effect(
     "a restored table frees its own writes, reports every foreign ref and leaves the source readable",
     () =>
-      onTable((source) =>
-        run(({ table, store, prefix }) =>
-          Effect.gen(function* () {
-            const original = yield* EventStore.bind(Files).pipe(
-              Effect.provide(Main.layer({ name: source }), { local: true }),
-            )
-            yield* original.append(id, [large(1), large(2)], 0, { snapshot: { n: 2, text: long } })
-            const raw = yield* DynamoClient
-            const sourceRows = yield* partition(source)
-            expect(sourceRows).toHaveLength(3)
-            const foreign = [...refsOfRows(sourceRows).values()]
-            for (const row of sourceRows) yield* raw.putItem({ TableName: table, Item: row })
-            yield* Files.append(id, [large(3)], 2)
-            expect(yield* list(store, prefix)).toHaveLength(1)
-            yield* TestClock.adjust("2 hours")
-            const report = yield* Files.purge(id)
-            expect(report).toMatchObject({
-              ...empty,
-              rows: { events: 3, snapshots: 1 },
-              versions: { deleted: 1 },
-            })
-            expect(foreign).toHaveLength(3)
-            expect(report.foreign).toHaveLength(3)
-            expect(report.foreign).toEqual(expect.arrayContaining(foreign))
-            expect(yield* list(store, prefix)).toEqual([])
-            expect(yield* partition(table)).toEqual([])
-            expect(yield* original.read(id, consistent)).toHaveLength(2)
-            expect((yield* original.readSnapshot(id))._tag).toBe("Some")
-          }),
-        ),
+      onCopy(({ table, store, prefix, original, foreign }) =>
+        Effect.gen(function* () {
+          yield* TestClock.adjust("2 hours")
+          const report = yield* Files.purge(id)
+          expect(report).toMatchObject({
+            ...empty,
+            rows: { events: 5, snapshots: 1 },
+            versions: { listed: 0, deleted: 2, retainedYoung: 0 },
+          })
+          expect(report.foreign).toHaveLength(4)
+          expect(report.foreign).toEqual(expect.arrayContaining(foreign))
+          expect(yield* list(store, prefix)).toEqual([])
+          expect(yield* partition(table)).toEqual([])
+          expect(yield* original.read(id, consistent)).toHaveLength(3)
+          expect((yield* original.readSnapshot(id))._tag).toBe("Some")
+        }),
       ),
   )
+
+  it.effect("deleteForeign deletes only pinned versions, counting one already gone", () =>
+    onCopy(({ table, store, prefix, sourcePrefix, foreign }) =>
+      Effect.gen(function* () {
+        const other = yield* upload(store, foreign[0]!.key)
+        expect(other.version).not.toBe(foreign[0]!.version)
+        yield* store.delete([foreign[1]!])
+        // The other version is old enough for a listing to delete it.
+        yield* TestClock.adjust("2 hours")
+        const listed: Array<string> = []
+        const bound = yield* EventStore.bind(Files).pipe(
+          Effect.provideService(BlobStore, {
+            ...store,
+            list: (p, opts) => {
+              listed.push(p)
+              return store.list!(p, opts)
+            },
+          }),
+        )
+        expect(yield* bound.purge(id, { deleteForeign: true })).toEqual({
+          ...empty,
+          rows: { events: 5, snapshots: 1, commands: 0 },
+          versions: { listed: 0, deleted: 6, retainedYoung: 0 },
+          foreign: [],
+        })
+        expect(listed).toEqual([prefix])
+        expect(yield* partition(table)).toEqual([])
+        expect(yield* list(store, prefix)).toEqual([])
+        expect(yield* list(store, sourcePrefix)).toEqual([other])
+      }),
+    ),
+  )
+
+  it.effect("a stale opted-in purge leaves a replacement's foreign versions alone", () =>
+    onTable((source) =>
+      run((setup) =>
+        Effect.gen(function* () {
+          yield* mixed
+          // Resume at the first middle read. It now returns a foreign pointer
+          // from a copy under a different fence with identical end marks.
+          const held = yield* pause(
+            Files.purge(id, { deleteForeign: true, maxRows: 1 }),
+            (op, input) => op === "query" && input.KeyConditionExpression.includes("BETWEEN"),
+          )
+          expect(yield* Files.purge(id)).toMatchObject(empty)
+          const { table, store, original, foreign } = yield* restore(source, setup)
+          const next = yield* pause(Files.purge(id), at("fence"), "after")
+          const rows = yield* partition(table)
+          const versions = yield* list(store, store.prefix)
+          expect(yield* held.resume).toMatchObject({
+            complete: true,
+            recreated: true,
+            rows: { events: 0, commands: 0, snapshots: 0 },
+            versions: { deleted: 0 },
+          })
+          expect(yield* partition(table)).toEqual(rows)
+          expect(yield* list(store, store.prefix)).toEqual(versions)
+          expect((yield* next.resume).foreign).toEqual(expect.arrayContaining(foreign))
+          expect(yield* original.read(id, consistent)).toHaveLength(3)
+        }),
+      ),
+    ),
+  )
+
+  it.effect("a failed foreign delete leaves the row and its pointer for retry", () =>
+    onCopy(({ table, store }) =>
+      Effect.gen(function* () {
+        const row = yield* stored(table, sk(2))
+        const error = yield* Files.purge(id, { maxRows: 1, deleteForeign: true }).pipe(
+          Effect.provideService(BlobStore, failing(store, "delete")),
+          Effect.flip,
+        )
+        expect(error).toMatchObject({
+          _tag: "BlobStoreError",
+          reason: "Unavailable",
+          action: "delete",
+        })
+        expect(yield* stored(table, sk(2))).toEqual(row)
+        expect(yield* list(store, store.prefix)).toHaveLength(6)
+        expect(yield* Files.purge(id, { deleteForeign: true })).toMatchObject({
+          ...empty,
+          versions: { deleted: 6 },
+        })
+        expect(yield* partition(table)).toEqual([])
+        expect(yield* list(store, store.prefix)).toEqual([])
+      }),
+    ),
+  )
+
+  it.effect("resumes a copied stray snapshot after its foreign version is gone", () =>
+    onTable((source) =>
+      run(({ table, store }) =>
+        Effect.gen(function* () {
+          yield* Files.writeSnapshot(id, { n: 2, text: long }, 2).pipe(
+            Effect.provide(Main.layer({ name: source }), { local: true }),
+          )
+          const row = (yield* stored(source, snap))!
+          const client = yield* DynamoClient
+          yield* client.putItem({ TableName: table, Item: row })
+          expect(yield* list(store, store.prefix)).toEqual([pointerOf(row.state)!.ref])
+          // The current definition no longer offloads. The pointer still
+          // names a version the purge can delete through the supplied store.
+          const purge = Inline.purge(id, { deleteForeign: true })
+          const held = yield* pause(purge, at("strays"))
+          expect(yield* stored(table, snap)).toEqual(row)
+          expect(yield* list(store, store.prefix)).toEqual([])
+          yield* held.interrupt
+          expect(yield* purge).toEqual({
+            ...empty,
+            rows: { events: 0, snapshots: 1, commands: 0 },
+            versions: { listed: 0, deleted: 1, retainedYoung: 0 },
+            foreign: [],
+          })
+          expect(yield* partition(table)).toEqual([])
+        }),
+      ),
+    ),
+  )
+
+  for (const deleteForeign of [false, true]) {
+    it.effect(
+      `a bounded foreign-only piece honors deleteForeign: ${deleteForeign} on each call`,
+      () =>
+        onCopy(({ store, sourcePrefix, table }) =>
+          Effect.gen(function* () {
+            const row = (yield* stored(table, sk(2)))!
+            const ref = pointerOf(row.data)!.ref
+            const first = yield* Files.purge(id, { maxRows: 1, deleteForeign })
+            expect(first).toEqual({
+              complete: false,
+              recreated: false,
+              rows: { events: 1, snapshots: 0, commands: 0 },
+              versions: { listed: 0, deleted: deleteForeign ? 1 : 0, retainedYoung: 0 },
+              foreign: deleteForeign ? [] : [ref],
+            })
+            expect(yield* stored(table, sk(2))).toBeUndefined()
+            expect(yield* list(store, sourcePrefix)).toHaveLength(deleteForeign ? 3 : 4)
+            const last = yield* Files.purge(id, { deleteForeign })
+            expect(last).toMatchObject({ ...empty, versions: { deleted: deleteForeign ? 5 : 2 } })
+            expect(last.foreign).toHaveLength(deleteForeign ? 0 : 3)
+            expect(yield* list(store, store.prefix)).toHaveLength(deleteForeign ? 0 : 4)
+          }),
+        ),
+    )
+  }
+
+  // Interrupt at every boundary of a three-version batch. No listing on
+  // either run can hide a version whose row was removed too soon.
+  for (const stage of ["piece", "closing"] as const) {
+    for (const point of [0, 1, 2, "before", "after"] as const) {
+      const where =
+        typeof point === "number"
+          ? `after deleting ${point} of 3 versions`
+          : `${point} its transaction`
+      it.effect(`resumes a copied stream interrupted inside the ${stage} ${where}`, () =>
+        onCopy(({ store, table }) =>
+          Effect.gen(function* () {
+            const all = yield* partition(table)
+            const ends = all.filter((row) => [sk(1), sk(5), snap].includes(row.sk!.S!))
+            const batch = stage === "closing" ? ends : all.filter((row) => !ends.includes(row))
+            const named = refsOfRows(batch)
+            expect(named.size).toBe(3)
+            const withoutList = { ...store, list: undefined }
+            const purge = Files.purge(id, { deleteForeign: true })
+            if (typeof point === "number") {
+              const stopped = yield* purge.pipe(
+                Effect.provideService(BlobStore, {
+                  ...withoutList,
+                  delete: (refs) =>
+                    Effect.gen(function* () {
+                      if (!named.has(refKey(refs[0]!))) return yield* store.delete(refs)
+                      expect(refs.map((ref) => refKey(ref)).sort()).toEqual(
+                        [...named.keys()].sort(),
+                      )
+                      if (point > 0) yield* store.delete(refs.slice(0, point))
+                      return yield* Effect.interrupt
+                    }),
+                }),
+                Effect.exit,
+              )
+              expect(Exit.isFailure(stopped) && Cause.hasInterruptsOnly(stopped.cause)).toBe(true)
+            } else {
+              const held = yield* pause(
+                Effect.provideService(purge, BlobStore, withoutList),
+                at(stage),
+                point,
+              )
+              yield* held.interrupt
+            }
+
+            const rows = yield* partition(table)
+            const remaining = stage === "piece" ? ends : []
+            const expected = point === "after" ? remaining : stage === "piece" ? all : ends
+            const holders = refsOfRows(rows)
+            expect(holders).toEqual(refsOfRows(expected))
+            const versions = yield* list(store, store.prefix)
+            const partial = typeof point === "number" ? 3 - point : 0
+            expect(versions).toHaveLength(remaining.length + partial)
+            expect(versions.filter((ref) => named.has(refKey(ref)))).toHaveLength(partial)
+            for (const ref of versions) expect(holders.has(refKey(ref))).toBe(true)
+
+            const resumed = yield* Effect.provideService(purge, BlobStore, withoutList)
+            expect(resumed).toMatchObject({
+              ...empty,
+              versions: { listed: 0, deleted: rows.length, retainedYoung: 0 },
+              foreign: [],
+            })
+            expect(yield* partition(table)).toEqual([])
+            expect(yield* list(store, store.prefix)).toEqual([])
+          }),
+        ),
+      )
+    }
+  }
 
   it.effect("a stream that stopped offloading needs a store only upon meeting a pointer", () =>
     run(({ store, table, prefix }) =>
