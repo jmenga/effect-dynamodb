@@ -335,7 +335,7 @@ describe("the cursor a page hands back", () => {
             expect(yield* resumed.filterBy(() => true).count()).toBe(remaining.length)
             table.take()
 
-            // C4 fixes plain count() ignoring startFrom in 1.52.0. The first
+            // #309 fixes plain count() ignoring startFrom in 1.52.0. The first
             // request now differs from a full count only by ExclusiveStartKey.
             expect(yield* resumed.count()).toBe(remaining.length)
             const requests = table.take()

@@ -27,7 +27,9 @@ describe("1.52.0 page cursors, requests and refusals", () => {
         ["scan", d.scan()],
         ["overread", d.byAccount(account).filter({ fleet: "f-2" }).pageSize(6)],
       ] as const) {
-        // In 1.52.0 these counts send the pinned first fetch with Select added.
+        // Derived, not recorded: 1.52.0 sends the pinned first fetch with Select added.
+        // This pins the COUNT loop; the history-row loop is pinned by its code being
+        // unchanged from 1.52.0 apart from the cursor start, undefined without a cursor.
         const sent = published.cases.find((page) => page.name === name)!.sent
         const expected = sent.map(({ command, input }) => ({
           command,

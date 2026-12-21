@@ -5,6 +5,7 @@ import { afterAll, beforeAll, expect } from "vitest"
 import { ConsumedCapacity, CursorSealing, DynamoClient } from "../src/index.js"
 import { collectReports } from "./helpers/CapacityMock.js"
 import {
+  account,
   bind,
   devices,
   MainTable,
@@ -88,9 +89,13 @@ for (const kind of ["legacy", "scan", "binary", "skip", "jump", "shards"] as con
 for (const [kind, make, total] of plainCounts) {
   it.effect(`counts the remaining rows of a plain ${kind} from unsealed and sealed cursors`, () =>
     Effect.gen(function* () {
-      for (const db of [yield* bind, yield* client("first")]) {
+      for (const [db, sealed] of [
+        [yield* bind, false],
+        [yield* client("first"), true],
+      ] as const) {
         const query = make(db).pageSize(2)
         const first = yield* query.limit(2).fetch()
+        if (sealed) expect(Option.getOrThrow(first.cursor)).toMatch(/^s1\.first\./)
         const resumed = query.startFrom(Option.getOrThrow(first.cursor))
         const remaining = yield* resumed.collect()
         expect(remaining).toHaveLength(total - 2)
@@ -100,6 +105,25 @@ for (const [kind, make, total] of plainCounts) {
     }).pipe(provide),
   )
 }
+
+it.effect("counts the remaining rows of a collection from unsealed and sealed cursors", () =>
+  Effect.gen(function* () {
+    for (const [db, sealed] of [
+      [yield* bind, false],
+      [yield* client("first"), true],
+    ] as const) {
+      const query = db.collections.activity!(account).pageSize(2)
+      const first = yield* query.limit(2).fetch()
+      if (sealed) expect(Option.getOrThrow(first.cursor)).toMatch(/^s1\.first\./)
+      const resumed = query.startFrom(Option.getOrThrow(first.cursor))
+      const remaining = yield* resumed.collect()
+      const rows = remaining.Devices.length + remaining.Notices.length
+      expect(rows).toBe(devices.length + 1 - 2)
+      expect(yield* resumed.count()).toBe(rows)
+      expect(yield* query.count()).toBe(devices.length + 1)
+    }
+  }).pipe(provide),
+)
 
 it.effect("walks a grouped collection, time series and both aggregate list key forms", () =>
   Effect.gen(function* () {

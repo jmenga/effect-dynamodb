@@ -385,7 +385,7 @@ an environment fault (a runtime that withdrew Web Crypto, a broken polyfill), no
 - In M0 and M1, `Query.execute` returns `executeCore`'s page object itself and `Aggregate.list` its
   cursor as encoded: the same bytes as 1.52.0. Pinned by a fixture generated once from the
   **published** 1.52.0 package (never from the branch, never regenerated) for every emitter E1 to E5.
-- The only change to 1.52.0's requests is the fix for plain query and scan counts (C4).
+- The only change to 1.52.0's requests is the fix for plain query and scan counts, which now resume from their cursor (1.52.0 counted from the beginning).
   With `startFrom(cursor)`, the first count request includes the cursor's `ExclusiveStartKey`.
   Later requests continue from DynamoDB's `LastEvaluatedKey`. Without a cursor, count requests
   stay byte-identical to 1.52.0's.
