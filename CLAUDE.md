@@ -79,7 +79,7 @@ This file holds what every task needs. Area-specific contracts live in `.claude/
 |---|---|
 | `KeyComposer`, `CompositeCodec`, `DynamoSchema`, key text, `internal/Rekey.ts` | `keys.md`, and `gsi-shapes.md` for any composer or policy-aware update path |
 | `Entity.ts`, `BoundCrud`, `EntityOps` / `EntityCombinators`, `EntitySchemas`, `Marshaller` | `entity-writes.md`, `multi-item.md`, `lifecycle-vector.md`, `gsi-shapes.md` |
-| `Query.ts`, `BoundQuery`, `RangePlanner`, `ShardMerge`, `Cursor`, `Collection`, Z-order, shard layouts | `entity-queries.md` |
+| `Query.ts`, `BoundQuery`, `RangePlanner`, `ShardMerge`, `Cursor`, `CursorWire`, `CursorSealing`, `CursorSeal`, `Collection`, Z-order, shard layouts | `entity-queries.md` |
 | `Transaction`, `Batch`, `TransactPlan`, `TransactableOps`, `TransactWriteOps` | `multi-item.md` |
 | Soft delete, retain, restore, entity purge, time series, vector search | `lifecycle-vector.md` |
 | `EventStore`, stream purge, `change-feed/`, projections | `eventstore.md`, `storage.md` for purge and `multi-item.md` for `additionalItems` |
@@ -103,7 +103,7 @@ pnpm workspace monorepo:
 │   │   └── test/                 # incl. aws-free guard test (no @aws-sdk in dist JS or .d.ts)
 │   ├── effect-dynamodb/          # Full library — depends on + re-exports @effect-dynamodb/schema,
 │   │   │                         #   adds the AWS runtime (DynamoClient, ops, Batch/Transaction)
-│   │   ├── src/
+│   │   ├── src/                  # Query, Aggregate, CursorSealing and internal/{Cursor,CursorSeal,CursorWire}
 │   │   ├── test/
 │   │   └── examples/             # Runnable examples — source of truth for doc code snippets
 │   ├── effect-dynamodb-geo/      # Geospatial index and search using H3 (depends on effect-dynamodb)
@@ -201,6 +201,8 @@ Don't:
 - `satisfies` for validation + literal preservation.
 - **Branded types** — Effect Schema branded types for domain IDs (e.g., `TeamId`, `PlayerId`).
 - **Barrel exports** — `src/index.ts` is the sole public entry point. Namespace exports for modules, direct exports for errors and `DynamoClient`.
+- **Page cursors (#309).** Without a sealing key, preserve 1.52.0 bytes and requests. Keep the legacy and v2 codecs inside the page boundary. `Query.execute` and plain `Aggregate.list` seal outgoing cursors. `prepared` and plain `list` open before any read. Never compare sealed cursors by text or log the cursor, opened key or key material. A refusal is `EDD-9094`. Web Crypto uses `globalThis.crypto` only. A failed setup or runtime seal dies with `EDD-9197` and must never return a readable cursor.
+- **Bind sealing beside the client.** Merge `CursorSealing.layer` or `layerConfig` where `DynamoClient.make` runs. `requireSealedCursors: true` checks the captured setting or dies with `EDD-9198`. Explicit settings travel like capacity reporting, including `disabled`. With nothing bound, use the running fiber. Keep the setting for deferred stream preparation and pin workflow storage disabled for its progress checks. See `docs/designs/sealed-cursors.md` §18 and `.claude/rules/entity-queries.md`.
 - **Definition attribute names are typed from the model** *(owner rule)*. Every definition-time config that names a model attribute (composites, `prefix` / `zorder` entries, `refs` / `edges` keys, `unique`, `timeSeries`, `generatedId`, vector fields, `Collections`, `GeoIndex` fields, …) constrains it to the model's field names, so the editor completes them and a typo is a compile error on that entry; keep the runtime check for untyped callers. Physical attribute names (key `field`s, `configure` renames, timestamp / version / TTL names) stay `string`. Each new position gets a positive case and a `@ts-expect-error` typo case in a `*.types.test.ts`, and a completion check with the language service. Two things silently lose completions: a type parameter whose constraint names itself, and a type parameter with a default of `undefined` that the editor completes inside (inference is blocked there, so the default wins over the constraint). Put the guard on the parameter (`refs?: TRefs & RefsKeyGuard<TModel, TRefs>`, `indexes?: TGsiIndexes & EntityIndexesGuard<…>` for Z-order entry options) and drop the default (`RefsOrNone`). With overloads, the editor types a config from the first overload.
 
 ### DynamoDB Conventions
@@ -266,6 +268,7 @@ Don't:
 | `guides/sharding.mdx` | `examples/guide-sharding.ts` |
 | `guides/index-policy.mdx` | `examples/guide-index-policy.ts` |
 | `guides/queries.mdx` | `examples/guide-queries.ts` |
+| `guides/cursor-sealing.mdx` | `examples/guide-cursor-sealing.ts` |
 | `guides/expressions.mdx` | `examples/guide-expressions.ts` |
 | `guides/timeseries.mdx` | `examples/guide-timeseries.ts` |
 | `guides/packed-storage.mdx` | `examples/guide-packed-storage.ts` |

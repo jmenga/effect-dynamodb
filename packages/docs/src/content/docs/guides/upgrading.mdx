@@ -30,6 +30,16 @@ const AppSchema = DynamoSchema.make({ name: "upgrade", version: 1, escapeKeys: t
 
 A new table has no rows under other text, so setting `escapeKeys: true` on one needs nothing else.
 
+## Adopting sealed page cursors
+
+No layer means no migration. Your application keeps emitting the same cursor bytes and sending the same requests as 1.52.0. [Cursor sealing](/effect-dynamodb/guides/cursor-sealing/) works without changing any table or index.
+
+1. Deploy `CursorSealing.layer({ keys })` on every reader. Keep `requireSealedCursors` off while instances still emit unsealed cursors.
+2. Once all readers can open the key, set `seal` to its ID and `acceptUnsealed: true`. Set `requireSealedCursors: true` on `DynamoClient.make` to prevent accidentally binding without a sealer.
+3. When you can retire outstanding unsealed cursors, remove `acceptUnsealed`. With `seal` set it defaults to `false`. Clients still using an old cursor must restart paging.
+
+For [rotation](/effect-dynamodb/guides/cursor-sealing/#rotating-keys), distribute the next key everywhere before switching writers. Keep the old key listed for as long as its cursors should work.
+
 ## From 1.36 or earlier
 
 Nothing to do, unless an entity is [keyed by a codec](#entities-keyed-by-a-codec-1400): the default composes the key text 1.36 composed, for strings and numbers, so every row is where the library looks for it. Upgrade and deploy.

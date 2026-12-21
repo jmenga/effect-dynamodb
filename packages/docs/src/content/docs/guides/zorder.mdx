@@ -299,6 +299,8 @@ A Z-order cursor records a **position**: how far through the box the query has g
 
 A cursor belongs to its query. A `.within()` query refuses one from a different box, partition, direction or index declaration, and a query without `.within()` refuses a box's cursor: the terminal fails with a `ValidationError` (`EDD-9094`). See [Cursor-Based Pagination](/effect-dynamodb/guides/queries/#cursor-based-pagination) for what a query without `.within()` can check.
 
+[Cursor sealing](/effect-dynamodb/guides/cursor-sealing/) hides the Z-order position and preserves the same plan checks on resume.
+
 ## Updates move entries
 
 Every prefix composite and dimension is key material. An update that changes one by at least one level writes a new address, which **moves** the index entry:

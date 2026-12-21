@@ -44,6 +44,7 @@ export default defineConfig({
             { label: "Write Sharding", slug: "guides/sharding" },
             { label: "indexPolicy — Sparse & Preserved GSIs", slug: "guides/index-policy" },
             { label: "Queries", slug: "guides/queries" },
+            { label: "Sealed Cursors", slug: "guides/cursor-sealing" },
             { label: "Expressions", slug: "guides/expressions" },
             { label: "Data Integrity", slug: "guides/data-integrity" },
             { label: "Add-only Writes", slug: "guides/add-only-writes" },

@@ -207,6 +207,8 @@ const paged = yield* Stream.paginate(firstPages, (query) =>
 - **It can't leave its partitions.** It holds positions and not partition keys, which the query recomposes. Its checksum catches a corrupted or hand-edited cursor, but it is an integrity check, not authentication.
 - **`limit`, `pageSize` and `concurrency` can change** between pages.
 
+[Cursor sealing](/effect-dynamodb/guides/cursor-sealing/) encrypts and authenticates the entire cursor, including every shard's position and the checksum.
+
 ### Request sizing
 
 Each shard keeps its own estimate, from the items still owed divided by the shards not finished. A query with a `limit` and no filter asks each shard for a share of what's owed, with some margin. Under a filter, each shard's `Limit` follows its own acceptance rate, as on [an unsharded index](/effect-dynamodb/guides/queries/#request-sizing). `.pageSize(n)` is sent as given to every shard.
