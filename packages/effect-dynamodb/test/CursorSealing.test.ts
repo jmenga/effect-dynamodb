@@ -385,6 +385,27 @@ const alteredAt = (cursor: string, offset: number) => {
 }
 
 describe("refusals before any request", () => {
+  it.effect("reports a cursor that fails to open before a refused key composite", () => {
+    const { table, layer } = recording()
+    return Effect.gen(function* () {
+      const db = yield* bind
+      yield* populate(db)
+      const devices = db.entities.Devices
+      const cursor = cursorOf(yield* devices.byFleet(account).limit(2).fetch())
+      const query = devices.byFleet({ ...account, fleet: "f-1", x: Number.NaN })
+      table.take()
+      for (const q of [query, query.startFrom(cursor)]) {
+        expect(yield* Effect.flip(q.fetch())).toMatchObject({
+          _tag: "ValidationError",
+          cause: { _tag: "KeyValueError", message: expect.stringContaining("[EDD-9096]") },
+        })
+      }
+      yield* refusal(query.startFrom(alteredAt(cursor, -1)).fetch(), altered)
+      yield* refusal(query.startFrom(yield* open(cursor)).fetch(), unsealed)
+      expect(table.take()).toEqual([])
+    }).pipe(Effect.provide(Layer.merge(layer, m3), { local: true }))
+  })
+
   it.effect("rejects edits to the header, salt, ciphertext, tag and encoding", () => {
     const { table, layer } = recording()
     return Effect.gen(function* () {

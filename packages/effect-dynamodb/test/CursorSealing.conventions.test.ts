@@ -28,6 +28,7 @@ it("uses explicit lambdas for the Effect catch handlers in CursorSeal", () => {
 })
 
 const design = read("../../../docs/designs/sealed-cursors.md").replace(/\n +/g, " ")
+const guide = read("../../docs/src/content/docs/guides/cursor-sealing.mdx")
 const section = (n: number) => design.split(`\n## ${n}. `)[1]!.split("\n## ")[0]!
 const limit = (n: number) =>
   section(19)
@@ -37,4 +38,9 @@ const limit = (n: number) =>
 it("documents the plain count exception in both the terminal contract and its test plan", () => {
   expect(limit(18)).toMatch(/plain .*count.*beginning.*filterBy.*resumes/i)
   for (const n of [7, 14]) expect(section(n)).toContain("named limit 18")
+})
+
+it("documents which refusal wins when a cursor and a key are both invalid", () => {
+  expect(limit(19)).toMatch(/cursor refusal.*first.*EDD-9096.*EDD-9094/i)
+  expect(guide).toMatch(/cursor refusal .*first/i)
 })

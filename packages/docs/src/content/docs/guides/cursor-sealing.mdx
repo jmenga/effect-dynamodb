@@ -140,6 +140,8 @@ If refusals increase during deployment, use the cause to check your configuratio
 
 After opening, all existing [query and plan checks](/effect-dynamodb/guides/queries/#cursor-based-pagination) still apply.
 
+If a query is invalid for another reason too, for example a key value no key can hold, and its cursor can't be opened, the cursor refusal is reported first. Nothing is sent either way.
+
 A missing configuration value fails `layerConfig` with `ConfigError`. Invalid settings and unavailable Web Crypto cause a startup defect, `EDD-9197`. The layer imports each key and tests a seal and open, including in M1. If key derivation or sealing fails later, the operation dies with `EDD-9197` and returns no page. A failed authentication is a cursor refusal. The refusal does not echo the cursor, the key ID from its header or any plaintext.
 
 ## Where the setting applies

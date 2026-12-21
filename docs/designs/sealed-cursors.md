@@ -875,3 +875,7 @@ Recorded 2026-12-21.
 18. **A plain `count` doesn't resume.** As on 1.52.0, a plain query or scan `count()` opens and
     validates a `startFrom` cursor and then counts from the beginning. A planned, fan-out or
     `filterBy` count resumes. Sealing keeps the original requests (§10).
+19. **A cursor refusal comes first.** `prepared` opens the cursor before a refused builder's own
+    refusal is reported. So a query refused for a key value no key can hold (`EDD-9096` and the
+    like) that also carries a cursor which doesn't open fails with the cursor's `EDD-9094` refusal,
+    where 1.52.0 reported the key's. Both are `ValidationError`s, and nothing is sent either way.
