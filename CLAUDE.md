@@ -81,8 +81,8 @@ This file holds what every task needs. Area-specific contracts live in `.claude/
 | `Entity.ts`, `BoundCrud`, `EntityOps` / `EntityCombinators`, `EntitySchemas`, `Marshaller` | `entity-writes.md`, `multi-item.md`, `lifecycle-vector.md`, `gsi-shapes.md` |
 | `Query.ts`, `BoundQuery`, `RangePlanner`, `ShardMerge`, `Cursor`, `Collection`, Z-order, shard layouts | `entity-queries.md` |
 | `Transaction`, `Batch`, `TransactPlan`, `TransactableOps`, `TransactWriteOps` | `multi-item.md` |
-| Soft delete, retain, restore, purge, time series, vector search | `lifecycle-vector.md` |
-| `EventStore`, `change-feed/`, projections | `eventstore.md` (and `multi-item.md` for `additionalItems`) |
+| Soft delete, retain, restore, entity purge, time series, vector search | `lifecycle-vector.md` |
+| `EventStore`, stream purge, `change-feed/`, projections | `eventstore.md`, `storage.md` for purge and `multi-item.md` for `additionalItems` |
 | Packed or offloaded storage, `Blob*`, `InstanceReads`, `StoredForm` | `storage.md` |
 | `ConsumedCapacity`, `internal/Capacity.ts` | `capacity.md` |
 | `Aggregate` (either package), `AggregateWrite` | `aggregates.md` |
@@ -227,6 +227,12 @@ Don't:
 - An error must not hold values the caller didn't ask to see, because errors reach logs. `key` on a write's error is the primary key composites (`primaryKeyOf`), never the input, which holds encoded values and so a `Schema.RedactedFromValue` field in plaintext. The stored rows `ALL_OLD` returns on an SDK exception stay readable but non-enumerable (`hideReturnedItems`, `internal/ReturnedItem.ts`, in `classifyError`), so read `.Item` directly and never copy an exception or a reason with a spread.
 
 **Key Limits:** Max item 400 KB | BatchWrite 25 | BatchGet 100 | Transaction 100 | GSIs 20 | Query/Scan response 1 MB | Per-partition 3,000 RCU / 1,000 WCU
+
+### EventStore Operations
+
+- `stream.purge` (#308) uses the seal marker that append already checks. Keep every existing writer and reader request unchanged. A command load showing a seal skips `evolve` and refuses before `decide`, preserving duplicate-command precedence.
+- A fence retires the stream. Write one random `__edd_pt__` on every marked row, including an existing seal. Keep the first token seen or committed. Check the oldest event's mark and token for ascending pieces, fence extensions and object deletes, and each row's token when closing both ends and the snapshot together. If the closing read found no snapshot, check for a late snapshot of this stream by type in that transaction. A different type at that key must survive and allow closing. A call that saw the fence leaves a re-created stream alone. A call still without a fence targets the stream it finds. An old token on a stray snapshot or head above a gap can block later purges of a reused id (L2, L4).
+- Before deleting rows, free named own versions regardless of age, including immutable keys on key-per-write stores. Keep and report foreign refs by default. With `deleteForeign: { fromTables: [source] }`, require a nonempty version id and an exact match between the key's trailing `HASHED_KEY_BYTES` and `BlobKeys.objectKey("", target)` for this row and attribute under a named physical source table. Never list foreign prefixes. Report skipped refs in `foreign`. A piece with no selected versions skips the extra guard read and store lookup. Resume with the same setting until `complete`. See `.claude/rules/eventstore.md`, `.claude/rules/storage.md` and `docs/designs/stream-purge.md`.
 
 ## Documentation Code Examples
 

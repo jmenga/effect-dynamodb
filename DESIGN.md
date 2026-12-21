@@ -2987,7 +2987,7 @@ The threshold compares stored bytes (after compression; default 65,536, `0` alwa
 
 **Reads.** Default modes: overflow eager, binary lazy. `.offloaded("eager" | "lazy" | { overflow?, binary? })` on gets, queries, scans, collections, vector searches and CRUD builders — and `Entity.offloaded` / `Query.offloaded` for unbound ones — re-types the result through a trailing offload-state parameter on every builder: lazy overflow fields are `OffloadedValue<A>` (`read()`), lazy binary fields `BlobHandle` (`read` / `stream` with an optional `{ offset, length }`, `presignedUrl`, default expiry 15 minutes). Call it before `filterBy`, whose predicate is typed on the item (after it, or with an unknown mode from untyped code, it throws `[EDD-9117]`). Write results read in their builder's modes (the bound `GeoIndex.put`'s and a projection's row write, typed as the domain model, eagerly); error payloads (`current` items) are always lazy, with no store I/O. Auto-discovered collection accessors are typed with the offloaded fields of all the client's entities, since they are not typed per member. Eager values resolve in a page-level prefetch inside the query's `limit` window at the store's `readConcurrency` (16) — a bound per operation: `GeoSearch.nearby`'s parallel queries share one pool of it — and are verified by size and checksum (ranged reads are not). A projection that omits the field never fetches it. Aggregate reads and `GeoSearch.nearby` are eager for both kinds; ref hydration fetches only the target's offloaded fields the copy holds — those of an aggregate edge item (a `one` edge's entity, a `many` element given as an id), none for a ref copy — so an edge whose items hold none needs no store; EventStore reads are eager, `{ offloaded: "lazy" }` returning `LazyStreamEvent`. Stream-image and change-feed decoding is lazy by default (decision 5): `Entity.decodeMarshalledItem` (typed `Entity.Read<E, M>` for offloading entities; a pure definition now unpacks and dispatches pointers too), `stream.decodeStreamImage`, `EventProjection` / `MultiProjection` and `EventStore.processBatch` / `runChangeFeed` (`LazyStreamEvent` for streams with external `data`; `{ offloaded: "eager" }` to resolve; a batch decodes each record once per mode its projections take and its `streams` lazily). An eager EventStore default was considered and rejected. A record whose decode fails reading the store is transient, never poison: reported whatever `onDecodeFailure` says, in the batch result's `storeFailures`, and logged at `Warning`. `Entity.decodeStreamRecord` returns both images and classifies each offloaded field `unchanged` (same ref) / `rewritten` (same checksum algorithm, checksum and size) / `changed` / `added` / `removed` without touching the store, requiring `NEW_AND_OLD_IMAGES` (`[EDD-9119]`, checked from the records). `Offload.compareStored(old, new, kind)` is that classification over two raw attribute values (DynamoDB JSON, `B` as bytes or base64), for consumers that decode no entity. `StorageEncoding.pointer` reads the pointer either stored form holds (pure); `StorageEncoding.decode` / `decodeUnmarshalled` resolve one through the `BlobStore` in context (a store failure is their `ValidationError`'s cause), while the `*Sync` twins, which do no I/O, refuse one.
 
-**Garbage collection (opt-in, `BlobGc`).** GC is table-local: a version is a member's own only when its key's partition and family hashes are the ones the member computes from its own table, so a restored or copied table never deletes its source's versions. The reaper (`gc.reap(records, { table? })`, a batch processor for Lambda, Pipes or the change feed) checks every record's view type and reads it only as the members on the table it came from (its `eventSourceARN` or `tableName`, else the `table` option — the change feed's `streamArn` — else the collector's one table; a collector on several tables refuses a record that names none), then frees each own pointer in `OldImage` not in `NewImage` after a grace (default 15 minutes, equal to the presign default; Lambda reapers set a shorter one): directly for plain entities, aggregate edges and EventStore snapshots, and for `retain`, `softDelete` and `timeSeries` members (or any entity with `confirm: "always"`) only after a confirm-read of the item family's explicit sort-key ranges, bracketed by strongly consistent reads of the live row so a concurrent restore cannot hide a holder *(confirmed, replacing the issue's free rules)*. The sweep (`gc.sweep(name, key)` for an entity, `gc.sweepPartition(name, key)` for an aggregate or a stream, by the member's name in `BlobGc.make`) reads the family the same way (rows whole: a pointer on any attribute holds its version), lists its own versions and deletes an unreferenced one only after a later pass finds it still unreferenced at least the grace (default the larger of 24 hours and `maxUploadAge` + 15 minutes; ≥ 1 hour and ≥ `maxUploadAge` + 15 minutes) after it was marked; marks are object version tags; a family whose rows never settle is reported `busy` and left alone. `gc.sweepStore()` lists the store and sweeps each own item family its metadata names (`Swept` / `Foreign` / `Unattributable`, resumable with `startAfter`). `purge` deletes the family's versions after its DynamoDB deletes succeed and a bracketed re-read finds them unreferenced (named by the purged rows, or too old to be in flight; it needs the `BlobStore` up front — none fails before any row is deleted). `NoncurrentVersionExpiration` and `Expiration` must never apply to the offload prefix; `AbortIncompleteMultipartUpload` is safe. Under replication, deletes by version are not replicated, so each region runs its own GC.
+**Garbage collection (opt-in, `BlobGc`).** GC is table-local: a version is a member's own only when its key's partition and family hashes are the ones the member computes from its own table, so the collector on a restored or copied table leaves its source's versions alone. Only `stream.purge` can opt into deleting pinned foreign versions whose keys match the row and attribute under a named source table (§12). The reaper (`gc.reap(records, { table? })`, a batch processor for Lambda, Pipes or the change feed) checks every record's view type and reads it only as the members on the table it came from (its `eventSourceARN` or `tableName`, else the `table` option — the change feed's `streamArn` — else the collector's one table; a collector on several tables refuses a record that names none), then frees each own pointer in `OldImage` not in `NewImage` after a grace (default 15 minutes, equal to the presign default; Lambda reapers set a shorter one): directly for plain entities, aggregate edges and EventStore snapshots, and for `retain`, `softDelete` and `timeSeries` members (or any entity with `confirm: "always"`) only after a confirm-read of the item family's explicit sort-key ranges, bracketed by strongly consistent reads of the live row so a concurrent restore cannot hide a holder *(confirmed, replacing the issue's free rules)*. The sweep (`gc.sweep(name, key)` for an entity, `gc.sweepPartition(name, key)` for an aggregate or a stream, by the member's name in `BlobGc.make`) reads the family the same way (rows whole: a pointer on any attribute holds its version), lists its own versions and deletes an unreferenced one only after a later pass finds it still unreferenced at least the grace (default the larger of 24 hours and `maxUploadAge` + 15 minutes; ≥ 1 hour and ≥ `maxUploadAge` + 15 minutes) after it was marked; marks are object version tags; a family whose rows never settle is reported `busy` and left alone. `gc.sweepStore()` lists the store and sweeps each own item family its metadata names (`Swept` / `Foreign` / `Unattributable`, resumable with `startAfter`). `Entity.purge` deletes the family's versions after its DynamoDB deletes succeed and a bracketed re-read finds them unreferenced (named by the purged rows, or too old to be in flight; it needs the `BlobStore` up front — none fails before any row is deleted). `NoncurrentVersionExpiration` and `Expiration` must never apply to the offload prefix; `AbortIncompleteMultipartUpload` is safe. Under replication, deletes by version are not replicated, so each region runs its own GC.
 
 **Errors and types.** `BlobStoreError { entityType, attribute, operation, action, reason, ref?, committed, cause }` (schema package). It is carried only by members with offloaded fields: on every write — including `Batch.write`, `Transaction.transactWrite` and `EventStream.append`'s additional items, which become `const`-generic over their ops; an aggregate's `delete` is the exception and carries none, since it reads only the partition's keys and never reaches the store — and on reads only where the effective mode is eager for a kind present, so an entity with only binary fields keeps its read error types by default. Entities carry a trailing `TOffload` type parameter (`{ overflow; binary }` field names); every builder and `Query` gain a trailing offload-state parameter; `EventStream` and aggregates a trailing parameter for their offloaded attributes. Offloaded fields keep the Packed constraints (binary: `[EDD-9142]`), conditions test only their existence and updates `.set()` / `.remove()` them whole (`[EDD-9076]` / `[EDD-9077]`, now covering External fields), and a ref schema — an entity ref, an aggregate ref edge, or the ref a `many` element wraps — may not include a field the referenced entity offloads (`[EDD-9143]`). A value the offload API returns that may be absent is an `Option` (`StorageEncoding.pointer`, a handle's `ref`, a mark, an unsettled upload's `ref`); what callers pass in stays plain, and error diagnostics (`ref?`) and resolved-config introspection (`entity.offload`) keep `| undefined`, as elsewhere on `main`. The key composer is untouched.
 
@@ -7780,8 +7780,9 @@ rejects one ahead of the head. An item whose own condition holds only at
   - `"none"` (#173): no check and no proof. **The caller guarantees the head**, taking over
     both duties of the check: (1) no gap — `expectedVersion` never ahead of the head, which
     holds for the version of any event read from the stream (`read`, `readFrom`,
-    `currentVersion`, `readLatest` without a snapshot config: nothing deletes events, so the
-    head only grows; such a version can be stale, never ahead). A snapshot's `asOfVersion`
+    `currentVersion`, `readLatest` without a snapshot config) until a purge. Only a
+    purge deletes events. Stop these writers before purging and never append at a
+    version read before the purge. A snapshot's `asOfVersion`
     (`readLatest` with a snapshot) is only as sound as the `writeSnapshot` callers, which
     are not checked against the events; (2) the seal — refuse to append when the last event
     read is sealed, since nothing else stops an append at `S`. A writer that read the head
@@ -7911,7 +7912,8 @@ report the seal.
   `currentVersion` stays a number.
 - **`commandHandler`.** After every load (and the unverified flow's verified reload) a
   seal — `LatestState.seal`, or `LoadedState.sealedVersion` from `loadState` — fails with
-  `StreamSealed` before `decide`, after probing the idempotency sentinel
+  `StreamSealed` before folding the loaded events or calling `decide`, after probing
+  the idempotency sentinel
   (`DuplicateCommand` first) and ahead of the If-Match check. A load with events past the
   seal still fails, logging the post-seal versions. `sealedVersion` must be a non-negative
   integer not below `version` (`ValidationError`). The handler never seals.
@@ -7933,6 +7935,112 @@ report the seal.
   among the items they fetch; the handler refuses to decide.
 
 Design: `docs/designs/stream-seal.md`.
+
+### Purging a stream (#308)
+
+`stream.purge(streamId, { expectedVersion?, maxRows?, deleteForeign? })` on an `EventStream` or
+`BoundEventStream` removes the events, snapshot, command idempotency sentinels and own
+offloaded versions of one id. The options object is optional. Only rows of the stream's
+three types in their sort-key ranges at the current partition key are selected. As with
+`read`, ids that compose the same key are one stream. Finish `rekey` first. A stream
+without offloading works with either escaping setting and needs a store only to
+delete versions selected from old pointers. An offloading stream requires escaped
+keys and a store.
+
+- **Before starting**, append a closing event with `seal: true` and map it to removal
+  where needed. Stop writers and snapshot jobs and let their requests settle. Wait for
+  every change feed consumer's checkpoint to pass the last record, stop redeliveries
+  and remove or reset head-proof records. A redelivered event can require its object
+  even if already applied. Purge leaves projections, read models, tombstones, outbox
+  items and application records alone. Command idempotency ends with its sentinel.
+- **Start condition.** `expectedVersion` checks the head on each pass until the first
+  committed table write or first store `delete` sent. A `VersionConflict` means this
+  call wrote nothing. Skip the check without a head or on a purge in progress.
+  A seal alone still requires the check. Invalid bounds or an invalid
+  `deleteForeign.fromTables` list fail with `[EDD-9196]` before the first read.
+- **The fence retires the stream.** One transaction checks that the head's successor
+  is absent and sets `__edd_sealed__` to `true` on the head and any snapshot and to
+  `false` on a distinct oldest event, preserving a real seal there. The same transaction
+  sets one fresh `__edd_pt__` on all those rows, including any already sealed. This
+  stream-owned token uses the write-token generator (128 random bits, 32 hex digits).
+  A racing opener cannot overwrite it. A call adopts the first token it sees or commits
+  and keeps it across retries. Extending the fence to a new head or snapshot checks
+  the oldest event's mark and token. The marker stops the contiguity check, but only
+  `true` reads as a seal. Readers and projections omit the token. Existing appends and
+  reads send their unchanged requests. A command load that finds a seal skips the fold
+  before refusing the command, since a partially purged history can have gaps.
+- **Bounded progress.** Each transaction deletes up to 99 middle events in ascending
+  order or up to 99 sentinels and checks the oldest event's mark and token. Every
+  remaining unmarked event keeps its successor. No cooperative writer can land between
+  requests. A snapshot replacement can reopen a snapshot proof. Old writers, record
+  proofs and `headProof: "none"` can bypass the fence. Re-read and conditionally delete
+  the two ends and snapshot together, requiring the token on each row and checking
+  the head's successor is absent. If the last read found no snapshot, check its
+  key with `attribute_not_exists(#pk) OR #type <> :snapshotType`, matching the
+  reader's `__edd_e__` check. Another member's row at that key stays and allows
+  closing. A late snapshot cancels the closing so it can be fenced and deleted with
+  the ends. With no events, guard stray deletes by event 1's absence.
+  `maxRows` limits the middle events, sentinels and strays per call, with no default
+  limit. The fence, closing and store step are outside the bound. Conditional failures
+  and transaction conflicts re-read the ends for up to three attempts per transaction.
+  Pure throttling cancellations retry the same transaction up to five times with
+  jittered exponential backoff.
+- **Objects before rows.** Select all named own versions, including young ones
+  and immutable keys with an empty version on a key-per-write store, plus eligible
+  foreign versions when opted in. A piece with versions to delete confirms the
+  oldest event's mark and token (or event 1's absence for strays), resolves the
+  store and deletes those versions before sending its transaction. The transaction
+  still checks the fence when all pointers are retained. For the closing, read the
+  oldest event last and check all tokens. A retired row can
+  name a missing version, so an eager read can fail. Finish the purge with the same
+  options. Purge reads pointers directly and repeats deletes safely. On a store with
+  `list`, the finishing call takes the time before reading all partition references
+  consistently, then lists the family under the current prefix and any earlier ones
+  its own pointers named. It frees unreferenced own versions named by those rows or
+  older than the in-flight age. Without `list` it frees only named versions and skips
+  the reference read. A stream that stopped offloading still runs this final cleanup
+  with a supplied store if it saw any pointer, even a retained one. A missing store
+  for a selected delete or a store failure on that stream causes a `ValidationError`
+  with the `BlobStoreError` as cause.
+- **Copies and restores.** Keep foreign versions by default. To delete matching versions,
+  pass `deleteForeign: { fromTables: [source] }` with a nonempty array of physical source
+  table names. Each must be a nonempty string without U+0000. For each foreign pointer
+  require a nonempty version id and an exact match between the trailing `HASHED_KEY_BYTES`
+  and `BlobKeys.objectKey("", target)` for one named source. Use the row's stored `pk`,
+  `STREAM_FAMILY_SK`, stored `sk` and the attribute holding the pointer (`data` or `state`).
+  The leading prefix may differ. Delete only the exact pinned version, even if already
+  gone. An empty version would omit `VersionId` on S3 and add a delete marker. Never
+  list a foreign prefix. A named source may still use the pinned version. Scope the
+  role's `s3:DeleteObjectVersion` to the prefixes it may clear. Use the same source
+  list on every call, including retries.
+- **Outcome.** `PurgeReport` counts rows and object versions processed in this call.
+  `versions.deleted` includes opted-in foreign versions and versions already gone.
+  `versions.listed` and `versions.retainedYoung` cover only the stream's own family.
+  `foreign` lists retained foreign refs from committed row deletes, including empty
+  versions and hash mismatches even when opted in. Resume after failure or while
+  `complete` is false. The table holds the progress. A final consistent read giving
+  `complete: true, recreated: false` found no stream rows. Subsequent consistent
+  reads answer as for an unused id until a new write. Finding event 1 after closing
+  or losing the fence means `complete: true, recreated: true` and ends the loop.
+  At the row or retry bound, a call that holds a token checks the fence again
+  before returning `complete: false`.
+
+Once a call has seen or committed a fence it leaves a replacement and its objects
+intact, even at identical versions. A new stream has no purge token, even if its first
+event seals it. A purge of that stream has its own token. A fresh or redelivered call
+and a call still without a fence target the stream they find. Wait for those calls to
+finish before reusing an id. A new stream can reach the same `expectedVersion`.
+An old token on a stray snapshot or a head above a gap can disagree with a new
+event 1. In that case even a fresh call can stop with `complete: true, recreated: true`
+without deleting rows until the stray is removed or replaced (L2, L4).
+
+Copies need a distinct table name or bucket. On Global Tables stop writers in every
+region, let replication settle, purge in one region and clean up other regions' stores
+after row deletion replicates. Backups, exports and change feed records have independent
+retention.
+
+See [the stream purge design](docs/designs/stream-purge.md) for the writer verdicts,
+interruption points and limits, including id reuse and regional replication.
 
 ### Large Commands — Stepped Commands
 
@@ -8200,7 +8308,7 @@ inline below `external.threshold`, a pointer to a blob-store object at or above 
   capture it with the rest of the context and refuse a stream that offloads without one
   (`[EDD-9115]`, a defect); an unbound stream checks on its first operation the same way.
 - **GC.** Event objects are immutable and keyed per event: the reaper never frees them
-  (an event row is never superseded), and only purge removes them. A snapshot's
+  (an event row is never superseded), and only `stream.purge` removes them. A snapshot's
   superseded `state` is freed directly. `BlobGc.make({ streams })` members are swept with
   `sweepPartition(name, streamId)`.
 - **Errors.** Per kind (the stream's trailing type parameter records which): writes
@@ -9448,6 +9556,7 @@ for unrelated errors and the collision was caught only at review.
 | 9181–9182 | Per-value shard layouts: tables supplied at run time (#287) |
 | 9183–9184 | EventStore `commandHandler` `checkStateUse`: the state contract checked (#290) |
 | 9187–9192 | DynamoDB workflow engine (#295): configuration, registration, wire compatibility, expiration, identity and payload limits |
+| 9196 | EventStore stream `purge`: options (#308) |
 
 | Code | Raised in | Condition |
 |------|-----------|-----------|
@@ -9508,7 +9617,7 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9061` | `internal/TransactableOps.ts` | An `update` of an entity with `vectorIndexes` in a transaction — recomputing the embedding needs the `Embedder` service, which the transact path does not provide |
 | `EDD-9062` | `EventStore.ts` | `snapshot.mode` is neither `"after-append"` nor `"inline"` |
 | `EDD-9063` | `EventStore.ts` | Malformed stream index: a `type` other than `"lsi"` / `"gsi"`, a `gsi` without `pk`, an `lsi` with `pk`, `partition` or `snapshot`, an empty `index` / `sk` / `pk`, a `key` / `partition` / `snapshot` that is not a function, a `snapshot` without `partition` or on a stream without a snapshot config, a `projection` other than `"all"` / `"withoutMetadata"` / `"keys"`, or a member an index entry does not declare |
-| `EDD-9064` | `EventStore.ts` | A stream index attribute collides with an attribute the stream writes itself (`pk`, `sk`, `__edd_e__`, `streamId`, `version`, `eventType`, `data`, `metadata`, `timestamp`, `asOfVersion`, `state`, `commandId`, `_ttl`, `__edd_sealed__`) |
+| `EDD-9064` | `EventStore.ts` | A stream index attribute collides with an attribute the stream writes itself (`pk`, `sk`, `__edd_e__`, `streamId`, `version`, `eventType`, `data`, `metadata`, `timestamp`, `asOfVersion`, `state`, `commandId`, `_ttl`, `__edd_sealed__`, `__edd_wt__`, `__edd_pt__`, `__edd_moved__`) |
 | `EDD-9065` | `EventStore.ts` | Two indexes of one stream share a physical index name or an attribute, or a GSI's `pk` and `sk` are the same attribute |
 | `EDD-9066` | `EventStore.ts` | `readIndex` / `query.index` called with a name the stream does not declare (a defect; unreachable from typed code) |
 | `EDD-9067` | `EventStore.ts` | `indexDefinitions` given two streams that define the same physical index differently (type, key attributes or projection); a derived partition or snapshot entry is not part of the definition |
@@ -9619,11 +9728,12 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9193` | Workflow activation hook decision (#302, #306) | The driver refuses an invalid decision, an unsupported write, an item on an undeclared table or the workflow store's table, or a park reason other than a string of at most 1,024 UTF-8 bytes. Table checks include bound and unbound stream appends. The warning names the `workflow.problem` (`decision`, `write`, `table`, `store` or `reason`). Nothing is claimed and the ticket is deferred by `activation.retryMs`. |
 | `EDD-9194` | Workflow activation hook failure (#302, #306) | The warning names the `workflow.cause` (`HookFailure`, `HookDefect`, `HookInterrupted`, `HookTimeout`, `CallerItemsRefused` or `CallerConditionsLost`). A missing blob store or compressor for a stream discovered during the call or on first use gives `HookDefect`. A leading library code goes in `workflow.defect`, with no error text. Binding at layer construction fails there instead. An offloaded entity put without a store gives `CallerItemsRefused`. Conditions that keep losing until retries or time run out give `CallerConditionsLost`. Nothing is claimed and the ticket is deferred by `activation.retryMs`. A timeout imposed by the invocation budget remains `WorkflowDeadline`. |
 | `EDD-9195` | `DynamoWorkflow.activationFence` (#306), a defect when the effect runs | The fence was asked for where no DynamoDB activation is running, such as a workflow body on Effect's in-memory engine. There is no header row to check, so no check is returned and nothing is sent. Look at `DynamoWorkflow.currentActivation` first in code that also runs without one. Design: `docs/designs/workflow-activation-fence.md`. |
+| `EDD-9196` | `EventStore.ts` (`purge`; #308, `docs/designs/stream-purge.md` §3.2), a `ValidationError` before anything is read or sent | `stream.purge(streamId, options)` given an option it can't run under: a `maxRows` that isn't a positive safe integer, an `expectedVersion` that isn't a non-negative safe integer, or a `deleteForeign` without a nonempty `fromTables` array of nonempty string names free of U+0000. The message names the option and the value given. |
 
 `EDD-9076` and `EDD-9077` also cover `DynamoModel.External` binary fields from #179 (the same
 condition — an attribute DynamoDB sees as one opaque value — raised by the same walker).
 
-Next free code: `9196` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
+Next free code: `9197` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
 
 ## 16. Consumed Capacity
 

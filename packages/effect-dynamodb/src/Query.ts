@@ -440,6 +440,9 @@ export type QueryRawRow = {
    * Absent: the hook runs on every projection.
    */
   readonly attributes?: ReadonlyArray<string> | undefined
+  /** Internal attributes to omit even when explicitly selected. This is a
+   * result-only rule, independent of the hook's dispatch and borrowed fields. */
+  readonly hidden?: ReadonlyArray<string> | undefined
 }
 
 /** @internal Decode one row under the query's read modes. */
@@ -2862,6 +2865,7 @@ const examinePage = <A>(
     // Borrowed whole, but selected inside: handed back whole.
     const kept = selectedInside(state)
     const projected = state.projection !== undefined || state.projectionPaths !== undefined
+    const hidden = state.rawRow?.hidden
     if (state.hydration?._tag === "BatchGet") {
       const names = new Set<string>([
         ...(state.projection ?? []),
@@ -2906,6 +2910,11 @@ const examinePage = <A>(
         const source = sources[k]
         if (source === undefined) continue
         const raw = fromAttributeMap(source)
+        // A projection decoder may copy the row. Hide internal attributes
+        // before passing it the source, including when the hook is inactive.
+        if (hidden !== undefined) {
+          for (const field of hidden) delete raw[field]
+        }
         for (const field of borrowedFields) {
           if (!hookReads.has(field) && !kept.has(field)) delete raw[field]
         }

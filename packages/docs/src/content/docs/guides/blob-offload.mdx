@@ -218,9 +218,9 @@ const MemoryLayer = BlobStore.layerMemory({ presign: true })
 | `s3:GetObjectVersion` | reads by version, `HeadObject` (store-wide sweep), the source of a copy |
 | `s3:ListBucket` | so a missing version reads as `404 NotFound`, not `403 AccessDenied` |
 | `s3:DeleteObject` | optional: only the fallback cleanup of an object written to a bucket without versioning (the delete by `VersionId: "null"` it falls back from uses `s3:DeleteObjectVersion`) |
-| `s3:DeleteObjectVersion` | rollback, the reaper, the sweeps, purge, the cleanup of an unversioned write |
+| `s3:DeleteObjectVersion` | rollback, the reaper, the sweeps, entity and stream purges, the cleanup of an unversioned write |
 | `s3:GetObjectVersionTagging`, `s3:PutObjectVersionTagging` | the sweep's unreferenced-since marks |
-| `s3:ListBucketVersions` | the sweeps, and purge |
+| `s3:ListBucketVersions` | the sweeps and both entity and stream purges |
 | `kms:GenerateDataKey`, `kms:Decrypt` | SSE-KMS uploads (multipart needs both) and reads |
 
 ```json
@@ -251,9 +251,11 @@ const MemoryLayer = BlobStore.layerMemory({ presign: true })
 }
 ```
 
-`s3:ListBucket` is granted without a prefix condition. S3 consults it when a read finds no such version (without it, the answer is `403 AccessDenied`), and AWS documents no `s3:prefix` key for that check, so a prefix-conditioned grant can't be relied on to turn the `403` into a `404`. `StringLikeIfExists` is no tighter: a listing that names no prefix passes it. The grant lets the principal list **every key in the bucket**, other prefixes included, so give offloaded storage a bucket of its own, one per environment. Object keys are hashed, so a listing reveals no item keys or contents, only object counts, sizes and times. Every entity `offload.prefix` (and any earlier prefix whose objects GC still has to delete) needs the object and `ListBucketVersions` statements too. With SSE-KMS, add `kms:GenerateDataKey` and `kms:Decrypt` on the key.
+`s3:ListBucket` is granted without a prefix condition. S3 consults it when a read finds no such version (without it, the answer is `403 AccessDenied`), and AWS documents no `s3:prefix` key for that check, so a prefix-conditioned grant can't be relied on to turn the `403` into a `404`. `StringLikeIfExists` is no tighter: a listing that names no prefix passes it. The grant lets the principal list **every key in the bucket**, other prefixes included, so give offloaded storage a bucket of its own, one per environment. Object keys are hashed, so a listing reveals no item keys or contents, only object counts, sizes and times. Every entity or stream `offload.prefix` (and any earlier prefix whose objects GC still has to delete) needs the object and `ListBucketVersions` statements too. With SSE-KMS, add `kms:GenerateDataKey` and `kms:Decrypt` on the key.
 
-The policy above serves every role. To split it: a reader needs `s3:GetObjectVersion`, `s3:ListBucket` and `kms:Decrypt`. A writer adds `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:DeleteObjectVersion` (rollback) and `kms:GenerateDataKey`, plus `s3:ListBucketVersions` if it purges. The collector (`BlobGc`) needs the reader's permissions plus `s3:ListBucketVersions`, `s3:DeleteObjectVersion` and the two version-tagging actions.
+The policy above serves every role. To split it: a reader needs `s3:GetObjectVersion`, `s3:ListBucket` and `kms:Decrypt`. A writer adds `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:DeleteObjectVersion` (rollback) and `kms:GenerateDataKey`, plus `s3:ListBucketVersions` if it purges entities or streams. The collector (`BlobGc`) needs the reader's permissions plus `s3:ListBucketVersions`, `s3:DeleteObjectVersion` and the two version-tagging actions.
+
+For [stream purge](#purging-a-stream) with `deleteForeign.fromTables`, the purge role also needs [`s3:DeleteObjectVersion`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html) on the source prefixes it may clear. Scope the object resource ARNs to those prefixes wherever possible. The purge lists only its own family, so the option needs no additional `s3:ListBucketVersions` grant.
 
 **Unsupported bucket settings.** Object Lock and MFA Delete block deletes by version: writes and reads work, but rollback and GC deletes fail as `AccessDenied`. Lifecycle rules: see [Lifecycle rules](#lifecycle-rules).
 
@@ -510,18 +512,22 @@ Choose a reaper grace at least as long as the slowest consumer's tolerated lag.
 
 ## EventStore streams
 
-```typescript
+```typescript region="offloaded-stream" example="guide-blob-offload.ts"
+class Recorded extends Schema.TaggedClass<Recorded>()("Recorded", { entry: Schema.String }) {}
+class Voided extends Schema.TaggedClass<Voided>()("Voided", { reason: Schema.String }) {}
+const LedgerState = Schema.Struct({ entries: Schema.Array(Schema.String) })
+
 const Ledger = EventStore.makeStream({
-  table: EventsTable,
+  table: MainTable,
   streamName: "Ledger",
   events: [Recorded, Voided],
   streamId: { composite: ["ledgerId"] },
-  // Event data at or over 128 KiB, and any snapshot state at or over 64 KiB, offloaded
+  // Offload event data at 128 KiB and snapshot state at the default 64 KiB.
   storedAs: { data: DynamoModel.Packed({ format: "json", external: { threshold: 131_072 } }) },
   snapshot: {
     schema: LedgerState,
     mode: "inline",
-    storedAs: DynamoModel.Packed({ format: "json", compression: { codec: "zstd" }, external: {} }),
+    storedAs: DynamoModel.Packed({ format: "json", external: {} }),
   },
   offload: { itemBudget: 350_000 },
 })
@@ -533,7 +539,7 @@ const Ledger = EventStore.makeStream({
 - **Errors** are per kind: writes (`append`, `commandHandler`, `appendOp`) carry `BlobStoreError` when `data` or the snapshot `state` offloads (an inline snapshot uploads its state); `writeSnapshot` and an eager `readSnapshot` only when `state` does; eager event reads only when `data` does, and `readLatest`, which reads both, when either does.
 - **Planning.** `measureAppend` and `measureSnapshot` upload nothing: they count each value the append would offload as its pointer at an upper bound (exact but for the `VersionId`'s bytes) and list it in `AppendMeasurement.offloaded` (`{ item, attribute, objectBytes }`). Measuring an offloading stream needs a store, for its limits.
 
-Event objects are immutable and keyed per event, so the reaper never frees them: they are removed only by purge. A snapshot's superseded state is freed directly.
+Event objects are immutable and keyed per event. Only [`stream.purge`](#purging-a-stream) removes the objects of recorded events. The reaper can free a snapshot's superseded state directly.
 
 ## Garbage collection
 
@@ -552,7 +558,7 @@ const gc = yield* BlobGc.make({
 
 `BlobGc.make({ entities?, aggregates?, streams?, reaper?, sweep? })` resolves the `BlobStore`, the `DynamoClient` and each member's `TableConfig` once; the collector's operations have no requirements. Members are the entities, aggregates and streams that offload, by the name the sweeps take. Invalid options are the `[EDD-9118]` defect.
 
-**GC is table-local.** A version is a member's own only when its key's partition and family hashes are the ones the member computes from **its own table name**. Every other pointer a row holds is foreign: never a candidate, never listed, never deleted, only counted (`foreign`). So a table restored from a backup or point in time, an import, or a copy made with `asNative` rows never deletes its source's versions, and its own writes upload under its own keys. This needs the copy's table name to differ from the source's, or a different bucket: a restore into another region or account that keeps the name and points at the same bucket computes the same keys.
+**GC is table-local.** A version belongs to a member when the partition and family hashes in its key match the ones computed from that member's table name and row. Other versions are foreign. The reaper and sweeps leave them alone. A restored or copied table writes new objects under its own keys. Give the copy a different table name or bucket, since the same table name in another account or region computes the same keys. Only [stream purge](#purging-a-stream) offers an explicit option to delete foreign versions.
 
 ### The reaper
 
@@ -636,7 +642,71 @@ const next =
 yield* db.entities.Documents.purge({ docId: "d-3" })
 ```
 
-`purge` needs the `BlobStore` up front (without one it fails with `NotProvided` before any row is deleted). After every row delete succeeds, it re-reads the family with the confirm-read's bracket and deletes the versions the purged rows named, and any other version old enough not to be in flight. A younger unnamed version (the upload of a write racing the purge) is left for the sweep. Purge doesn't wait for a grace: it is an explicit "delete this item's data".
+An entity's `purge` needs the `BlobStore` up front (without one it fails with `NotProvided` before any row is deleted). After every row delete succeeds, it re-reads the family with the confirm-read's bracket and deletes the versions the purged rows named, and any other version old enough not to be in flight. A younger unnamed version (the upload of a write racing the purge) is left for the sweep. Purge doesn't wait for a grace: it is an explicit "delete this item's data".
+
+### Purging a stream
+
+`stream.purge(id, options?)` deletes the events, snapshot, command idempotency sentinels and own object versions of one stream id. It also works on streams that store everything in DynamoDB. It leaves projections, their tombstones, outbox items, application records and other members' rows alone.
+
+:::danger[Finish every purge you start]
+Once the fence commits, the stream is retired. The purge deletes a piece's objects **before** its rows. A failure can leave a sealed stream with gaps and rows whose objects are gone. An eager read or command load can fail with a store error. Resume the purge after fixing the cause. There is no rollback.
+:::
+
+First follow the [shutdown order](/effect-dynamodb/tutorials/event-sourcing/#purging-a-sealed-stream). Seal with a closing event, stop writers and snapshot jobs, wait for in-flight requests, change feed checkpoints and command redeliveries to settle, then remove or reset head-proof records. Here `ledger` is the bound `Ledger` above, and `closed` is the result of that closing append.
+
+```typescript region="purge-stream" example="guide-blob-offload.ts"
+// The ledger is sealed, writers have stopped and consumers have caught up.
+// Keep foreign versions, the default. A source table may still need them.
+const options = { expectedVersion: closed.version, maxRows: 1 }
+const foreign: Array<BlobRef> = []
+let deleted = 0
+let report: EventStore.PurgeReport
+do {
+  report = yield* ledger.purge(id, options)
+  deleted += report.versions.deleted
+  foreign.push(...report.foreign)
+} while (!report.complete)
+// A recreated stream also ends the loop. Leave it alone.
+```
+
+**What a call does.** A transaction seals the head and snapshot and marks the oldest event so even a stale append there fails. It puts the same random purge token on each of these rows, including any already sealed. A call that finds this fence adopts its token. The purge deletes the middle events in ascending order, then the sentinels, in transactions of up to 99 rows each, fewer when `maxRows` leaves less. Each transaction checks the oldest event's mark and token.
+
+The closing transaction checks the token on both ends and the snapshot before deleting them together. If the last read found no snapshot, the transaction checks for a late snapshot of this stream. A late snapshot cancels the closing so the purge can fence it and delete it with the ends. A row of another type at that key stays in place and allows the purge to finish. With no events, the purge removes stray snapshots and sentinels only while event 1 is absent.
+
+- **`expectedVersion`** checks the live head until the first committed table write or the first store delete sent. A difference fails with `VersionConflict` and this call has written nothing. There is no comparison without an event or when a purge is in progress. An ordinary seal still requires the comparison. A purge token on the oldest event means the stream is already retired, even if it has only one event.
+- **`maxRows`** is an optional positive safe integer. It counts the middle events, sentinels and strays this call deletes. The fence, closing transaction (up to three rows) and store step fall outside it. There is no default bound. Use several small calls for a long stream on a busy partition. Pure throttling cancellations retry inside the call with jittered exponential backoff from 100 ms, up to five retries. Three lost races on one transaction can also return `complete: false`.
+- **Resume** with the same id. The table holds the progress, so you can also interrupt a call with `Effect.timeout`. On a store with `list`, allow enough time for the finishing call to read the whole partition and list the family. It repeats that work on a timeout. If the fence would push an event or snapshot over 400 KB, DynamoDB rejects it and the purge reports a `ValidationError` naming the item.
+- **Read the report each time.** `rows` counts events, snapshots and commands deleted in committed transactions. `versions.deleted` counts successful version deletes, including opted-in foreign versions and versions already gone. Overlapping or resumed calls can count the same deletes. `versions.listed` and `versions.retainedYoung` cover only the stream's own family. If `recreated` is true, the final read found event 1 after closing or losing the fence. Stop the loop and leave that stream alone.
+
+**Reusing an id.** Once a call has seen or committed a fence, it leaves a replacement stream and its objects alone. Even if the new stream seals its first event, it has no purge token. If another purge fences it, that fence has a different token.
+
+Wait until no call can still start a purge of the replacement. This includes a stalled call that has yet to see or commit a fence and a purge request a queue can redeliver. Both target the stream they find. `expectedVersion` protects a different live head, but a version can recur.
+
+If a fresh call repeatedly reports `complete: true, recreated: true` without deleting rows, inspect the partition. A stray snapshot or a head above a gap can still carry an old purge token. When that token disagrees with the oldest event, the purge leaves the rows alone. The stray can block later purges of the reused id until it is removed or replaced.
+
+**Objects before rows.** Each piece, including the closing, reads its pointers and selects the versions to delete. Before deleting any, the purge confirms the same fence token, or checks that event 1 is still absent when there are no events. It deletes even a version just uploaded. Only then does it send the row transaction. If the call stops partway, the next call can read the pointers again without fetching the objects. Deleting an absent version succeeds.
+
+A piece that keeps all its foreign refs and has no own versions to delete skips the extra read and store call. Its row transaction still checks the fence. If the stream stopped offloading, it needs a store only for selected deletes. A supplied store can still list the stream's own family at the end. Streams configured to offload always require a store.
+
+On a store with `list`, the finishing call takes the time, reads every reference in the partition, then lists the stream's own family under the current prefix and any earlier prefixes its own pointers named. It frees unreferenced versions the deleted rows named or that are past the in-flight age (`maxUploadAge` plus 15 minutes). A young **unnamed** upload counts as `retainedYoung` and can remain after `complete: true`. A later purge or sweep can reclaim it. Use `sweepStore` for abandoned prefixes. Without `list` the purge frees only named versions and skips the partition read for references.
+
+**Copied and restored tables.** By default the purge keeps foreign versions and returns their `BlobRef`s in `report.foreign` for the rows deleted by that call. Collect them on every pass, as in the example.
+
+:::danger[A live source can lose data]
+Only name a source table if it and every other copy can lose the pinned versions. The purge checks the object key locally. It never asks the source whether it still uses a version. Limit the [purge role's permissions](#iam) to the intended prefixes.
+:::
+
+For a restore of the physical table `ledger-2025`, add `deleteForeign: { fromTables: ["ledger-2025"] }` to the options on **every** call, including retries. If the copy contains rows from several sources, list each source you intend to clear. An empty array or a name that is empty, contains U+0000 or isn't a string fails with `ValidationError` (`[EDD-9196]`) before any read. Adding a source later cannot recover a pointer whose row is gone.
+
+For each foreign pointer, purge recomputes the three object key hashes using the named table, the row's partition and sort keys, and the field holding the pointer (`data` for events or `state` for snapshots). All three hashes must match for one source. The leading prefix may differ. Each piece deletes only the exact, nonempty version id through the current `BlobStore` before deleting its rows. It never lists a foreign prefix.
+
+**Check `report.foreign` even when opting in.** A pointer for another table, stream, row or field stays in this list and adds nothing to `versions.deleted`. So does a foreign pointer with an empty version. On S3, omitting the version id would hide the current object behind a [delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html). A store that gives each write a unique immutable key can legitimately use an empty version. The purge still deletes its own objects on such a store.
+
+**Give a copy a different table name or a different bucket**, even across accounts or regions. With the same name and bucket its objects look like the source's own. Backups, exports, point-in-time recovery and the change feed retain data for their own retention periods. See [Global Tables and replication](#global-tables-and-replication) for replicas.
+
+**Key text matters.** Purge targets exactly the partition the current settings read. Finish `rekey` before purging and never run them together. A change to escaping can hide old rows or put another id's rows at the key being purged. With escaping off, `("a#b", "c")` and `("a", "b#c")` share a key. Use `escapeKeys: true` or exclude `#` from ids. With either setting default lowercase casing merges `Ab3x` and `aB3X`. Use `casing: "preserve"` from the first write for case-sensitive ids. Changing casing moves keys.
+
+**Permissions.** Give purges a role separate from append-only writers. It needs `dynamodb:Query` and `dynamodb:GetItem` for reads, `dynamodb:UpdateItem` to fence, and `dynamodb:DeleteItem` and `dynamodb:ConditionCheckItem` for guarded deletes. A role that can update but cannot delete can retire a stream it cannot finish purging. For S3 grant [version listing and deletion](#iam) for the stream's own prefixes. Opting into foreign deletion also needs `s3:DeleteObjectVersion` on the pinned foreign keys.
 
 ### Lifecycle rules
 
@@ -654,7 +724,7 @@ The current S3 version of a key is not necessarily the referenced one: a concurr
 
 ### Backups, point-in-time recovery and table copies
 
-A restored or copied table never deletes its source's versions (they are foreign to it). The reverse doesn't hold: the source's GC doesn't know about its copies, and a version it frees may still be referenced by a restore, which then reads `NotFound`. The reaper's grace is bounded by the stream's 24-hour retention, so it can't cover a 35-day restore window.
+A restored or copied table keeps its source's versions unless you explicitly enable [foreign deletion in a stream purge](#purging-a-stream). The source's GC doesn't know about its copies. A restore that points to a version the source freed reads `NotFound`. The reaper's grace is bounded by the stream's 24-hour retention, so it can't cover a 35-day restore window.
 
 For a table whose restores must be whole, **run only the sweeps, with a grace at least as long as the restore window, and no reaper**: a sweep keeps every version at least its grace after it was first seen unreferenced, so any point inside the window restores whole. Purge and rollback deletes aren't covered: purged data is gone by request, and a rolled-back version was never committed. A copy that must outlive the window rewrites its offloaded values into its own keys (any `put` or `.set()` of the field).
 
@@ -666,7 +736,8 @@ S3 throttles a key with too many versions (AWS's guidance is to stay well below 
 
 - **One pointer, many buckets.** The pointer names no bucket, and S3 replication keeps keys and `VersionId`s, so each region's layer names its own replica bucket. Both buckets need versioning; multi-active writers need two-way replication.
 - **Replica lag.** S3 replication of a large object can lag DynamoDB's by minutes to hours without S3 Replication Time Control (RTC). A replica-region read can get `NotFound` until the object arrives; `notFoundRetry` helps only for short lags. Use RTC for latency-sensitive replica reads.
-- **GC per region.** Deletes by version aren't replicated, so each region runs its own reaper over its own stream replica against its own bucket, and a version rolled back in the writer's region after it replicated is reclaimed by the replica region's sweep. If every region points at **one** bucket, run GC in one region only.
+- **GC per region.** Deletes by version aren't replicated, so each region runs its own reaper over its own stream replica against its own bucket, and a version rolled back in the writer's region after it replicated is reclaimed by the replica region's sweep. If every region points at **one** bucket, run GC in one region only. Stream purge also frees versions only in the calling region's bucket.
+- **Purging a multi-Region eventually consistent table.** Conditions are local. A last-writer-wins update can restore a deleted event. Stop writers everywhere and let replication settle. Purge in one region, then wait for row deletes to replicate. Run `purge` with each other region's store, or use that region's `gc.sweepPartition` or `sweepStore`. Even with no event left, a purge lists the family and frees settled versions. Younger uploads need another pass. A store without `list` cannot find these versions.
 - **A region added later** needs its bucket backfilled (S3 Batch Replication): live replication doesn't copy existing objects.
 
 ## Rolling out
@@ -708,7 +779,7 @@ S3 throttles a key with too many versions (AWS's guidance is to stay well below 
 | `EDD-9118` | `BlobGc` options or calls are invalid, or a sweep's store lacks a capability it needs |
 | `EDD-9119` | a stream record lacks the images reaping or change detection needs (`NEW_AND_OLD_IMAGES`) |
 | `EDD-9120` | an offloaded field's write input is unusable, or a `Stream` is used twice |
-| `EDD-9146` | a member with an offloaded field is bound, or written unbound, on a table whose schema doesn't set `escapeKeys: true`; or `rekey` would move a row that holds a pointer |
+| `EDD-9146` | a member with an offloaded field is bound, written unbound or purged as an unbound stream, on a table whose schema doesn't set `escapeKeys: true`; or `rekey` would move a row that holds a pointer |
 
 ## What's next?
 

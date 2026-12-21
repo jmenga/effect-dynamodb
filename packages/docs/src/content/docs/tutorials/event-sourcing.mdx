@@ -1589,7 +1589,7 @@ In a downstream benchmark on Lambda, reading ~6,000 small events was about 2× f
 
 ### Large event payloads
 
-An event or snapshot item is still capped at 400 KB, and an inline snapshot rides in every append's transaction. For payloads that can outgrow that (a document, an export, a large state), add `external` to the packed config: a value at or over its threshold (64 KiB stored by default) goes to a blob store such as S3, and the item keeps a pointer. `storedAs: { data: DynamoModel.Packed({ format: "json", external: {} }) }` offloads large event data; `snapshot.storedAs` takes the same option for state. Offloading needs the stream's table schema to set `escapeKeys: true` (binding fails with `[EDD-9146]` otherwise). Reads stay eager by default (`{ offloaded: "lazy" }` returns `LazyStreamEvent`s), projections receive lazy events unless defined with `{ offloaded: "eager" }`, and event objects are removed only by purge. See [Offloaded Storage](/effect-dynamodb/guides/blob-offload/#eventstore-streams).
+An event or snapshot item is still capped at 400 KB, and an inline snapshot rides in every append's transaction. For payloads that can outgrow that (a document, an export, a large state), add `external` to the packed config: a value at or over its threshold (64 KiB stored by default) goes to a blob store such as S3, and the item keeps a pointer. `storedAs: { data: DynamoModel.Packed({ format: "json", external: {} }) }` offloads large event data; `snapshot.storedAs` takes the same option for state. Offloading needs the stream's table schema to set `escapeKeys: true` (binding fails with `[EDD-9146]` otherwise). Reads stay eager by default (`{ offloaded: "lazy" }` returns `LazyStreamEvent`s), projections receive lazy events unless defined with `{ offloaded: "eager" }`, and only [`stream.purge`](#purging-a-sealed-stream) removes a recorded event and its object. See [Offloaded Storage](/effect-dynamodb/guides/blob-offload/#eventstore-streams).
 
 ## Step 22: Shared Indexes Across Streams
 
@@ -2004,7 +2004,7 @@ const final = closedEvents.at(-1)
 
 ### Handling `StreamSealed`
 
-`StreamSealed` is terminal: no append to that stream can ever succeed again. `commandHandler` never retries it, and its load reports the seal **before** `decide` runs, so a sealed stream spends no transaction:
+`StreamSealed` is terminal for this stream. A purge in progress also seals the stream. After the purge the id is free for a new stream. `commandHandler` never retries `StreamSealed`. When a load shows a seal, it refuses the command **before folding the events or calling `decide`**. That avoids feeding a reducer a history with gaps during a purge. The refusal spends no transaction.
 
 ```typescript region="sealed-handler" example="event-sourcing.ts"
 const handleLedger = EventStore.commandHandler(ledgerDecider, ledgers, { retry: 3 })
@@ -2164,13 +2164,13 @@ The residual, when all three happen: a closer on a definition without the inline
 
 ### Appending without the check: `headProof: "none"`
 
-Some writers already know what the contiguity check would prove. A deposit that reads the ledger in the same request appends at the version of the last event it just read, and that version is never ahead of the head: events are never deleted, so the head only grows, and the version of an event read from the stream can be stale but never ahead. For such a writer the check is pure cost. `headProof: "none"` leaves it out and writes no proof item, and a one-event append is then a single `PutItem`:
+A deposit that reads the ledger in the same request can use the version of its last event as its proof. Only a purge deletes events, so that version can be stale but cannot be ahead of the head while purges are excluded. **Never append with `headProof: "none"` using a version read before a purge.** Let these writers finish before starting one. Omitting the check saves the proof item and lets a one-event append use a single `PutItem`.
 
 ```typescript region="head-proof-none" example="event-sourcing.ts"
 // A deposit reads the ledger in the same request, so it already knows what
 // the contiguity check would prove: the version of an event read from the
-// stream is never ahead of the head. It takes over the check's other duty,
-// the seal: it refuses when the last event it read is the sealing one.
+// stream cannot be ahead of the head unless a purge intervenes. Stop this
+// writer before purging. It refuses when the last event it read is sealed.
 const depositAtHead = (id: { accountId: string; generation: string }, amount: number) =>
   Effect.gen(function* () {
     const last = (yield* ledgers.read(id, { consistentRead: true })).at(-1)
@@ -2203,7 +2203,7 @@ const refused = yield* depositAtHead(closing, 10).pipe(Effect.flip)
 
 **The caller guarantees the head.** It takes over both duties of the check:
 
-1. **No gap.** `expectedVersion` must never be ahead of the head. An ahead version writes its events past a gap that nothing fills. The version of an event read from the stream (`read`, `readFrom`, `currentVersion`, or `readLatest` on a stream without a snapshot config, consistent or not) always meets this. With a snapshot, `readLatest` can return the snapshot's `asOfVersion`, which is only as trustworthy as whoever called `writeSnapshot`: it does not check that the event at that version exists. A version from anywhere else (a cache, a client's `If-Match`, arithmetic) does not meet it: keep the check.
+1. **No gap.** `expectedVersion` must never be ahead of the head. An ahead version writes its events past a gap that nothing fills. The version of an event read from the stream (`read`, `readFrom`, `currentVersion`, or `readLatest` on a stream without a snapshot config, consistent or not) meets this until a purge. With a snapshot, `readLatest` can return the snapshot's `asOfVersion`, which is only as trustworthy as whoever called `writeSnapshot`: it does not check that the event at that version exists. A version from anywhere else (a cache, a client's `If-Match`, arithmetic) does not meet it: keep the check.
 2. **The seal.** Refuse to append when the last event read is sealed (`StreamEvent.sealed`, or `LatestState.seal`). Nothing else stops an append at the seal's version: its event lands past the seal and reopens the stream for every writer (see [One write past the seal reopens the stream](#one-write-past-the-seal-reopens-the-stream)). A writer that read the head just before a one-event seal (`expectedVersion = S - 1`) still fails with `StreamSealed`, because its first event put lands on the sealing event. A writer further behind, or just before a seal of several events (its first put lands on one of the seal's unmarked events), gets `VersionConflict`, and must apply this duty to what it reads when it reloads.
 
 What stays the same:
@@ -2236,6 +2236,28 @@ A writer on a library version before 1.33.0 writes the old contiguity check, and
 The seal is enforced on the event at a writer's `expectedVersion` (or the one after it), not on the stream. If any write gets past it (a pre-1.33 writer, a record-proof writer whose record was advanced to `S`, a `headProof: "none"` writer that does not refuse on the seal it read, or the `writeSnapshot` residual above) and lands event `S + 1`, that event carries no marker. Every writer that then loads the head at `S + 1` passes the check and appends, and those events are on a generation nobody reads.
 
 The write side can't stop it without a pre-read. The read side reports it wherever the sealing event is among the items a read already fetches: `readLatest` sets `seal` from **any** marked event it reads, not only the newest, and the handler refuses to decide past a seal and logs the versions after it. A verified `readLatest` with an inline snapshot reads the snapshot and only a few events, so once enough events follow the seal, only a full `read` finds it. So: upgrade every writer first, keep a record-proof stream's record at `S - 1`, make every `headProof: "none"` writer refuse on a sealed last event, and never `writeSnapshot` a sealed head with an unmarked snapshot.
+
+### Purging a sealed stream
+
+Purging removes the history and frees the id. **The first purge transaction is irreversible.** A partial purge leaves a sealed stream whose missing events or objects can break custom replay. Finish the purge even if a call fails. For the ledger above, take these steps in order.
+
+1. Append the closing event with `seal: true`. Map it to `removal` in each projection that should drop its state. Purge leaves read models, projection tombstones and outbox items alone.
+2. Stop writers, snapshot jobs and readers that replay events. Let in-flight requests settle. A record proof, `headProof: "none"`, a pre-1.33 writer or a delayed `writeSnapshot` can bypass the fence. An append with no events can still write side items.
+3. Wait for **every change feed consumer's checkpoint** to pass the stream's last record and for command redeliveries to stop. A projection row showing the head is insufficient. A batch can replay an already applied event, and an eager projection resolves the object before checking its checkpoint. A missing version holds that shard. A lagging projection can also need deleted events to fill a gap.
+4. Delete or reset each head-proof or `loadState` record. Purge knows nothing about those records.
+5. Purge until `complete`. The ledger was sealed at version 4. Here each call deletes at most one middle event, and the last call also closes the two ends.
+
+```typescript region="purge-stream" example="event-sourcing.ts"
+// Writers have stopped, and every consumer is past the closing event.
+const options = { expectedVersion: sealedAt.version, maxRows: 1 }
+let report = yield* ledgers.purge(closing, options)
+while (!report.complete) {
+  report = yield* ledgers.purge(closing, options)
+}
+// If report.recreated is true, the id is in use again. Stop here.
+```
+
+A completed purge forgets the command ids. A redelivered command can start a fresh stream. Avoid reusing an id behind a projection, since even a removal tombstone remembers the old checkpoint and can skip the new stream's first events. For limits, permissions, backups and cleanup of offloaded versions, see [Purging a stream](/effect-dynamodb/guides/blob-offload/#purging-a-stream).
 
 ---
 
@@ -2313,6 +2335,7 @@ Effect.runPromise(main).then(() => console.log("\nDone."))
 | **Single-item append** | An append of one event and nothing else is a conditional `PutItem` (1 WCU per KB) instead of a transaction (2), with the same errors |
 | **State from your own record** | `commandHandler(..., { loadState })` loads state and head from the application's record instead of the stream; with `headProof: { additionalItem }`, the record written with every append is also the version guard |
 | **Sealing** | `append(..., { seal: true })` makes the append's last event the stream's final one; a later append fails with `StreamSealed` (terminal, never retried); `readLatest` returns the sealing event as `seal`, and `StreamEvent.sealed` marks it |
+| **Purging** | `stream.purge(id, options?)` retires one stream and deletes its events, snapshot, sentinels and own object versions. Stop writers and drain consumers first. Resume while `!report.complete`. |
 | **Generation changeover** | `stream.appendOp(...)` in another append's `additionalItems` seals the old generation at the version its carried-over state was read at, in the transaction that opens the next one; the chain index is a whole-item put conditioned on a `revision` |
 | **Atomic multi-stream append** | `appendOp` without `seal`: several streams' events commit together or not at all |
 

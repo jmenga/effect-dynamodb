@@ -652,29 +652,28 @@ export class VersionConflict extends Data.TaggedError("VersionConflict")<{
 }> {}
 
 /**
- * The stream is sealed: an append (`EventStore.append(..., { seal: true })`,
- * or a stream's `appendOp` carried in another append) marked its last event as
- * the stream's final event, and no event can be appended after it.
+ * The stream is sealed. A sealing append (including an `appendOp` carried
+ * in another append) marked its final event, or a `stream.purge` in progress
+ * sealed the stream for deletion. After the purge the id is free again.
  *
- * Terminal: no append to this stream can ever succeed again, so
- * `EventStore.commandHandler` never retries it. The usual next step is the
- * stream that succeeds it (for example the next generation of an account's
- * ledger).
+ * Terminal for this stream. `EventStore.commandHandler` never retries it.
+ * The usual next step is the stream that succeeds it (for example the
+ * next generation of an account's ledger).
  *
  * - `streamName` / `streamId` name the sealed stream. For a failure of a
  *   stream's `appendOp` carried in another append's `additionalItems`, that is
  *   the inner stream, not the appending one.
- * - `sealedVersion` is the version of the sealing event: the stream's final
- *   version.
+ * - `sealedVersion` is the version of the sealing event. During a purge a
+ *   marked snapshot can report its own version, even if it lags the head.
  *
  * An append diagnoses it from the transaction's cancellation reasons, never
  * from a pre-read: the version-contiguity check, the first event put and a
  * snapshot head proof return the item they failed on, and a sealed item
  * carries the marker. A writer several versions behind the seal gets
  * `VersionConflict` instead, and learns of the seal when it reloads.
- * `EventStore.commandHandler` also raises it before `decide`, from a load that
- * shows the seal (the sealing event, a marked snapshot, or the
- * `sealedVersion` a `loadState` returns).
+ * `EventStore.commandHandler` also raises it before folding the events or
+ * calling `decide` when a load shows the seal (the sealing event, a marked
+ * snapshot, or the `sealedVersion` a `loadState` returns).
  *
  * Precedence is per stream. Within one stream's items,
  * {@link DuplicateCommand} is reported ahead of it (a redelivered sealing
@@ -688,7 +687,7 @@ export class VersionConflict extends Data.TaggedError("VersionConflict")<{
 export class StreamSealed extends Data.TaggedError("StreamSealed")<{
   readonly streamName: string
   readonly streamId: string
-  /** The version of the sealing event: the stream's final version. */
+  /** Version of the seal as seen on the event, snapshot or loaded state. */
   readonly sealedVersion: number
 }> {}
 

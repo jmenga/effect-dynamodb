@@ -760,6 +760,8 @@ const cases: ReadonlyArray<Case> = [
   ],
   ["EventStream.read", () => Ledgers.read({ ledgerId: "l-1" }), seedLedger],
   ["EventStream.read", ({ ledgers }) => ledgers.read({ ledgerId: "l-1" }), seedLedger],
+  ["EventStream.purge", () => Ledgers.purge({ ledgerId: "l-1" }), seedLedger],
+  ["EventStream.purge", ({ ledgers }) => ledgers.purge({ ledgerId: "l-1" }), seedLedger],
   [
     "EventStream.append",
     ({ ledgers }) => ledgers.append({ ledgerId: "l-1" }, [new Deposited({ amount: 1 })], 1),
@@ -997,6 +999,7 @@ describe("consumed-capacity targets", () => {
         yield* Query.collect(Ledgers.query.index("byAmount", { ledgerId: "l-1" }))
         yield* Stream.runCollect(yield* Query.paginate(Ledgers.query.events({ ledgerId: "l-1" })))
         yield* Query.count(Ledgers.query.events({ ledgerId: "l-1" }))
+        expect((yield* Ledgers.purge({ ledgerId: "l-1" })).complete).toBe(true)
       }).pipe(Effect.provide(ConsumedCapacity.layer({ onOperation })), Effect.provide(layer))
       expect(reports.map((report) => [report.operation, report.target])).toEqual([
         ["EventStream.read", "Ledger"],
@@ -1004,6 +1007,7 @@ describe("consumed-capacity targets", () => {
         ["Query.collect", "Ledger"],
         ["Query.paginate", "Ledger"],
         ["Query.count", "Ledger"],
+        ["EventStream.purge", "Ledger"],
       ])
     }),
   )

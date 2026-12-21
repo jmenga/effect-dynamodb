@@ -14,7 +14,7 @@
  *   - Read modes (`.offloaded(...)`) and a projection that fetches nothing
  *   - `Entity.decodeStreamRecord`: change classification without a store read
  *   - Garbage collection (`BlobGc`): the reaper, the two-pass sweep,
- *     `sweepStore`, and `purge`
+ *     `sweepStore`, item purge and a bounded purge of a sealed event stream
  *
  * The program runs against MinIO through the S3 store when `S3_ENDPOINT` is
  * set (it creates and removes its own versioned bucket), and against the
@@ -59,10 +59,11 @@ import { Base64 } from "effect/encoding"
 import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import * as BlobGc from "../src/BlobGc.js"
-import { BlobStore } from "../src/BlobStore.js"
+import { type BlobRef, BlobStore } from "../src/BlobStore.js"
 import * as S3BlobStore from "../src/blob/s3.js"
 import { DynamoClient } from "../src/DynamoClient.js"
 import * as Entity from "../src/Entity.js"
+import * as EventStore from "../src/EventStore.js"
 import { toAttributeMap } from "../src/Marshaller.js"
 import * as Offload from "../src/Offload.js"
 import * as StorageEncoding from "../src/StorageEncoding.js"
@@ -135,6 +136,27 @@ const Documents = Entity.make({
 // #endregion
 
 const MainTable = Table.make({ schema: AppSchema, entities: { Documents } })
+
+// #region offloaded-stream
+class Recorded extends Schema.TaggedClass<Recorded>()("Recorded", { entry: Schema.String }) {}
+class Voided extends Schema.TaggedClass<Voided>()("Voided", { reason: Schema.String }) {}
+const LedgerState = Schema.Struct({ entries: Schema.Array(Schema.String) })
+
+const Ledger = EventStore.makeStream({
+  table: MainTable,
+  streamName: "Ledger",
+  events: [Recorded, Voided],
+  streamId: { composite: ["ledgerId"] },
+  // Offload event data at 128 KiB and snapshot state at the default 64 KiB.
+  storedAs: { data: DynamoModel.Packed({ format: "json", external: { threshold: 131_072 } }) },
+  snapshot: {
+    schema: LedgerState,
+    mode: "inline",
+    storedAs: DynamoModel.Packed({ format: "json", external: {} }),
+  },
+  offload: { itemBudget: 350_000 },
+})
+// #endregion
 
 // =============================================================================
 // 2. Layers — the S3 store, the observer
@@ -634,6 +656,39 @@ const program = Effect.gen(function* () {
     gc.sweep("Documents", { docId: "d-3" }),
   )
   assertEq([purged.referenced, purged.listed], [0, 0], "purge left nothing")
+
+  const ledger = yield* EventStore.bind(Ledger)
+  const id = { ledgerId: "l-1" }
+  const entries = [textOf(140_000, 7), "correction", textOf(140_000, 8)]
+  yield* ledger.append(id, entries.map((entry) => new Recorded({ entry })), 0)
+  const closed = yield* ledger.append(id, [new Voided({ reason: "withdrawn" })], 3, {
+    seal: true,
+    snapshot: { entries },
+    idempotency: { commandId: "void-1" },
+  })
+
+  // #region purge-stream
+  // The ledger is sealed, writers have stopped and consumers have caught up.
+  // Keep foreign versions, the default. A source table may still need them.
+  const options = { expectedVersion: closed.version, maxRows: 1 }
+  const foreign: Array<BlobRef> = []
+  let deleted = 0
+  let report: EventStore.PurgeReport
+  do {
+    report = yield* ledger.purge(id, options)
+    deleted += report.versions.deleted
+    foreign.push(...report.foreign)
+  } while (!report.complete)
+  // A recreated stream also ends the loop. Leave it alone.
+  // #endregion
+  assertEq(report.recreated, false, "no new ledger")
+  assertEq(deleted, 3, "two event versions and the snapshot version")
+  assertEq(foreign, [], "all versions belonged to this table")
+  assertEq(yield* ledger.currentVersion(id, { consistentRead: true }), 0, "ledger purged")
+  const ledgerGc = yield* BlobGc.make({ streams: { Ledger } })
+  const after = yield* ledgerGc.sweepPartition("Ledger", id)
+  assertEq([after.referenced, after.listed], [0, 0], "stream purge left no versions")
+  yield* Console.log(`Purged the ledger and ${deleted} object versions`)
 
   yield* client.deleteTable({ TableName: TABLE_NAME })
 })
