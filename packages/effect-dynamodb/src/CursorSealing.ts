@@ -24,6 +24,12 @@ export type Options<K extends string = string> = {
   readonly seal?: NoInfer<K>
   /** Accept old cursors during migration. Defaults to false when sealing, true otherwise. */
   readonly acceptUnsealed?: boolean
+  /**
+   * Compress before sealing only when smaller. Off by default. Leave off if a
+   * caller can choose key text alongside a hidden key in a multi-key cursor:
+   * the sealed length can reveal matches. Every reader opens both forms.
+   */
+  readonly compress?: boolean
 }
 
 export type ConfigOptions = {
@@ -32,6 +38,8 @@ export type ConfigOptions = {
     | Config.Config<Readonly<Record<string, Redacted.Redacted<string>>>>
   readonly seal?: Config.Config<string>
   readonly acceptUnsealed?: Config.Config<boolean>
+  /** As in {@link Options.compress}. Omit to leave compression off. */
+  readonly compress?: Config.Config<boolean>
 }
 
 /** The current fiber's setting, without key material. */
@@ -67,6 +75,7 @@ export const layerConfig = (options: ConfigOptions): Layer.Layer<never, Config.C
         ...(options.acceptUnsealed === undefined
           ? {}
           : { acceptUnsealed: yield* options.acceptUnsealed }),
+        ...(options.compress === undefined ? {} : { compress: yield* options.compress }),
       })
     }),
   )

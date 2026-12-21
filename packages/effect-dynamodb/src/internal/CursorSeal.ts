@@ -4,10 +4,10 @@ import { Context, Data, Effect, Option, Redacted } from "effect"
 import type { KeyInput, Options } from "../CursorSealing.js"
 import { fromBase64, toBase64, toBase64Url } from "./CursorWire.js"
 
-type Key = { readonly id: string; readonly material: CryptoKey }
+type Sealer = { readonly id: string; readonly material: CryptoKey; readonly compress: boolean }
 type Settings = {
   readonly keys: ReadonlyMap<string, CryptoKey>
-  readonly sealer: Key | undefined
+  readonly sealer: Sealer | undefined
   readonly acceptsUnsealed: boolean
 }
 
@@ -24,12 +24,14 @@ class CursorSealingError extends Data.TaggedError("CursorSealingError")<{
 const configurationError = (reason: string) =>
   new CursorSealingError({ message: `[EDD-9197] CursorSealing: ${reason}` })
 
-const cryptoFailure = (cause: unknown) =>
-  new CursorSealingError({
-    message:
-      "[EDD-9197] Web Crypto rejected a cursor seal (or open) after the layer's start-up check passed.",
-    cause,
-  })
+const runtimeFailure = (cause: unknown) =>
+  cause instanceof CursorSealingError
+    ? cause
+    : new CursorSealingError({
+        message:
+          "[EDD-9197] Web Crypto rejected a cursor seal (or open) after the layer's start-up check passed.",
+        cause,
+      })
 
 /** Check the very context the bound operations will use. */
 export const requireSealing = <R>(context: Context.Context<R>): Effect.Effect<void> =>
@@ -72,8 +74,63 @@ const prefixed = (form: number, bytes: Uint8Array) => {
   return result
 }
 
-const expand = (plaintext: ArrayBuffer): string | undefined => {
-  const bytes = new Uint8Array(plaintext)
+const maxInflated = 1024 * 1024
+
+/** Stop reading at the first oversized chunk, before copying it or buffering the rest. */
+const transform = async (
+  operation: "deflate" | "inflate",
+  input: Uint8Array<ArrayBuffer>,
+  limit: number,
+): Promise<Uint8Array<ArrayBuffer> | undefined> => {
+  try {
+    const codec =
+      operation === "deflate"
+        ? new globalThis.CompressionStream("deflate")
+        : new globalThis.DecompressionStream("deflate")
+    const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(input)
+        controller.close()
+      },
+    })
+    const reader = source.pipeThrough(codec).getReader()
+    const chunks: Array<Uint8Array> = []
+    let size = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.length
+      if (size > limit) {
+        await reader.cancel()
+        return undefined
+      }
+      chunks.push(value)
+    }
+    const bytes = new Uint8Array(size)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.length
+    }
+    return bytes
+  } catch (cause) {
+    throw new CursorSealingError({
+      message: `[EDD-9197] Cursor ${operation} failed at run time.`,
+      cause,
+    })
+  }
+}
+
+/** Never emit a compressed cursor that exceeds the reader's output limit. */
+const compress = async (plaintext: Uint8Array<ArrayBuffer>) => {
+  if (plaintext.length > maxInflated) return plaintext
+  // Save at least one byte after adding the outer form byte.
+  const compressed = await transform("deflate", plaintext, plaintext.length - 2)
+  return compressed === undefined ? plaintext : prefixed(3, compressed)
+}
+
+/** Rebuild one original form only. A nested compressed form is invalid. */
+const expand = (bytes: Uint8Array): string | undefined => {
   const body = bytes.subarray(1)
   switch (bytes[0]) {
     case 0:
@@ -106,13 +163,14 @@ const parameters = (header: string) => ({
 })
 
 /** Fixed salt only in the independent known-answer test. */
-export const sealWith = async (salt: Uint8Array<ArrayBuffer>, key: Key, text: string) => {
+export const sealWith = async (salt: Uint8Array<ArrayBuffer>, key: Sealer, text: string) => {
   const header = `s1.${key.id}.`
   const derived = await derive(key.material, salt, "encrypt")
+  const plaintext = compact(text)
   const encrypted = await globalThis.crypto.subtle.encrypt(
     parameters(header),
     derived,
-    compact(text),
+    key.compress ? await compress(plaintext) : plaintext,
   )
   const body = new Uint8Array(saltLength + encrypted.byteLength)
   body.set(salt)
@@ -120,7 +178,7 @@ export const sealWith = async (salt: Uint8Array<ArrayBuffer>, key: Key, text: st
   return header + toBase64Url(body)
 }
 
-const seal = (key: Key, text: string) =>
+const seal = (key: Sealer, text: string) =>
   sealWith(globalThis.crypto.getRandomValues(new Uint8Array(saltLength)), key, text)
 
 const openWith = async (
@@ -140,14 +198,27 @@ const openWith = async (
   // Any 16 bytes work as salt. A derivation failure is a runtime fault,
   // while a failed authentication is a cursor refusal. Discard that error.
   const derived = await derive(key, bytes.subarray(0, saltLength), "decrypt")
+  let plaintext: Uint8Array<ArrayBuffer>
   try {
-    return expand(
+    plaintext = new Uint8Array(
       await globalThis.crypto.subtle.decrypt(
         parameters(header),
         derived,
         bytes.subarray(saltLength),
       ),
     )
+  } catch {
+    return undefined
+  }
+  // Only authenticated bytes reach the inflater. Its runtime failures must
+  // escape the refusal handlers, even on a reader that never compresses.
+  if (plaintext[0] === 3) {
+    const inflated = await transform("inflate", plaintext.subarray(1), maxInflated)
+    if (inflated === undefined) return undefined
+    plaintext = inflated
+  }
+  try {
+    return expand(plaintext)
   } catch {
     return undefined
   }
@@ -185,7 +256,7 @@ const checkedKey = (id: string, input: KeyInput) =>
     const check = "cursor sealing self-test"
     const opened = yield* Effect.tryPromise({
       try: async () => {
-        const text = await seal({ id, material }, check)
+        const text = await seal({ id, material, compress: false }, check)
         const header = `s1.${id}.`
         return openWith(material, header, text.slice(header.length))
       },
@@ -194,6 +265,17 @@ const checkedKey = (id: string, input: KeyInput) =>
     if (opened !== check) return yield* Effect.die(failed())
     return material
   })
+
+/** Check the two streams once per layer, independently of the per-key crypto checks. */
+const checkCompression = Effect.tryPromise({
+  try: async () => {
+    const check = "cursor compression self-test"
+    const compressed = await transform("deflate", encoder.encode(check), Infinity)
+    const opened = compressed && (await transform("inflate", compressed, maxInflated))
+    return opened !== undefined && decoder.decode(opened) === check
+  },
+  catch: () => configurationError("The start-up deflate and inflate failed."),
+}).pipe(Effect.orDie)
 
 export const make = (options: Options): Effect.Effect<Settings> =>
   Effect.gen(function* () {
@@ -227,9 +309,20 @@ export const make = (options: Options): Effect.Effect<Settings> =>
     if (id === undefined && options.acceptUnsealed === false) {
       return yield* Effect.die(configurationError("acceptUnsealed: false requires a seal key."))
     }
+    if (options.compress !== undefined && typeof options.compress !== "boolean") {
+      return yield* Effect.die(configurationError("compress must be a boolean."))
+    }
+    if (options.compress && !(yield* checkCompression)) {
+      return yield* Effect.die(
+        configurationError("The start-up deflate and inflate changed the text."),
+      )
+    }
     return {
       keys,
-      sealer: id === undefined ? undefined : { id, material: keys.get(id)! },
+      sealer:
+        id === undefined
+          ? undefined
+          : { id, material: keys.get(id)!, compress: options.compress ?? false },
       acceptsUnsealed: options.acceptUnsealed ?? id === undefined,
     }
   })
@@ -245,7 +338,7 @@ export const sealPage = <P extends { readonly cursor: Option.Option<string> }>(
     const text = page.cursor.value
     const sealed = yield* Effect.tryPromise({
       try: () => seal(sealer, text),
-      catch: (cause) => cryptoFailure(cause),
+      catch: (cause) => runtimeFailure(cause),
     }).pipe(Effect.orDie)
     return { ...page, cursor: Option.some(sealed) }
   })
@@ -281,7 +374,7 @@ export const open = (
     if (key === undefined) return yield* refuse("it was sealed with a key this client doesn't hold")
     const opened = yield* Effect.tryPromise({
       try: () => openWith(key, text.slice(0, end + 1), text.slice(end + 1)),
-      catch: (cause) => cryptoFailure(cause),
+      catch: (cause) => runtimeFailure(cause),
     }).pipe(Effect.orDie)
     if (opened === undefined) return yield* altered()
     return opened
