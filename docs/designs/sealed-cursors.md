@@ -845,7 +845,7 @@ A sharded cursor can exceed a URL budget, and the application can't compress the
 afterwards. Set `compress: true` to shorten the plaintext inside the seal (§§5–6). Every reader
 opens the compressed form from the first release.
 
-Compression is opt-in because the length can reveal matches between keys (named limit 20).
+Compression is opt-in because the length can reveal matching text even within one key (named limit 20).
 Padding to size buckets still exposes bucket boundaries. Recomposing keys from composites would
 require parsing key text, which is ambiguous with `escapeKeys` off.
 
@@ -929,12 +929,14 @@ Recorded 2026-12-21.
     also deflates and inflates a fixed text, and a failure is the defect `EDD-9197`. Without it, a
     runtime that can't inflate fails opening a `0x03` cursor as the run-time defect of §9.3 (`EDD-9197`
     with the error as `cause`), never as an unsealed fallback.
-  - **New named limit, the length side channel:** with `compress: true` the sealed length depends on what
-    the keys say, not only on their length (compression before encryption, as CRIME and BREACH
-    exploit). A caller who can choose key text that lands in the same cursor as a key it wasn't given
-    (a sharded cursor holds one key per partition) can page repeatedly and watch the length: measured
-    on a 20-partition cursor, a few bytes between no match and a full match, under about ±10 bytes of
-    noise. A plain cursor holds one key and isn't exposed. The guide says when not to enable it.
+  - **Length side channel (named limit 20, amended after security review).** Leave compression off
+    when caller-chosen text and hidden key text can land in the same cursor. Matches can change the
+    sealed length across positions in a sharded cursor or between composites of a single key.
+    A legacy cursor holds the whole `LastEvaluatedKey`, even if a filter dropped the row or
+    `.select()` omitted part of it. On a 20-partition cursor, a full match changed the length by
+    a few bytes with about ±10 bytes of noise. On one GSI key, a full match, a half match and no
+    match gave three distinct length ranges (measurements in limit 20). The v2 fingerprints are
+    hashes, so choosing `.within()` bounds alone can't supply the text to compare.
     Padding to size buckets was considered and rejected (boundary probing defeats it), as was a
     compact form recomposing keys from composites (it needs key text parsed, which the library never
     does and which is ambiguous with `escapeKeys` off).
@@ -1005,10 +1007,28 @@ Recorded 2026-12-21.
     base64url, wire keys) is imported by the codec, the seal, `RangePlanner` and `Rekey` without a
     guard. A new page path must return its cursor through `Query.execute` or call
     `CursorSeal.sealPage` itself. The guard can't see one that builds text from the wire helpers.
-20. **The length side channel.** With `compress: true` the sealed length depends on what the keys
-    say, not only on their length (compression before encryption, as CRIME and BREACH exploit).
-    A caller who can choose key text that lands in the same cursor as a key it wasn't given
-    (a sharded cursor holds one key per partition) can page repeatedly and watch the length.
-    The effect measured on a 20-partition cursor was a few bytes between no match and a full match,
-    under about ±10 bytes of noise. A plain cursor holds one key and isn't exposed. Leave compression
-    off when caller-chosen and hidden keys can share a cursor.
+20. **The length side channel.** With `compress: true`, matching key text can shorten a sealed
+    cursor. A caller who chooses some of that text and pages repeatedly can see length changes
+    even though the keys are encrypted. On a 20-partition sharded cursor, the measured difference
+    between no match and a full match across positions was a few bytes, with about ±10 bytes of noise.
+
+    A plain cursor can expose matches within one key. The legacy encoding preserves the whole
+    `LastEvaluatedKey`, including all table and index key attributes of the last row DynamoDB
+    evaluated. A filter may have dropped that row or `.select()` may have omitted the hidden value.
+    Deflate compresses the form byte and the key's JSON together. In a GSI example, the index sort
+    key held a label the caller wrote and the table partition key held a hidden ticket ID.
+
+    In 60 trials per case on Node 26.13.1 with `CompressionStream("deflate")`, the three byte
+    ranges for each ID type didn't overlap. Length revealed how much of the caller's guess matched.
+
+    | Hidden ticket ID | Full match (zlib bytes) | First half matches (zlib bytes) | No match (zlib bytes) | Sealed characters, full vs no match |
+    |---|---:|---:|---:|---:|
+    | 16 hex characters | 99–101 | 107–110 | 111–116 | 185 vs 202 |
+    | 36-character UUID | 119–121 | 130–133 | 140–142 | 211 vs 238 |
+
+    The v2 fingerprints of planned and sharded queries are FNV-1a-32 hashes. The cursor doesn't
+    carry `.within()` bounds as text, so choosing those bounds alone can't supply the guess.
+
+    Leave compression off when caller-chosen text and text the caller wasn't given can land in
+    one cursor, either in different positions of a sharded cursor or in one key whose composites
+    mix a value the caller wrote with one they can't see.

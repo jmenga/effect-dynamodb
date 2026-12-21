@@ -104,7 +104,7 @@ For a new deployment you can start in M3. If you roll back, keep readers that ca
 
 A sharded cursor can hold a key for every partition. If that makes your URLs too long, `compress: true` lets the writer compress the position before sealing. In one 20-partition test the sealed cursor shrank from 7,161 to 1,002 characters. The savings depend on your keys.
 
-**Leave compression off if callers can choose key text that shares a cursor with a key they weren't given.** For example, a sharded query can put a caller's device ID in one position and the ID of a filtered-out device in another. Matches between the IDs can shorten the compressed cursor. A caller who pages repeatedly can see those length changes even though the keys are encrypted. A plain cursor holds one key, so it doesn't expose this comparison between rows.
+**Leave compression off if callers can choose key text that lands in a cursor beside key text they weren't given.** For example, a sharded query can put a caller's device ID in one position and the ID of a filtered-out device in another. Even one key can mix a label the caller wrote with a ticket ID they can't see. The `LastEvaluatedKey` keeps both composites even if a filter dropped the last row DynamoDB evaluated or `.select()` omitted the ID. Matching text can shorten the compressed cursor. A caller who pages repeatedly can see those length changes even though the keys are encrypted.
 
 Compression is off by default. To enable it, use one of these layers in place of `Sealing` where the client binds. The second reads `CURSOR_COMPRESS` from configuration and defaults to `false` if the value is missing.
 
