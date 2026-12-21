@@ -13,6 +13,7 @@ import {
 } from "effect"
 import {
   ConsumedCapacity,
+  CursorSealing,
   DynamoClient,
   DynamoError,
   Expression,
@@ -357,10 +358,11 @@ export const bindStorage: (
   settings: Settings,
   slices: number,
 ): Effect.fn.Return<Storage, never, DynamoClient | TableConfig> {
+  // Delivery, sweep and both queue walks compare server-held positions by text.
   const db = yield* DynamoClient.make({
     entities: table.entities,
     tables: { WorkflowTable: table },
-  })
+  }).pipe(Effect.provide(CursorSealing.disabled))
   // The bound descriptors capture the table and any blob service. The transaction
   // terminals also require the public client and table context independently.
   const context = Context.pick(
