@@ -103,6 +103,8 @@ const program = Effect.gen(function* () {
   check(cursor.startsWith("s1."), "Expected a sealed cursor")
 
   const second = yield* query.startFrom(cursor).fetch()
+  const count = yield* query.startFrom(cursor).count()
+  check(count === second.items.length, "Expected the same matches after the empty page")
   // #endregion
   check(second.items.map((d) => d.deviceId).join() === "d-06,d-07", "Expected the first matches")
   yield* Console.log("Empty page resumed at the first two matching devices.")

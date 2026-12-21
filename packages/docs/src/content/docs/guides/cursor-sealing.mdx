@@ -63,9 +63,13 @@ check(first.items.length === 0, "The first four devices are in a different fleet
 check(cursor.startsWith("s1."), "Expected a sealed cursor")
 
 const second = yield* query.startFrom(cursor).fetch()
+const count = yield* query.startFrom(cursor).count()
+check(count === second.items.length, "Expected the same matches after the empty page")
 ```
 
-The second page returns `d-06` and `d-07`. Keep paging until `cursor` is `None`. Pass the text inside `Some` back unchanged to the same query or list. **Never compare cursors by text.** Two seals of the same position use fresh randomness.
+The second page returns `d-06` and `d-07`. Every `count()` resumes from its cursor, sealed or unsealed, just like `collect()`. With `pageSize(4).maxPages(1)`, both `fetch()` and `count()` examine the next four rows, so the count is two.
+
+Keep paging until `cursor` is `None`. Pass the text inside `Some` back unchanged to the same query or list. **Never compare cursors by text.** Two seals of the same position use fresh randomness.
 
 The same layer covers entity indexes, scans, history, versions, deleted items, collections, `.within()` plans, Z-order, sharded queries and `Aggregate.list`. A sharded aggregate list has no continuation and still refuses a cursor with `EDD-9051`. Sealing adds no DynamoDB request or consumed capacity.
 

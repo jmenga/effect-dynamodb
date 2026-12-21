@@ -35,13 +35,17 @@ const limit = (n: number) =>
     .split("\n")
     .find((line) => line.startsWith(`${n}. `)) ?? ""
 
-it("documents the plain count exception in both the terminal contract and its test plan", () => {
-  expect(limit(18)).toMatch(/plain .*count.*beginning.*filterBy.*resumes/i)
-  for (const n of [7, 14]) expect(section(n)).toContain("named limit 18")
+it("documents that every count resumes in the terminal contract and its test plan", () => {
+  for (const n of [7, 14]) {
+    expect(section(n)).toMatch(/Every `count\(\)` resumes.*`collect\(\)`/)
+    expect(section(n)).toMatch(/plain queries and scans[\s\S]*ExclusiveStartKey/)
+  }
+  expect(section(10)).toMatch(/Without a cursor, count requests stay byte-identical to 1\.52\.0/)
+  expect(guide).toContain("startFrom(cursor).count()")
 })
 
 it("documents which refusal wins when a cursor and a key are both invalid", () => {
-  expect(limit(19)).toMatch(/cursor refusal.*first.*EDD-9096.*EDD-9094/i)
+  expect(limit(18)).toMatch(/cursor refusal.*first.*EDD-9096.*EDD-9094/i)
   expect(guide).toMatch(/cursor refusal .*first/i)
 })
 
@@ -51,6 +55,6 @@ it("documents the layerConfig code change from M1 to M2", () => {
 })
 
 it("names the unguarded wire helpers and both ways to seal a new page", () => {
-  expect(limit(20)).toMatch(/CursorWire\.ts.*Query\.execute.*CursorSeal\.sealPage/)
-  expect(section(7)).toContain("named limit 20")
+  expect(limit(19)).toMatch(/CursorWire\.ts.*Query\.execute.*CursorSeal\.sealPage/)
+  expect(section(7)).toContain("named limit 19")
 })

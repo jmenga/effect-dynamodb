@@ -14,8 +14,8 @@ whose `plain` / `bound` codecs it leaves out.
 `internal/CursorSeal.ts`, `Query.ts`, `Aggregate.ts`, `EventStore.ts`, `index.ts`),
 `packages/effect-dynamodb-workflow` (`internal/Storage.ts`, one line), `packages/docs`. Nothing in
 `packages/schema`, `packages/effect-dynamodb-geo` or `packages/language-service`.
-**Semver impact:** minor. A new opt-in module. Without it, every cursor, request, signature, error
-union and `R` is exactly 1.52.0's.
+**Semver impact:** minor. The new module is opt-in. Unsealed cursor bytes, error unions and `R`
+stay the same. The only request change from 1.52.0 is a plain count with a cursor (§10).
 
 ---
 
@@ -251,9 +251,11 @@ E1 to E4 cover every path that returns a page: `BoundQuery.fetch()` on entity in
 `scan()`, `history()`, `versions`, `deleted.list`, `.within()` and `.zorder()`; collections (whose
 `fetch` runs the same `Query.execute` under `collectionProvide`, and `groupCollected` passes the
 cursor through); `Entity.fetch` / `scanFetch`; an unbound `Query.execute`; #305's planned list.
-A1 covers every terminal, so a sealed cursor resumes `collect`, `paginate`, and a `count` that runs a
-plan, fans out over shards or uses `filterBy`. A plain query or scan `count` opens and checks the
-cursor, then counts from the beginning, as on 1.52.0 (named limit 18).
+A1 covers every terminal. Every `count()` resumes from the same position as `collect()` and
+`paginate()`, whether the cursor is sealed or unsealed. For plain queries and scans, `prepared`
+sets `state.exclusiveStartKey`. Both the `Select: "COUNT"` loop and the loop that reads projected
+attributes to exclude history rows send it as `ExclusiveStartKey` on their first request (§10).
+
 `count` under `filterBy` prepares twice today (`countCore` calls `prepared`, then `collectCore`,
 which calls it again), so it opens a sealed cursor twice: about 20 µs of local work on a rare path,
 no request added or changed. Left as it is (named limit 15).
@@ -287,7 +289,7 @@ does the same for `CursorSeal.withoutSealing` and `CursorSeal.acceptingOpened` (
 reads; the planned list of #305). So a new emitter, acceptor or bypass can't skip sealing unnoticed,
 whatever its import looks like. It doesn't check `internal/CursorWire.ts`, whose base64 and wire
 helpers the planners and `rekey`'s operator token use. Cursor text built from them on a new page
-path outside `Query.execute` would not be noticed (named limit 20).
+path outside `Query.execute` would not be noticed (named limit 19).
 
 ## 8. Rollout and rotation
 
@@ -315,7 +317,7 @@ through its own decode (`atob` throws on `.`): `EDD-9094`, nothing sent. That is
 sequence avoids, and the worst a deploy that skips a step can do: those clients restart their paging.
 Nothing leaks.
 
-**Adoption.** Upgrade the library (M0, nothing changes). Deploy M1 to every instance. Then M2 (cursors
+**Adoption.** Upgrade the library (M0, same cursor bytes). Deploy M1 to every instance. Then M2 (cursors
 issued before sealing still resume). After the longest time a client may hold a cursor, M3.
 
 **Rotation** uses the same two steps. Add the new key to `keys` everywhere, still sealing with the old
@@ -378,12 +380,15 @@ nothing the caller sent caused it. The start-up check (§9.2) runs the same oper
 an environment fault (a runtime that withdrew Web Crypto, a broken polyfill), not a case to handle
 (named limit 16). The registry row of `EDD-9197` covers both raise sites.
 
-## 10. Unsealed behaviour unchanged
+## 10. Cursor bytes and resume requests
 
 - In M0 and M1, `Query.execute` returns `executeCore`'s page object itself and `Aggregate.list` its
   cursor as encoded: the same bytes as 1.52.0. Pinned by a fixture generated once from the
   **published** 1.52.0 package (never from the branch, never regenerated) for every emitter E1 to E5.
-- An unsealed incoming cursor passes `prepared` untouched, so its requests are 1.52.0's.
+- The only change to 1.52.0's requests is the fix for plain query and scan counts (C4).
+  With `startFrom(cursor)`, the first count request includes the cursor's `ExclusiveStartKey`.
+  Later requests continue from DynamoDB's `LastEvaluatedKey`. Without a cursor, count requests
+  stay byte-identical to 1.52.0's.
 - A sealed cursor that opens leads to the requests its unsealed text leads to (asserted).
 - No signature, error union or `R` changes. The `s1.` prefix check in M0 changes only the text of a
   refusal 1.52.0 already made: no legacy or v2 cursor starts with `s1.` (base64 has no `.`).
@@ -462,7 +467,7 @@ cursors stay 1.52.0's text whatever the application provides. Its `invalidCursor
   each, that sealing covers their cursors.
 - `reference/api-reference.mdx`: a `CursorSealing` section; notes on `Page.cursor` and
   `ListResult.cursor`.
-- `guides/upgrading.mdx`: nothing changes without the layer; the adoption sequence.
+- `guides/upgrading.mdx` covers the count fix in every mode and the adoption sequence.
 - DESIGN.md: "Sealed cursors (#309)" under "Cursors (#171)", the `EDD-9094` row, the module list (the
   `EDD-9197` row is in this commit).
 - CLAUDE.md (module structure, the cursor bullets) and `.claude/rules/entity-queries.md`,
@@ -499,9 +504,11 @@ Unit (`test/CursorSealing.test.ts` unless named; `it.effect`, recording table or
 9. **Filtered `maxPages(1)` empty page:** the issue's query returns no items and a sealed cursor that
    opens, and resuming reads on from the right key (the cursor is all the progress the client has);
    the over-read path (`cursorFromItem`) too.
-10. **Every terminal:** `collect`, `paginate`, and planned, fan-out and `filterBy` counts resume from
-    a sealed cursor. A plain query or scan `count` opens it (a bad one is refused before any request)
-    and sends 1.52.0's requests, counting from the beginning (named limit 18).
+10. **Every terminal.** Every `count()` resumes from the same position as `collect()` and
+    `paginate()`, including planned, fan-out and `filterBy` counts. For plain queries and scans,
+    compare the count with the length of `collect()` in every mode, with and without a filter
+    and with retained history. Check the first `ExclusiveStartKey` and refuse a bad cursor
+    before any request.
 11. **Every emitter:** entity index, `scan()`, `history()`, a collection, `.within()` skip-scan,
     `.zorder()` jump, a sharded fan-out (`z` and `c` intact after opening), `Aggregate.list`
     legacy and v2; a sharded list refuses a sealed cursor with `EDD-9051`.
@@ -520,8 +527,8 @@ Unit (`test/CursorSealing.test.ts` unless named; `it.effect`, recording table or
     sweep's reset, the queue traversal's and the queue cleanup's `badWire` on a page that didn't
     advance, and cleanup resuming its in-memory continuation.
 15. **Pinned bytes** (`test/CursorBytes152.test.ts`, `test/fixtures/cursors-1.52.0.json` from the
-    published 1.52.0): every emitter's cursor and every resume's requests, with no setting, with
-    `disabled` and in M1.
+    published 1.52.0): every emitter's cursor and the requests for its first and next pages,
+    with no setting, with `disabled` and in M1. Pin counts without a cursor too (§10).
 16. **Same requests:** a resume from a sealed cursor sends the requests of its unsealed text.
 17. **Capacity:** reports identical on and off (`ConsumedCapacity.coverage` cases unchanged).
 18. **Guards:** `test/web-crypto-guard.test.ts`: no `src` file of any package imports `node:crypto`
@@ -551,7 +558,8 @@ Connected (`test/connected.cursor-sealing.test.ts`, DynamoDB Local): sealed pagi
 entity index, a scan, a collection, `.within()`, `.zorder()`, a sharded index and `Aggregate.list`;
 the filtered empty page; two clients with different settings over one table (rotation, M0 refusing a
 sealed cursor); a tampered cursor refused with no request (the recording client or capacity report
-sees none). The example runs.
+sees none). For plain queries and scans, compare counts with the length of `collect()` from
+the same sealed or unsealed cursor across multiple requests. The example runs.
 
 ## 15. Codes
 
@@ -585,8 +593,8 @@ reads simply: with a sealing key, no cursor leaves readable.
 **Recommendation:** open at A1 (every terminal, through `prepared`) and A2 (`Aggregate.list`); A3
 unchanged.
 **Alternatives:** open only in `fetch()`.
-**Why:** a cursor from `fetch()` may be handed to `collect`, `paginate` or `count`. All go through
-`prepared`, so one place covers them.
+**Why:** a cursor from `fetch()` can resume `collect()`, `paginate()` or any `count()`. All use
+the position that `prepared` resolves.
 
 ### D3. Two choke points, plus a guard (in)
 **Recommendation:** open at the top of `prepared` (for `paginate`, under the setting captured where
@@ -599,8 +607,8 @@ opens, twice, as it prepares twice today (named limit 15).
 **Why:** the planners and `resume` stay synchronous and unchanged because they see the opened text;
 four encoders and three decoders become two points, and the guard makes "none left out" structural.
 A guard matching only `Cursor.x` calls would miss `Aggregate.ts`'s named imports and #305's alias.
-Reusing `count`'s prepared state for its `filterBy` path would save about 20 µs on a rare path and
-restructure a terminal this change doesn't otherwise touch.
+Reusing `count`'s prepared state for its `filterBy` path would save about 20 µs on a rare path
+and require restructuring the call to `collectCore`.
 
 ### D4. Internal callers that drop the cursor don't seal (in)
 **Recommendation:** `EventStore`'s `currentVersion` and `headAbove` run under the internal
@@ -617,9 +625,9 @@ object key marker) unsealed.
 **Why:** operator tools' tokens, held by whoever runs them with table-wide or store-wide access,
 carrying positions over rows or objects that operator can read anyway. No client receives them.
 
-### D6. Opt-in: without keys, nothing changes (in)
+### D6. Opt-in sealing (in)
 **Recommendation:** off by default in 1.x. A client seals when a sealing key is in its setting, opens
-when any key is; without a setting it is 1.52.0.
+when any key is, and emits 1.52.0's cursor bytes without a setting. Counts resume in every mode.
 **Alternatives:** on by default (impossible without an application key); a library-generated key per
 process (breaks constraint 2: another instance couldn't open it); require keys in the next major.
 **Why:** sealing needs a key only the application has. Whether the next major requires one is left to
@@ -874,14 +882,11 @@ Recorded 2026-12-21.
     one, the consuming fiber's, where a bound stream is built); an unbound `Query.paginate` under the
     setting of the fiber that ran its effect, even if another fiber consumes it, as for `Reporting`
     (§4.1).
-18. **A plain `count` doesn't resume.** As on 1.52.0, a plain query or scan `count()` opens and
-    validates a `startFrom` cursor and then counts from the beginning. A planned, fan-out or
-    `filterBy` count resumes. Sealing keeps the original requests (§10).
-19. **A cursor refusal comes first.** `prepared` opens the cursor before a refused builder's own
+18. **A cursor refusal comes first.** `prepared` opens the cursor before a refused builder's own
     refusal is reported. So a query refused for a key value no key can hold (`EDD-9096` and the
     like) that also carries a cursor which doesn't open fails with the cursor's `EDD-9094` refusal,
     where 1.52.0 reported the key's. Both are `ValidationError`s, and nothing is sent either way.
-20. **The guard checks the codec and skips the wire helpers.** `internal/CursorWire.ts` (base64,
+19. **The guard checks the codec and skips the wire helpers.** `internal/CursorWire.ts` (base64,
     base64url, wire keys) is imported by the codec, the seal, `RangePlanner` and `Rekey` without a
     guard. A new page path must return its cursor through `Query.execute` or call
     `CursorSeal.sealPage` itself. The guard can't see one that builds text from the wire helpers.

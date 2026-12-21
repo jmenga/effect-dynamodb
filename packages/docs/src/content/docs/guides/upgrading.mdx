@@ -32,7 +32,9 @@ A new table has no rows under other text, so setting `escapeKeys: true` on one n
 
 ## Adopting sealed page cursors
 
-No layer means no migration. Your application keeps emitting the same cursor bytes and sending the same requests as 1.52.0. [Cursor sealing](/effect-dynamodb/guides/cursor-sealing/) works without changing any table or index.
+Without a layer, your application keeps emitting the same cursor bytes as 1.52.0. [Cursor sealing](/effect-dynamodb/guides/cursor-sealing/) works without changing any table or index.
+
+Every `count()` now resumes from its `startFrom` cursor, with or without sealing. In 1.52.0, plain queries and scans counted from the beginning even when given a cursor. Omit `startFrom` if you need the full count. Counts without a cursor send the same requests as before.
 
 1. Deploy `CursorSealing.layer({ keys })` on every reader. Keep `requireSealedCursors` off while instances still emit unsealed cursors.
 2. Once all readers can open the key, set `seal` to its ID and `acceptUnsealed: true`. Set `requireSealedCursors: true` on `DynamoClient.make` to prevent accidentally binding without a sealer.

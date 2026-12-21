@@ -517,7 +517,7 @@ import { Query } from "effect-dynamodb"
 | `execute` | `Effect<Page<A>>` | Execute and return a page: `{ items: Array<A>, cursor: Option<string> }` |
 | `collect` | `Effect<Array<A>>` | Execute, fetch all pages, and flatten into a single array |
 | `paginate` | `Effect<Stream<Array<A>>>` | Execute and return a Stream of pages for lazy pagination |
-| `count` | `Effect<number>` | Execute with `SELECT COUNT` — returns total matching items (respects `maxPages`) |
+| `count` | `Effect<number>` | Count matching items from the `startFrom` position, respecting `limit` and `maxPages`. Uses `Select: "COUNT"` when DynamoDB can determine which rows to count |
 | `explain` | `Effect<QueryExplain, never, never>` | Describe the plan, its reason, the key ranges known up front, the fields checked per row and the request sizing, without sending anything. A `startFrom` cursor is not read |
 | `asParams` | `Effect<Record<string, unknown>, ValidationError>` | Return built DynamoDB command input without executing — useful for debugging. Fails with a `ValidationError` for a filter the query would refuse to send, or a value no key can hold |
 
@@ -616,7 +616,7 @@ Combinators are immutable — each call returns a new `BoundQuery`. Terminals ex
 | `.collect()` | `Effect<Array<A>, DynamoClientError \| ValidationError, never>` — drain all pages into a single array. |
 | `.fetch()` | `Effect<Page<A>, DynamoClientError \| ValidationError, never>` — single page + opaque cursor. `Page<A>` is `{ items: Array<A>, cursor: Option<string> }`; `cursor` is `None` on the last page. |
 | `.paginate()` | `Stream<A, DynamoClientError \| ValidationError, never>` — lazy stream that paginates automatically. |
-| `.count()` | `Effect<number, DynamoClientError \| ValidationError, never>` — count-only query (`Select: COUNT`); items are not returned. |
+| `.count()` | `Effect<number, DynamoClientError \| ValidationError, never>` — count matching items from the same `.startFrom(cursor)` position as `.collect()`, sealed or unsealed. |
 | `.explain()` | `Effect<QueryExplain, never, never>` — the plan the terminals would run, and why, without sending anything. |
 
 ### `where` typing
@@ -715,7 +715,7 @@ A collection query takes `.filter()`, `.select()`, `.limit()`, `.pageSize()`, `.
 | `.collect()` | The grouped result, `{ Employees: Employee[], Tasks: Task[] }` |
 | `.fetch()` | One page, grouped the same way, with its `cursor` (`Option<string>`, `None` on the last page) |
 | `.paginate()` | A `Stream` of every item, each tagged with its member: `{ member: "Employees", item: Employee }` (`CollectionStreamItem`) |
-| `.count()` | The number of items, every member's together |
+| `.count()` | The number of matching items across all members, resuming from the supplied `.startFrom(cursor)` position |
 
 A filter or select names each member's **domain** fields: on a member that stores a field under another name (`DynamoModel.configure(..., { field })`) it reads that attribute. A member without the field reads it as absent — `eq` doesn't match, `not(eq(...))` and `notExists(...)` do — and an attribute it stores under that name never stands in for the field. `.select()` returns partial records grouped per member. The query also takes `.maxPages()`, `.ignoreOwnership()` and `.consistentRead()`. A collection over a GSI, which DynamoDB reads only eventually consistently, fails `.consistentRead()` with a `ValidationError` naming the index, from DynamoDB's rejection. Its types (`CollectionQuery`, `CollectionStreamItem`, `CollectionSelected`, `CollectionAccessors`) are exported.
 

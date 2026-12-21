@@ -433,7 +433,7 @@ A query on a [sharded index](/effect-dynamodb/guides/sharding/#cursors) has a cu
 
 Treat the cursor as opaque. Resume with the same accessor, bounds, `.within()` and direction. The terminal reads it, so the order of `.startFrom()` and `.within()` in the chain doesn't matter. `.startFrom("")` leaves the query unchanged, including any earlier cursor.
 
-`fetch()`, `collect()` and `paginate()` resume from the position. As in 1.52.0, a plain query or scan's `count()` validates a cursor but starts counting at the beginning. Counts that run a plan, fan out over shards or use `filterBy` resume at the cursor.
+`fetch()`, `collect()`, `paginate()` and `count()` all resume from the cursor, sealed or unsealed. On a query or scan, `startFrom(cursor).count()` counts the matches that `startFrom(cursor).collect()` would return with the same filters, `limit` and `maxPages`. To count all matches from the beginning, omit `startFrom`.
 
 A malformed cursor fails the terminal with a `ValidationError` (`EDD-9094`, `operation: "query.startFrom"`). Sealing adds four reasons for the same refusal before any request. The client may have no keys for a sealed cursor, lack the indicated key, detect altered data or different key bytes, or receive an unsealed cursor when only sealed input is allowed.
 
