@@ -41,8 +41,9 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
 1. After a call that reports `complete: true` and `recreated: false`, its final consistent read
    found no event, snapshot or command sentinel of the stream id in its partition. Each piece,
    including the closing, freed every own version its rows named before deleting the rows,
-   regardless of age. With `deleteForeign: true` throughout, this includes the foreign versions
-   those rows named in the calling region's store (L11, L18). A consistent `read`, `readFrom`,
+   regardless of age. With `deleteForeign: true` throughout, this includes foreign refs
+   with a library blob key and a nonempty version id in the calling region's store (D14,
+   L11, L18). Other foreign refs stay in the report. A consistent `read`, `readFrom`,
    `readLatest`, `currentVersion` or `readSnapshot` made after it, with nothing written to the
    id since, answers as for a stream that never existed.
 2. From the fence's commit to the closing transaction, no cooperative writer lands an event.
@@ -55,8 +56,9 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
    fails with the store's error instead (L5).
 3. By default purge leaves objects named by rows outside the fence alone. This covers rows
    of another stream id, another member or a stream begun under the id after the purge closed.
-   Opting into `deleteForeign` can destroy a source table's live data when a copy still
-   points to it (D14). Neither mode deletes a replacement stream's fresh uploads.
+   Opting into `deleteForeign` gives the rows' pointers delete authority over other
+   library families in the same store, including a source table's live data (D14, L11).
+   The fence protects fresh uploads made by a replacement stream.
    After reading a row's pointer, the call must see its own fence token again before deleting
    that version (D27). For strays it must see event 1 absent. It can also delete a version
    when the store lists it, no row of the partition references it, and it is
@@ -73,7 +75,7 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
    before its events are folded (D30).
 6. Only the stream's rows are deleted: rows of its partition with one of its three types, in
    their sort-key ranges (D10). Foreign versions are kept and reported by default. The opt-in
-   deletes only the exact versions pinned by the rows and never lists a foreign prefix.
+   deletes only the exact versions eligible under D14 and never lists a foreign prefix.
 7. A stream that doesn't offload needs no `BlobStore`, and is purged under either
    `escapeKeys` setting.
 8. A `VersionConflict` from `expectedVersion` means the call wrote nothing, to the table or the
@@ -81,7 +83,8 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
 
 **Not promised** (each is a named limit in §9).
 
-- A non-cooperative writer is not stopped (L1).
+- A non-cooperative writer is not stopped (L1). An old token on a stray snapshot or
+  a head above a gap can block later purges after id reuse (L2, L4).
 - A failed purge is not undone. Once the fence commits, the stream is retired and the only
   recovery is to finish the purge (D26, L5).
 - Projections, read models, their tombstones and outbox items are not touched, and their change
@@ -109,19 +112,19 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
 | D3 | `true` on the head, `false` on the oldest event | **in** | The head's `true` is a seal: a racing writer gets `StreamSealed`, and loads report the seal. The oldest event's `false` fails the contiguity check (`attribute_not_exists(#sealed)`) but is not read as a seal (`=== true`, `EventStore.ts:3811`, `5856`; `sealedVersionOf`, `1849`). | `true` on both; another value on the head. | With `true` on the oldest event, readers take the oldest marked event as the seal (`5854–5857`), so every load would report a seal at version 1 and log events past it. Any value but `true` on the head makes a racing writer's failure a `VersionConflict`, which `commandHandler` retries until its schedule ends. At the base release, only `EventStore.ts` reads this marker. Reads and `sealedVersionOf` check its value. Append conditions and rekey's flip check its presence. The flip tests the head (`6680–6683`), which carries `true`. |
 | D4 | What a writer sees | **in** | During the purge: `StreamSealed` at the head, at the version below it (its first put lands on the head) and at the snapshot proof; `VersionConflict` elsewhere, then `StreamSealed` on reload; the whole matrix is §4.8. After it: an append at version 0 creates a new stream. A call that saw the old fence leaves the new stream and reports `recreated` (D28, D32). `StreamSealed`'s JSDoc and the seal guide say a purge in progress seals the stream for good, and the id is free once the purge completes. | Refuse appends to a purged id for ever (a tombstone row). | A tombstone is a row left behind by a purge that is meant to leave nothing, and every append would have to check it. |
 | D5 | Optional `expectedVersion` | **in** | Compared with the head before the call writes anything, on each pass until its first committed table write or first store `delete` sent: a different head is `VersionConflict { expectedVersion, actualVersion }`, with nothing written by that call. Not compared on a purge in progress, nor on a stream with no event, nor after the call's first write (a retry after a later lost race doesn't compare). | Compare on every read, after the call's writes included; none (always purge what is there). | A caller can refuse to start purging a stream that moved. Once fenced, the stream is retired whatever the caller passes (D26), so refusing to go on saves nothing, and a non-cooperative straggler landed above the fence would refuse every later call. Comparing only before the call's first write is what keeps "nothing written" true (§1.8). |
-| D6 | The order rows are deleted in | **in** | Fence; then events `L + 1 … H − 1` in ascending order, piece by piece; then command sentinels; then the oldest event, the head and the snapshot in one closing transaction, guarded as read, which also checks `H + 1` is absent (§4.3). | Head down; oldest first, ends included; descending middle. | Ascending keeps one invariant all the way: every event left unmarked has its successor. No cooperative writer can then land. The ends go last because they carry the fence, and one transaction makes the stream disappear at once. |
+| D6 | The order rows are deleted in | **in** | Fence; then events `L + 1 … H − 1` in ascending order, piece by piece; then command sentinels; then the oldest event, the head and the snapshot in one closing transaction, guarded as read. Check `H + 1` absent and, when the last read found no snapshot, its key absent too (§4.4). | Head down; oldest first, ends included; descending middle. | Ascending keeps one invariant all the way: every event left unmarked has its successor. No cooperative writer can then land. The ends go last because they carry the fence, and one transaction makes the stream disappear at once. |
 | D7 | Pieces by `TransactWriteItems` | **in** | One transaction per piece: at most 99 deletes (contiguous ascending events, or sentinels) and one `ConditionCheck` that the oldest event still holds the mark and token the call saw (§4.4). | `BatchWriteItem`, 25 deletes a request, unprocessed items retried (`Entity.purge`'s, `Entity.ts:17978–18044`). | A batch's deletes land in no set order, and an unprocessed item can stay while its successor is gone, through the backoff and, when retries run out, until the next call. In that hole a writer at an unmarked event with no successor passes its contiguity check and lands as many events as the hole is wide, with its `additionalItems`, a sentinel and an unconditional inline snapshot replacing the fenced one: an `expectedVersion` taken from a lagging read model is enough, no stream load needed. One transaction per piece keeps §4.3's invariant at every moment, and its check binds the piece to the fence, so a stale call can't delete rows under a different fence (D32). Cost: a transactional delete costs twice the write units of a plain one, on a rare operation, in a quarter of the requests; a `TransactionConflict` with a writer touching the oldest event is a lost race (D23). |
-| D8 | Objects before rows for every named version | **in** | For each piece, including the closing and strays, confirm the guard after reading the pointers (D27). Send `BlobStore.delete` for every own version the rows name, even a young one, plus every named foreign version when `deleteForeign: true` (D14). Only after that succeeds send the row transaction. A version already gone counts as deleted. | Rows first, then a listing or a sweep. | An interruption can leave some versions gone, but their pointers survive until the transaction. A retry reads the pointers without loading the objects and can repeat the idempotent delete. A listing after row deletion cannot find foreign versions, a store may lack `list`, and the age rule would retain young uploads. Retired rows can be unreadable until completion (D26, L5). |
+| D8 | Objects before rows for every named version | **in** | Select every named own version, even a young one, plus the foreign versions D14 permits. When there is at least one, confirm the guard (D27) and wait for `BlobStore.delete` to succeed before sending the row transaction. This includes the closing and strays. A version already gone counts as deleted. | Rows first, then a listing or a sweep. | An interruption can leave some versions gone, but their pointers survive until the transaction. A retry reads the pointers without loading the objects and can repeat the idempotent delete. A listing after row deletion cannot find foreign versions, a store may lack `list`, and the age rule would retain young uploads. Retired rows can be unreadable until completion (D26, L5). |
 | D9 | The store step | **changed from issue** | A call reaches the end when its closing committed, it cleared the strays of a stream with no event, or it found the fence gone. On a store with `list`, take `now` first, then make one consistent read of the whole partition, paged to the end, for the refs `R` any row holds. List the stream's own family under the current prefix and each earlier prefix an own pointer on a deleted row named. Delete each listed version outside `R` that a row this call deleted named or that is older than the in-flight age at `now`. With or without `list`, finish with the final consistent read of the stream's rows (§4.5). No live-row bracket. | The issue's confirm-read bracket (a `GetItem` of the live row before and after). | A stream has no live row to bracket: after the closing transaction there is none, and the stream sweep already reads a stream's partition unbracketed (`BlobGc.ts:1297`), since events are immutable and a snapshot write uploads afresh, so no row can come to hold an existing version. Taking `now` before the reference read keeps a row written during a long read from losing its upload. The final read does the bracket's other job: a row that appears meanwhile is seen. |
 | D10 | What the stream's rows are | **in** | What its reads select: rows of the stream's partition with one of its three types (`<stream>.event`, `<stream>.snapshot`, `<stream>.command`), in their sort-key ranges. A stream index's attributes are on its event items and go with them. | Every row of the partition. | Delete by stream id, never by partition (the issue): another member's rows can share a partition key text, and their rows are theirs. |
 | D11 | An own-row check | **out** | None: purge deletes what reads select, as every operation addresses what the current key text composes. | rekey's `streamKeys` readings: refuse a row none of whose readings composes the partition key (the first draft's `[EDD-9197]`); an exact comparison of the stored `streamId` text. | No operation checks whose row it finds (CLAUDE.md "Nothing is promised until `rekey` finishes"): on a table switched to `escapeKeys: true` and not rekeyed, `read` returns another id's rows from the partition and `append` conflicts with them, and purge deletes the same rows (L8). `streamKeys` composes under the 1.36, 1.37 and escaped schemas, machinery that belongs to `rekey` alone, and it answers `"ambiguous"` where readings disagree. An offloading stream can't meet such rows: offloading requires escaped text, and `rekey` refuses to move a pointer row. The guide says to run `rekey` to completion first. |
 | D12 | Projections, read models, tombstones, outbox items, head-proof records, `loadState` records | **out** | Not touched. The guides give the order: append a closing (erasure) event with `seal: true`, mapped to the projection's `removal`; wait until every consumer of the table's change feed has acknowledged its checkpoint past the stream's last record (not only until projection rows show the head) and command redeliveries have stopped; delete or reset any head-proof record; then purge. | Purge drives the projections' `removal`. | Purge doesn't know which projections read a stream: they're separate definitions, often on other tables or services. Projections take `INSERT` records only (`EventProjection.ts`), so a purge's `MODIFY` and `REMOVE` records don't reach them. A record delivered again after its event is purged fails, even one already applied, since an eager projection decodes before it checks what was applied (L6). |
 | D13 | Rows under another key text | **out** | Not found: purge reads the partition the current setting composes, as every operation does (CLAUDE.md "Nothing is promised until `rekey` finishes"). The guide says to run `rekey` to completion first. | Look under every form too. | A second read under other texts is the fallback the key-text contract forbids. An offloading stream can't have such rows, since offloading requires escaped text and `rekey` refuses to move a pointer row. |
-| D14 | Foreign versions | **in** | Keep them and return their refs in `foreign` by default. With `deleteForeign: true`, pass exactly the pinned keys and version ids to the `BlobStore` in context, together with each piece's own versions. Count them in `versions.deleted`, including absent versions, and leave `foreign` empty. Never list a foreign prefix. | Report refs for the application to delete later. | If the application stops after deleting a row, the next call cannot recover its foreign ref. The option is destructive. On a restored or copied table whose source is still live, these versions are the source's live data. The source is never consulted. |
+| D14 | Foreign versions | **in** | Keep them and return their refs in `foreign` by default. With `deleteForeign: true`, send only refs with a nonempty version id and an `edd-blob/1` key to the current `BlobStore`. Use `GcSupport.listedFamily` on the trailing `HASHED_KEY_BYTES` (`P/F/O`) under any source prefix. Report every skipped ref in `foreign`. Count successful deletes in `versions.deleted`, including absent versions. Never list a foreign prefix. | Report refs for the application to delete later. | If the application stops after deleting a row, the next call cannot recover its foreign ref. A key's shape cannot establish its source. A pointer can name another library family's live data (L11). An empty version would omit `VersionId` on S3 and add a delete marker. |
 | D15 | A store without `list` | **in** | Only the versions selected by D8 are deleted. Nothing else is found. | Refuse to purge an offloading stream on such a store. | Matches `Entity.purge` (`GcSupport.purgeVersions`). The versions rows name are all of a healthy stream's objects. |
-| D16 | Streams that don't offload | **in** | No `BlobStore` is needed and none is asked for. Rows holding a pointer anyway (a stream whose `external` was turned off) follow D8 through the store in context (`Effect.serviceOption`, as reads resolve them). With no store, the call fails before it deletes that row; with one, any store failure (`delete`, `list`) fails the call. Either way the failure is a `ValidationError` whose `cause` is the `BlobStoreError`. | Delete such rows and leave their objects; let the `BlobStoreError` through. | Leaving objects contradicts "gone by request". A `ValidationError` caused by the store's error is what a read of such a row already gives (`EventProjection.ts:579–585`), and it keeps a non-offloading stream's error channel as it is (`StreamWriteErrors<TOffloaded>` has no `BlobStoreError` there). |
+| D16 | Streams that don't offload | **in** | A stream that stopped offloading requires a `BlobStore` only to delete selected versions (D8). If no store is present, fail before deleting their rows. A piece that retains all its refs needs no store, but any pointer still prompts the final own-family cleanup when a store with `list` is available. A missing required store or a store failure is a `ValidationError` caused by the `BlobStoreError`. | Delete such rows and leave their objects; let the `BlobStoreError` through. | Leaving objects contradicts "gone by request". A `ValidationError` caused by the store's error is what a read of such a row already gives (`EventProjection.ts:579–585`), and it keeps a non-offloading stream's error channel as it is (`StreamWriteErrors<TOffloaded>` has no `BlobStoreError` there). |
 | D17 | Bounded and resumable | **changed from issue** | `maxRows`, the most rows a call deletes in pieces (middle events, sentinels, and the strays of a stream with no event). The fence, the closing transaction (at most three rows) and the store step don't count. No cursor: each call reads where the stream stands, and the fence is the state. A caller can also bound a call by time (`Effect.timeout`), since an interrupted call is safe (§1.4). | The issue's `maxEvents`; a cursor in the report. | Command sentinels are rows too, and each costs a write. A cursor would be a second record of the progress the table already holds. Since nothing a caller passes says where to start, it can't widen a purge or skip a row, and replaying a call is just another call. |
-| D18 | When `complete` is `true` | **in** | When this call reached the end (D9) and its final read found no row of the stream, or found only a stream begun at version 0 after the purge closed: then `recreated: true`, and that stream is left. Rows of any other kind at the final read (a sentinel or snapshot written meanwhile, an event past a gap) make it `false`. Young unnamed versions left for the sweep don't: `versions.retainedYoung` counts them. | `true` only when the store holds nothing of the stream either; `complete: false` for a re-created stream. | A caller looping on `complete` must not go on to purge a stream someone began after the purge closed, so a re-creation ends the purge and says so. A young unnamed version can be a racing upload of a writer creating the stream anew, which no purge may delete. `Entity.purge` leaves the same versions. |
+| D18 | When `complete` is `true` | **in** | When the call reaches the end (D9) and the final read finds no rows of the stream, or finds event 1 after closing or losing the fence. Event 1 means `recreated: true`, including when a stray token blocks a purge (L2, L4). Rows remaining without event 1 mean `complete: false`. Young unnamed versions left for the sweep count in `versions.retainedYoung` and allow completion. | `true` only when the store holds nothing of the stream either; `complete: false` for a re-created stream. | A caller looping on `complete` must not go on to purge a stream someone began after the purge closed, so a re-creation ends the purge and says so. A young unnamed version can be a racing upload of a writer creating the stream anew, which no purge may delete. `Entity.purge` leaves the same versions. |
 | D19 | The report | **in** | `{ complete, recreated, rows: { events, snapshots, commands }, versions: { listed, deleted, retainedYoung }, foreign }`, counted for this call as processed (§3.3). | A `SweepReport`; a field naming the call that committed the closing. | A `SweepReport`'s `marked` and `busy` mean nothing here, and it has no row counts. The names follow `SweepReport` where they mean the same. Which call closed shows in the requests, and nothing a caller does depends on it. |
 | D20 | Errors and requirements | **in** | Error channel: `DynamoClientError \| ValidationError \| VersionConflict \| TransactionCancelled \| StreamWriteErrors<TOffloaded>`. An offloading stream with no store dies `[EDD-9115]` at first use (and `EventStore.bind` at bind), as every stream operation does through `checked`. Escaped text is checked before anything is read (D31). One `Capacity.operation` entry point, `EventStream.purge`, with a case in `ConsumedCapacity.coverage.test.ts`. | `Entity.purge`'s typed `BlobStoreError` (`NotProvided`). A new tagged error. | A stream's operations share one store check, and purge is one of them. Every outcome is an existing error: a moved head is the `VersionConflict` a stream already raises, a refusal is a `ValidationError` with a code, and a transaction still cancelled by throttling after the backoff, or cancelled for another non-race reason the diagnosis doesn't name, is the `TransactionCancelled` `append` and `transactWrite` report. |
 | D21 | New diagnostic codes | **in** | `[EDD-9196]`, invalid options, a `ValidationError`, allocated in `DESIGN.md`. No other. | A code for a row of another stream id (`[EDD-9197]`, dropped with D11 before it left this branch); defects. | Options are the caller's input, and a caller's value is never a defect. Every other refusal is an existing error. |
@@ -130,7 +133,7 @@ the seal this design borrows is `docs/designs/stream-seal.md`.
 | D24 | Appends and reads unchanged, pinned | **in** | A test records every request `append`, `appendOp` (inside another append's `additionalItems`), `commandHandler` (each head proof, sealing, idempotent, inline snapshot), `writeSnapshot` and the reads send, against a fixture generated once from the published 1.52.0 and never regenerated, with random values (write tokens, `ClientRequestToken`) masked and a fixed clock. | Review only. | §1.5 is the promise that lets this design fence with no change to append. Only a pinned fixture keeps it. |
 | D25 | Not on `DynamoClient.make` or `BlobGc` | **out** | Streams are bound through `EventStore.bind`, and `BlobGc` doesn't delete rows. | | Nothing asked for, nothing gained. |
 | D26 | The fence is the point of no return | **in** | From the fence's commit the stream is retired: sealed for good, losing its middle a piece at a time, each piece's objects before its rows. A failed or abandoned purge is recovered only by finishing it; nothing restores the stream. The guide says so, and says to quiesce writers and consumers first. | Keep each row's references durably until its guarded delete commits, so a failed purge leaves every remaining row readable. | After the first piece the stream's middle is gone whatever the order, so a failed purge never leaves a stream worth keeping readable. Durable references would be a second record of progress the table already holds, for rows the caller asked to destroy. |
-| D27 | Objects only after the fence is seen again | **in** | After reading a piece's pointers, read the oldest event again (a consistent `GetItem`). Require the same mark and token before deleting any named version, foreign ones included. The closing reads the head and snapshot first, the oldest event last, and checks the same token on all of them. With no event, require event 1 absent. | Require exclusive purges and no reuse until every call returns. | Even a piece read after id reuse cannot pass the check with the old token. Once the check passes, a later re-creation writes fresh object versions. The deletes name only the exact versions read. |
+| D27 | Objects only after the fence is seen again | **in** | Only if a piece has versions to delete, re-read the oldest event (a consistent `GetItem`) after reading the pointers and require the same mark and token. The transaction checks the fence even for a piece with no object deletes. The closing reads the head and snapshot first, the oldest event last, and checks the same token on all of them. With no event, require event 1 absent. | Require exclusive purges and no reuse until every call returns. | Even a piece read after id reuse cannot pass the check with the old token. Once the check passes, a later re-creation writes fresh object versions. The deletes name only the exact versions read. |
 | D28 | Strays of a stream with no event, and re-creation | **in** | A transaction deleting strays also checks event 1 is absent. A stream begun meanwhile cancels it. A call that holds a token and finds the oldest event without it also stops. In either case leave the new stream intact and report `recreated: true` when the final read sees event 1. | Delete strays unconditionally or compare the replacement's head with `expectedVersion`. | The new stream keeps its snapshot and idempotency even if it used the same command ids. Once a call knows its fence, a new stream's version is irrelevant to that purge. |
 | D29 | Write diagnosis and table keys | **in** | Every purge write (fence, pieces, closing, strays) goes through `diagnoseFailure` with the request sent (`SentWrite`), the stream's key attributes and targets naming each item: once before the race mapping with `only: ["RepeatedItem"]`, once after it. The fence's `Update`s set only `__edd_sealed__` and `__edd_pt__`, and the purge joins `NoTableKeyWrites.test.ts`. No limit is pre-checked. | Map cancellations by reason only. | CLAUDE.md (#144): DynamoDB's rejections are diagnosed, never pre-checked, and every new write builder joins the table-key test. The purge's requests never repeat a key (the closing sends one `Delete` when `L = H`), but the rule doesn't depend on that. |
 | D30 | `commandHandler` refuses a sealed load before folding | **in** | In `loadUnchecked` (`EventStore.ts:8492–8587`), a load whose events or `readLatest` show a seal skips the `evolve` fold and goes to `refuseSealed`. The requests are the same. | Unchanged (it folds every loaded event, then refuses), a named limit. | Mid-purge a load returns the oldest event, the head and what is left between, so a reducer that needs every event can throw before the seal is reported, turning the promised `StreamSealed` into a defect. A sealed stream's fold is discarded anyway. `failIfCommitted` is untouched, and `checkStateUse`'s after-load check (`EventStore.ts:8897`, before `refuseSealed`) still runs, though on a sealed load there is no fold for it to catch changing a shared `initialState`. A `loadState` record without a `sealedVersion` still reaches `decide`; its append is then refused by the fence under the default proof, and not at all under the non-cooperative ones (L1). |
@@ -182,8 +185,9 @@ interface PurgeOptions {
   /** Start purging only while the head is this version (`VersionConflict` otherwise, nothing written). Not compared once a purge is in progress, nor on a stream with no event (an id never written, or a purge already closed: `complete: true`), nor after the call's first write (a table write committed or a store `delete` sent). */
   readonly expectedVersion?: number | undefined
   /**
-   * Also delete the exact foreign versions named by these rows. Default false.
-   * On a copy or restore with a live source, this deletes the source's live data.
+   * Also delete exact foreign versions with a library key and a nonempty
+   * version id. Default false. This gives delete authority over other library
+   * families in the same store, including a live source's data.
    * Use the same setting on every call, including retries.
    */
   readonly deleteForeign?: boolean | undefined
@@ -200,13 +204,13 @@ safe integer and `deleteForeign` a boolean. Invalid options fail with `Validatio
 interface PurgeReport {
   /** The purge is finished (§4.7, D18). Call again while false. */
   readonly complete: boolean
-  /** The final read found event 1 after closing. Stop purging this id. */
+  /** The final read found event 1 after closing or losing the fence. Stop purging this id. */
   readonly recreated: boolean
   /** Rows this call's committed transactions deleted. */
   readonly rows: { readonly events: number; readonly snapshots: number; readonly commands: number }
   /** Own versions listed, all successful deletes (including opted-in foreign refs), and young unnamed versions left. */
   readonly versions: { readonly listed: number; readonly deleted: number; readonly retainedYoung: number }
-  /** Foreign refs left by this call's row deletes. Empty with `deleteForeign: true`. */
+  /** Foreign refs kept, including empty versions and non-library keys even when opted in. */
   readonly foreign: ReadonlyArray<BlobRef>
 }
 ~~~
@@ -216,7 +220,10 @@ deletes it commits, and a version when this call's `delete` of it succeeds. A de
 row or ref succeeds without saying whether it was there (`BlobStoreContract.ts:187–188`), so two
 calls racing over the same rows can both count them, and a call resumed after an interruption
 counts again what the interrupted one deleted. `versions.deleted` includes foreign versions
-when opted in, even ones already gone. `foreign` lists only refs kept at the default.
+when opted in, even ones already gone. `foreign` lists the refs the call retained from
+committed row deletes. With `deleteForeign: true`, it still reports every foreign ref
+with an empty version or a key outside the library scheme. These skips add nothing to
+`versions.deleted`.
 `listed` and `retainedYoung` come from listing the stream's own family
 (`GcSupport.purgeVersions` returns them beside what it deleted).
 
@@ -229,7 +236,7 @@ Exported as `EventStore.PurgeOptions` and `EventStore.PurgeReport`.
 | `ValidationError` `[EDD-9196]` | An invalid bound or a non-boolean `deleteForeign`. Nothing read. |
 | `ValidationError` `[EDD-9146]` | An unbound stream that offloads, on a schema without `escapeKeys: true` (D31). Nothing read. |
 | `VersionConflict { expectedVersion, actualVersion }` | `expectedVersion` given, the stream has a head at another version, no purge in progress and no write by this call (D5). |
-| `ValidationError`, `cause`: `BlobStoreError` | A row holding a pointer on a stream that doesn't offload: no store in context, or the store failed (D16). That row's piece isn't deleted. |
+| `ValidationError`, `cause`: `BlobStoreError` | On a stream that stopped offloading, a missing store for a selected delete or a failed delete leaves the piece's rows in place. A failed final listing can follow committed row deletes (D16). |
 | `BlobStoreError` | The store's `delete` or `list` failed, on an offloading stream. That piece's rows aren't deleted, though some of its versions may be (L5). |
 | `ValidationError` (diagnosed) | DynamoDB rejected a purge write for a reason the diagnosis names, such as an event too close to the item size limit to take the token and marker (L15). Not retried. |
 | `TransactionCancelled` | Throttling after five retries, or another non-race cancellation the diagnosis doesn't name. |
@@ -346,12 +353,12 @@ through pages its filter leaves empty.
      `commandSkPrefix = DynamoSchema.composeKey(schema, commandKeyLabel, [], keyOptions) + "#"`
      beside `composeCommandSk`. Both use the same `resolveKeyPrefix` under every casing and either
      escape setting. The command id follows the separator.
-   - when a row holds a pointer, read `L` with `GetItem`. A changed mark or a missing
-     or different token sends the call back to step 2 (D27). Otherwise delete the named
-     versions under D8, including young ones and, with `deleteForeign: true`, the exact
-     foreign versions. Wait for success before sending the transaction. Count successful
-     deletes even if the transaction loses a race. Report retained foreign refs only if
-     the transaction commits.
+   - select the refs to delete under D8 and D14. Only when that set is nonempty,
+     read `L` with `GetItem`. A changed mark or a missing or different token sends the
+     call back to step 2 (D27). Otherwise resolve the store and delete the selected
+     versions, even young ones. Wait for success before sending the transaction.
+     Count successful deletes even if the transaction loses a race. Report retained
+     foreign refs only if the transaction commits.
    - one `TransactWriteItems`: a `Delete` per row, and `ConditionCheck` on `L`,
      `#sealed = :mark AND #pt = :token` with the mark the call saw (`false`, or a real
      seal's `true` kept by `if_not_exists`).
@@ -364,15 +371,19 @@ through pages its filter leaves empty.
    fence and drain again. Then delete the versions of `L`, `H` and the snapshot under D8, followed
    by one `TransactWriteItems`. Each `Delete` requires `#pt = :token` as well as its mark
    (`L` as read, `H` true, one delete when `L = H`). The snapshot also checks `#asOfVersion`
-   and `#timestamp` as read. A `ConditionCheck` requires `H + 1` absent.
-8. **No event** (at the start, or after the closing): the command sentinels and the snapshot
-   left, read like a piece. When one names a version, a `GetItem` of event 1 comes first and
-   its presence stops the deletes (D27). Apply D8, then send one `TransactWriteItems` of
+   and `#timestamp` as read. If the last read found no snapshot, put a `ConditionCheck`
+   with `attribute_not_exists(#pk)` on its key. A snapshot that appears meanwhile,
+   even one another purge has already marked with this token, cancels the closing.
+   Re-read and fence it if needed, then delete it with the ends. A separate
+   `ConditionCheck` requires `H + 1` absent.
+8. **No event** (at the start, or after the closing). Read any remaining command sentinels
+   and snapshot like a piece. Before deleting any versions, check for event 1 with
+   `GetItem`. Its presence stops the deletes (D27). Apply D8, then send one `TransactWriteItems` of
    up to 99 `Delete`s (the snapshot's guarded as read) and `ConditionCheck` event 1
    `attribute_not_exists(#pk)`. Event 1 present, read or by a cancellation: step 9 with
    `recreated: true` (D28).
 9. **Store step** (§4.5) when a store is in context and the stream offloads or any row held a
-   pointer.
+   pointer, including a retained foreign one. Retaining refs alone requires no store.
 10. **Final read:** one `Query` of the stream's rows (its three types), deciding `complete` and
     `recreated` (D18, §4.7).
 11. **Report.**
@@ -437,8 +448,9 @@ Use the same policy on every parallel call and retry (L11).
   or another purge's token. Neither passes a piece, closing, fence extension or D27 check.
   On a lost race the call reads again. It never adopts a second token or compares the
   replacement's version to its own `expectedVersion`.
-- **After closing**, the final read treats event 1 as a stream begun at version 0
-  (`complete: true, recreated: true`, left intact). Without event 1, any rows remaining
+- **After closing or losing the fence**, the final read treats event 1 as a stream begun at version 0
+  (`complete: true, recreated: true`, left intact). A token on a stray snapshot or a head
+  above a gap can also trigger this outcome (L2, L4). Without event 1, any rows remaining
   are strays (`complete: false`) for the next call.
 - **Before seeing or committing a fence**, a call targets the stream it finds, as does
   a new call (L12, L17). `expectedVersion` checks a live head until the first write (D5).
@@ -543,8 +555,9 @@ Effect runs it (`unrun-effects-guard`).
    before the closing lands `H + 1`; the closing is cancelled, the call marks `H + 1`, deletes the
    old head as a piece and finishes. One appending past a closed purge leaves an event the final
    read finds: `complete: false`, and the next call purges it.
-7. **`writeSnapshot` during the purge** replaces the snapshot: re-fenced, its new version
-   deleted, the purge completes.
+7. **`writeSnapshot` during the purge** replaces the snapshot or creates the first one
+   after the last read. Check that a closing with no snapshot tests its key for absence.
+   The late snapshot joins the fence and the retried closing deletes it with the ends.
 8. **`expectedVersion`:** equal → purged; different → `VersionConflict { actualVersion }` with
    no write request; a stream with no event passes; a purge in progress is continued whatever its
    head (a straggler above the fence doesn't refuse the next call); a stream re-created after a
@@ -620,15 +633,20 @@ Shaped like `test/Entity.purge.offload.test.ts`:
 6. **A store without `list`** deletes only the named versions, leaves an old stray and sends
    no unfiltered query for partition references.
 7. **A restored table.** Delete own versions and report and keep foreign refs by default.
-   With `deleteForeign: true`, delete exactly the foreign versions the rows name and count
+   With `deleteForeign: true`, delete exactly the eligible foreign versions the rows name and count
    one already gone. Verify that a different version of the same key survives, that only the
    own prefix is listed and that named deletes also work without `list`. A store failure
    on a foreign-only piece leaves its row for retry. An opted-in call stalled across id
    reuse must leave the foreign versions of a newly fenced copy intact. Interrupt a
    purge of a copied snapshot with no events after deleting its version, then resume.
-8. **A stream that stopped offloading** (definition without `external`, rows with pointers):
+   In a mixed batch, retain and report a foreign pointer with an empty version, a key
+   missing its object hash or a filename after the hashes. Check the exact refs sent,
+   deletion counts and that the target remains current on MinIO.
+8. **A stream that stopped offloading** (definition without `external`, rows with own pointers):
    with a store in context the versions go; without one, a `ValidationError` whose `cause` is the
    `BlobStoreError`, the row left; a store `delete` failing, the same `ValidationError`.
+   With only retained foreign pointers, no extra event read and no store required.
+   With a store supplied, still list the own family at the end.
 9. **No store, offloading stream:** `[EDD-9115]` defect at first use; `EventStore.bind`
    refuses at bind.
 10. **Unescaped text, offloading stream:** unbound, a `ValidationError` `[EDD-9146]` with no
@@ -644,6 +662,12 @@ Shaped like `test/Entity.purge.offload.test.ts`:
     `recreated: true`.
 13. **GC:** the reaper ignores the fence updates. A partition sweep keeps all versions
     named by the fenced rows, even past the in-flight age.
+14. **Concurrent snapshot fence.** Stall a closing that read no snapshot. Have a second
+    purge stamp a new offloaded snapshot and stop. The first call retries the closing,
+    deletes the snapshot's version and removes all fenced rows together. The id can
+    be reused and purged again.
+15. **A key-per-write store** (memory only). Delete both named and older listed own
+    objects with empty versions.
 
 ### 6.3 Pinned requests: `test/EventStore.purge-quiet-requests.test.ts`
 
@@ -661,7 +685,7 @@ comparison alike.
 
 On DynamoDB Local (and MinIO for offload): tests 6.1.1, 6.1.3, 6.1.4, 6.1.6 to 6.1.9,
 6.1.11 (interrupted at three points), 6.1.12 (the second closing cancelled) to 6.1.15, one case
-of 6.1.20, the races and reads of 6.1.21, and 6.2.1 to 6.2.8 and 6.2.11 to 6.2.13, each under
+of 6.1.20, the races and reads of 6.1.21, and 6.2.1 to 6.2.8 and 6.2.11 to 6.2.14, each under
 `escapeKeys: true`, and 6.1.1 also under `escapeKeys` off. The racing tests run real concurrent
 fibers through the gated client and assert only the documented outcomes: no event lands past the
 fence from a cooperative writer, and no version a row outside the fence names is deleted.
@@ -676,8 +700,9 @@ fence from a cooperative writer, and no version a row outside the fence names is
   - Pieces of `min(99, what maxRows leaves)` rows and backoff inside the call on throttling.
     Use `maxRows` over several calls for a long stream on a busy partition.
   - `expectedVersion` as in §3.2, including no event, a purge in progress and the first write.
-  - The risk of deleting a live source's data with `deleteForeign`, exact version ids, the
-    default and opt-in reports, and the need to use the same setting on every call.
+  - The authority `deleteForeign` grants over other library families, the key and version
+    requirements, skipped refs in `report.foreign` and the same setting on every call.
+    Scope `s3:DeleteObjectVersion` to the prefixes the purge may clear.
   - Shared stream ids and casing (L8), Global Tables (L18), and purge in the "GC per region"
     bullet under "Global Tables and replication".
   - The table permissions `dynamodb:Query`, `dynamodb:GetItem`, `dynamodb:UpdateItem` (fence),
@@ -751,12 +776,21 @@ fence from a cooperative writer, and no version a row outside the fence names is
   `H + 1` sees it), which is the residual `writeSnapshot`'s own JSDoc describes for a seal. One
   delayed past the purge's end recreates a snapshot row, with its object, for a stream with no
   events, and `readLatest` answers from it. Stop snapshot jobs and let an after-append snapshot
-  settle before purging; a later call removes it.
+  settle before purging. A later call removes the stray while event 1 is absent.
+  The closing checks an empty snapshot key (§4.4), so a concurrent purge cannot leave
+  a token on a newly arrived snapshot by closing around it. If an old token is already
+  present on a stray snapshot when the id is reused, the mismatch can block subsequent
+  purges just like a fenced head above a gap (L4).
 - **L3. Zero-event appends and sentinels** landing after the sentinel pieces are found by the
   final read (`complete: false`); with a re-created stream they stay with it.
 - **L4. A stream with a gap** (made only by a non-cooperative writer) is fenced at its ends; an
   event below the gap is open until deleted, and with event 1 gone an append at version 0 isn't
-  stopped (its stream is then reported as `recreated`).
+  stopped (its stream is then reported as `recreated`). If the old fenced head survives
+  above the gap, even a fresh call can see its token before reading the new event 1.
+  A mismatch with the oldest event is indistinguishable from reads across a close and
+  reuse. The call stops with `complete: true, recreated: true` and leaves the rows alone.
+  Later calls can do the same until the stray head or snapshot (L2) is removed or
+  replaced. Inspect the rows before reusing an id with a gap.
 - **L5. Retired rows naming deleted versions.** Between a piece's store deletes and its
   transaction, after a store `delete` that removed some versions and failed, after a cancelled
   closing, and for as long as a failed purge isn't finished, rows of the fenced stream name
@@ -804,8 +838,19 @@ fence from a cooperative writer, and no version a row outside the fence names is
 - **L11. Foreign versions.** By default a call keeps and reports the foreign versions
   named by rows it deletes. Turning on `deleteForeign` later cannot recover those pointers.
   Use the same option on every call, including retries and concurrent purges. Only opt in
-  if no source or other copy still needs the exact versions. The option can destroy live
-  data in another table. It never discovers unreferenced foreign versions.
+  if no source or other copy still needs the exact versions. The option gives pointers
+  delete authority over **other library families in the same store**. The key check
+  recognizes the three trailing hashes under any prefix. It cannot establish who wrote
+  the object. Scope `s3:DeleteObjectVersion` to the prefixes the role may clear.
+  Purge never discovers unreferenced foreign versions.
+
+  A foreign ref with an empty version or a key outside the scheme always stays in
+  `foreign`, even when opted in. On S3 an empty version omits `VersionId`, which
+  can hide the current object behind a delete marker. The S3 store refuses uploads
+  with a missing, empty or `"null"` version id, including writes to unversioned and
+  suspended buckets. A key-per-write store legitimately pins an immutable key with
+  `version: ""` (`blob-offload.md` §12.4). Purge still deletes those **own** objects,
+  both from pointers and from its own family listing.
 - **L12. A call purges the live stream it finds.** A stream re-created between two calls looks
   like any live stream: without `expectedVersion` the next call purges it, and with it,
   only one re-created at the same head. A non-cooperative writer's event past a closed purge
@@ -865,7 +910,12 @@ fence from an ordinary seal and protects an id reused after a call has seen that
 
 **Issue amended 2026-12-20: foreign option and per-piece order for every named version.**
 D8 and D14 apply to the closing as well as every piece. The default preserves foreign
-versions. Explicit opt-in frees them before the rows that name them.
+versions. Explicit opt-in frees eligible versions before the rows that name them.
+
+**Round 3.** The owner approved fixing T1, T2, T-R1 and T-R2 (§13). D14 restricts
+foreign deletion to pinned library versions. D6 guards an absent snapshot at closing.
+D16 and D27 require store work and the extra guard read only for selected deletes
+within a piece.
 
 ## 11. Open questions
 
@@ -970,4 +1020,13 @@ unlikely in practice, the case became a named limit instead.
 | IR-C3. A conflict can precede `recreated` | Superseded by D32 | A call that has seen the token recognizes a replacement before comparing live versions (D28). |
 | IR-C4. Missing store checked before escaped keys | Rejected | Matches unbound `append`. Sections 3.1 and 3.4 give the order. |
 | IR-C5. Unconsumed changeset | Rejected for this step | Release sequencing is decided at PR time. |
-| Issue amendment, 2026-12-20. Foreign versions and interruption within a piece | Accepted | D8 and D14 cover every named own version and opt-in foreign version before the row transaction. Sections 3 and 6 cover counts, retries, copies and interruptions. |
+| Issue amendment, 2026-12-20. Foreign versions and interruption within a piece | Accepted | D8 and D14 cover every named own version and eligible opt-in foreign version before the row transaction. Sections 3 and 6 cover counts, retries, copies and interruptions. |
+
+### Round 3
+
+| Finding | Verdict | What changed |
+|---|---|---|
+| T1. Empty foreign versions can hide a current object | Fixed | D14 retains and reports these refs. L11 explains why own immutable keys still work. The MinIO test checks that the current version stays current. |
+| T2. A pointer can target a key outside the library scheme | Fixed | D14 reuses the GC key parser for the trailing `edd-blob/1` hashes. Other keys stay in `foreign`. L11 describes delete authority across families and IAM scoping. |
+| T-R1. A closing can leave a snapshot with an old token | Fixed at closing | D6 and §4.4 check the snapshot key for absence. A late snapshot joins the retried closing, even if another call fenced it. L2 and L4 cover pre-existing stray tokens and gaps. D32 still protects a replacement from a purge that saw the old fence. |
+| T-R2. A piece retaining all refs reads the fence and requires a store | Fixed | D16 and D27 select refs before the extra read and store lookup. Retained refs are reported on commit. A supplied store can still list the own family (§4.5). |

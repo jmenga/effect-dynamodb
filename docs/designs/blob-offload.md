@@ -1353,7 +1353,7 @@ reused, under two conditions that make it safe:
 | `versioned: { retain: true }` | snapshots copy pointers (no upload); a snapshot holds the version it captured |
 | `softDelete` | the tombstone copies pointers; `restore` writes them back; nothing uploads |
 | `Entity.purge` | after its DynamoDB deletes all succeed, re-reads the family and deletes the unreferenced own versions the purged rows named or that are provably not in flight; younger unnamed ones are left for the sweep (§11.6) |
-| `stream.purge` | checks the fence, then deletes the exact versions each piece names before its rows, including young versions and, with `deleteForeign: true`, foreign versions. With `list`, also checks its own family for unreferenced versions past the in-flight age (§11.6) |
+| `stream.purge` | checks the fence before deleting selected versions ahead of their rows, including young versions and, with `deleteForeign: true`, pinned foreign versions with library keys (§11.6). With `list`, also checks its own family for unreferenced versions past the in-flight age |
 | `timeSeries` | one object per append, shared by current and event item (§6.8) |
 | `put` over an existing item | re-routes every offloaded field under the current config and uploads all of them. The docs point "change one field" at `update().set()` |
 
@@ -1901,8 +1901,8 @@ The reaper, sweeps and entity purge act only on **own** versions. A version is o
 member when its key's `P` and `F` (§4.5) are the ones the member computes from **its own
 physical table name** and the row's partition and family. Other pointers are **foreign**.
 Stream purge also keeps foreign versions by default. Only `stream.purge` with
-`deleteForeign: true` can delete a pinned foreign version (§11.6). It never lists a
-foreign prefix. The rule needs the row to be the member's
+`deleteForeign: true` can delete a foreign ref with a library key and a nonempty
+version id (§11.6). It never lists a foreign prefix. The rule needs the row to be the member's
 table's: a copied row read as the source table's member would make the copy's pointers look
 own. Sweeps and purge read their own table; the reaper reads a stream record only as the
 members on the table the record came from (§11.3). A changed `offload.prefix` or store
@@ -2157,17 +2157,22 @@ A partial entity purge (a DynamoDB delete failed) leaves the store untouched. Pu
 before the purge reads `NotFound` for the purged versions (§11.8).
 
 **EventStore streams.** [`stream.purge`](stream-purge.md) retires one stream id using
-the existing seal marker and a random purge token. After reading a piece's pointers it
-checks the oldest event's mark and token again. For each piece and the closing, it deletes
-every named own version, even a young one, before sending the row transaction. If interrupted
-it reads the pointers again without loading the objects. A version already gone counts as
+the existing seal marker and a random purge token. Only a piece with versions to delete
+needs the extra read of the oldest event's mark and token and a store for those deletes.
+The closing reads the oldest event last and deletes both ends and the snapshot together,
+checking a missing snapshot's key for absence. Each piece and the closing delete every
+named own version, even a young one, before sending the row transaction. On resumption
+purge reads the pointers again without loading the objects. A version already gone counts as
 deleted. A partial stream purge can leave unreadable rows. Resume until `complete`.
 
 By default `foreign` reports the foreign refs of deleted rows and leaves their versions
-intact. With `deleteForeign: true` the same store call also deletes the exact foreign keys
-and version ids those rows name. These deletes count in `versions.deleted`. Use the same
-option on every call. **On a copy or restore with a live source, this deletes the source's
-live data.**
+intact. With `deleteForeign: true` the same store call also deletes the exact foreign
+versions whose keys end in the library's `P/F/O` hashes (§4.5) and whose version ids
+are nonempty. Only successful deletes count in `versions.deleted`. Skipped refs stay
+in `foreign`. An empty version would omit `VersionId` on S3 and add a delete marker.
+Own immutable keys on key-per-write stores still work (§12.4). Use the same option
+on every call. **This gives pointers delete authority over other library families
+in the same store, including a live source's data.**
 
 With `list`, the finishing call takes the time before one consistent, paged reference read
 of the whole partition. There is no live row to bracket. It lists only its own family,
@@ -2191,8 +2196,8 @@ skips the reference read and frees only named versions.
 - **A copy protects its source's data by default.** A PITR or backup restore (a new table name), an
   import or a copied table references the source's versions as **foreign** (§11.2): its GC
   never deletes them, and its own writes upload under its own keys. The explicit stream
-  purge option `deleteForeign: true` removes that protection for the versions the purged
-  rows name (§11.6). The default protection holds only if the copy's table name differs from the source's or it
+  purge option `deleteForeign: true` removes that protection for eligible versions
+  (§11.6). The default protection holds only if the copy's table name differs from the source's or it
   uses another bucket: a restore into another region or account that keeps the name and points
   at the same bucket computes the same `P` and would treat the source's versions as its own.
   The guide says so. (Global Tables replicas share a name by design, each with its own bucket,
@@ -2785,6 +2790,10 @@ existence tests, nothing DynamoDB evaluates depends on their contents.
 | `s3:GetObjectVersionTagging`, `s3:PutObjectVersionTagging` | the sweep's unreferenced-since marks (§11.4) |
 | `s3:ListBucketVersions` | sweeps (per-item and store-wide), entity and stream purges on S3 (list only the member's own family) |
 | `kms:GenerateDataKey`, `kms:Decrypt` | SSE-KMS uploads (multipart needs both) and reads |
+
+With `deleteForeign: true`, a stream purge role needs `s3:DeleteObjectVersion` on the
+foreign prefixes it may clear. Scope the object ARNs to those prefixes where possible.
+The purge never needs to list those prefixes.
 
 The guide gives a policy scoped to `arn:aws:s3:::<bucket>/<prefix>*` for object actions, the
 bucket ARN with an `s3:prefix` condition for `s3:ListBucketVersions`, and the bucket ARN with no
@@ -4888,7 +4897,7 @@ its row names the alternative that was considered and rejected.
 | 38 | Inline freeing of superseded versions on writes | **Out**: only rollback of the op's own uploads, and purge; superseded versions are GC's *Rejected: freeing superseded versions inline on writes.* | design — **confirmed** 2026-11-01 |
 | 39 | Entity purge deletes every version | **In**, after DynamoDB succeeded: bracketed re-read, then deletes listed own versions that the purged rows named or that are too old to be in flight; younger unnamed ones are left for the sweep (§11.6) | issue; mechanics: design |
 | 40 | `NoncurrentVersionExpiration` never relied on | **In** (§11.7 table) | user |
-| 41 | Copies of a table (PITR / backup restore, import, copied rows) | **Protected by default**. GC is table-local. Only an explicit stream purge with `deleteForeign: true` deletes named foreign versions. The source's GC does not know its copies (§11.8) | design |
+| 41 | Copies of a table (PITR / backup restore, import, copied rows) | **Protected by default**. GC is table-local. Only an explicit stream purge with `deleteForeign: true` deletes eligible foreign versions (§11.6). The source's GC does not know its copies (§11.8) | design |
 | 42 | `BlobStoreError`, typed like `TPackedFields` | **In**: `TOffload` parameter; errors only where the mode reaches the store (§9.3); 12 reasons incl. `Expired` | user; precision: design |
 | 43 | Builder offload state | **In**: a trailing `O` state parameter on every builder and `Query<A, E, O>`, so `.offloaded()` re-types whatever the builder returns (§9.2) | design |
 | 44 | Multi-op write entry points | **Typed**: `Batch.write`, `Transaction.transactWrite`, `EventStream.append` / `commandHandler` become `const`-generic over their ops and add the ops' `BlobStoreError` (`any` ops contribute nothing) | design |

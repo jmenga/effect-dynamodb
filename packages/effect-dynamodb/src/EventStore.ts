@@ -702,13 +702,16 @@ export type PurgeOptions = {
    */
   readonly expectedVersion?: number | undefined
   /**
-   * Also delete foreign object versions named by the stream's rows. Defaults
-   * to false. Only the exact keys and version ids in the pointers are deleted
-   * through the current BlobStore. No foreign prefix is listed.
+   * Also delete pinned versions in other library families in the same
+   * `BlobStore`. Defaults to false. Only a library blob key (`edd-blob/1`)
+   * with a nonempty version id qualifies. Other foreign refs stay in
+   * {@link PurgeReport.foreign}. No foreign prefix is listed.
    *
-   * **On a copied or restored table with a live source, this deletes the
-   * source's live data.** Use the same setting on every call,
-   * including retries. Once a row is gone, its pointer is gone too.
+   * **This grants delete authority over other families, including a live
+   * source table's data.** Purge trusts the pointers in the rows. Limit the
+   * role's `s3:DeleteObjectVersion` grant to the intended prefixes. Use the
+   * same setting on every call, including retries. Deleted rows take their
+   * pointers with them.
    */
   readonly deleteForeign?: boolean | undefined
 }
@@ -717,7 +720,7 @@ export type PurgeOptions = {
 export type PurgeReport = {
   /** Call again while false. Young unnamed versions do not prevent completion. */
   readonly complete: boolean
-  /** The final read found event 1 after closing. Stop purging this id. */
+  /** The final read found event 1 after closing or losing the fence. Stop purging this id. */
   readonly recreated: boolean
   /** Rows deleted by this call's committed transactions. */
   readonly rows: { readonly events: number; readonly snapshots: number; readonly commands: number }
@@ -729,7 +732,10 @@ export type PurgeReport = {
     /** Young unnamed uploads left for a sweep. */
     readonly retainedYoung: number
   }
-  /** Foreign versions this call left in the store. Empty with `deleteForeign: true`. */
+  /**
+   * Foreign refs retained from rows this call deleted. Even with
+   * `deleteForeign: true`, this includes empty versions and non-library keys.
+   */
   readonly foreign: ReadonlyArray<BlobRef>
 }
 
@@ -2680,13 +2686,20 @@ export interface EventStream<
   /**
    * Delete one stream's events, snapshot, command sentinels and its own offloaded
    * versions. Stop writers and drain change-feed consumers first. Once fenced,
-   * the stream is retired. Each piece and the closing delete the named versions
-   * before the rows, regardless of age. Foreign versions are kept by default.
-   * On a restored table, `deleteForeign: true` can delete the source's live data.
+   * the stream is retired. Each piece deletes the selected versions before its
+   * rows, regardless of age. Closing deletes both ends and the snapshot together,
+   * checking that a missing snapshot is still absent. A piece retaining all its
+   * pointers needs no store delete or extra fence read.
+   *
+   * Foreign versions are kept by default. {@link PurgeOptions.deleteForeign}
+   * can delete pinned versions in other library families in the same store,
+   * including a live source's data. Check {@link PurgeReport.foreign} even
+   * when opting in.
    * After a failure or while `complete` is false, call again with the same
    * `deleteForeign` setting. Once a call sees or commits a fence, it leaves a
    * re-created stream alone. A fresh call, or one still without a fence,
-   * targets the stream it finds.
+   * targets the stream it finds. A stray snapshot or a head above a gap that
+   * still carries an old token can block purges of a reused id (`recreated`).
    * See the offloaded storage guide's "Purging a stream".
    */
   purge(
