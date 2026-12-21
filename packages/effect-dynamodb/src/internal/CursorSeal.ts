@@ -272,7 +272,9 @@ const checkCompression = Effect.tryPromise({
     const check = "cursor compression self-test"
     const compressed = await transform("deflate", encoder.encode(check), Infinity)
     const opened = compressed && (await transform("inflate", compressed, maxInflated))
-    return opened !== undefined && decoder.decode(opened) === check
+    // A seal that doesn't shrink cancels the reader as soon as it exceeds the limit.
+    const stopped = await transform("deflate", encoder.encode(check), 0)
+    return opened !== undefined && decoder.decode(opened) === check && stopped === undefined
   },
   catch: () => configurationError("The start-up deflate and inflate failed."),
 }).pipe(Effect.orDie)

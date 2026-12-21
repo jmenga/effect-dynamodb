@@ -197,12 +197,14 @@ start-up (`EDD-9197`). A Web Crypto rejection after that, which those checks mak
 fault rather than a configuration one, is the run-time defect of §9.3. Without the layer nothing
 needs `crypto.subtle`.
 
-**Compression is off by default.** With `compress: true`, the layer also deflates and inflates a
-fixed text once, even in open-only mode. A missing stream, a failure or a changed result is
-`EDD-9197` at start-up. Readers with compression off need no streams until they open a compressed
-cursor. At that point a runtime that can't inflate dies with `EDD-9197` (§9.3). These are Web
-standards, independent of the packed-storage compressors. The main entry imports no platform codec.
-Before enabling compression, check the length side channel in named limit 20.
+**Compression is off by default.** With `compress: true`, the layer deflates and inflates a fixed
+text at start-up, even in open-only mode. A second deflate must stop as soon as output exceeds a
+zero-byte limit. This exercises `reader.cancel()`, the path a seal takes when compression doesn't
+shrink the cursor. A missing stream, a failure or a changed result is `EDD-9197` at start-up.
+Readers with compression off need no streams until they open a compressed cursor. At that point
+a runtime that can't inflate dies with `EDD-9197` (§9.3). These are Web standards, independent of
+the packed-storage compressors. The main entry imports no platform codec. Before enabling
+compression, check the length side channel in named limit 20.
 
 ## 6. Envelope and size
 
@@ -410,6 +412,8 @@ another length); `seal` naming an id not in `keys`; `acceptUnsealed: false` with
 client that would refuse its own cursors); `importKey` failing; the test seal and open of a fixed
 text with each key (§5) failing or not giving the text back. A non-boolean `compress` also fails.
 When `compress: true`, the start-up deflate and inflate must return the fixed text unchanged.
+A second deflate must cancel the reader when output exceeds the limit, just as a seal does
+when compression saves no space. A rejected cancellation fails the build without retaining its cause.
 As with `EDD-9182` for `ShardLayouts`, this catches a bad deployment at start-up.
 
 ### 9.3 Web Crypto or compression failing at run time (`EDD-9197`)

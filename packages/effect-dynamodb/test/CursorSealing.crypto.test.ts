@@ -255,6 +255,18 @@ describe("compression checks and runtime faults (#309 OD3)", () => {
     )
   }
 
+  it.effect("checks deflate cancellation at startup only with compress enabled", () =>
+    Effect.gen(function* () {
+      vi.spyOn(globalThis.ReadableStreamDefaultReader.prototype, "cancel").mockRejectedValue(
+        new Error("cancel unsupported"),
+      )
+      const error = yield* defect(read(compressing))
+      expect(error.message).toMatch(/EDD-9197.*deflate and inflate/)
+      expect(error.cause).toBeUndefined()
+      expect((yield* read(sealing)).sealsWith).toEqual(Option.some("first"))
+    }),
+  )
+
   it.effect("checks that the streams actually return the fixed text", () =>
     Effect.gen(function* () {
       vi.stubGlobal(
