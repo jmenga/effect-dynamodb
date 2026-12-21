@@ -104,10 +104,8 @@ type Scenario<A> = (
   setup: A,
 ) => Effect.Effect<void, unknown, DynamoClient | TableConfig | BlobStore>
 
-// A restore copies the rows, preserving their pointers. The copy appends
-// under its own table name. Both the middle (2, 3, 4) and closing (1, 5,
-// snapshot) now name two foreign versions and one young version of their own.
-const restore = (source: string, setup: Setup) =>
+// A restore copies the rows, preserving their pointers.
+const copyRows = (source: string, setup: Setup) =>
   Effect.gen(function* () {
     const original = yield* EventStore.bind(Files).pipe(
       Effect.provide(Main.layer({ name: source }), { local: true }),
@@ -120,9 +118,17 @@ const restore = (source: string, setup: Setup) =>
     const foreign = [...refsOfRows(sourceRows).values()]
     expect(foreign).toHaveLength(4)
     for (const row of sourceRows) yield* client.putItem({ TableName: setup.table, Item: row })
+    return { ...setup, original, foreign, sourcePrefix: family(source, setup.store.prefix) }
+  })
+
+// The copy appends under its own table name. Both the middle (2, 3, 4) and
+// closing (1, 5, snapshot) name two foreign versions and one young own version.
+const restore = (source: string, setup: Setup) =>
+  Effect.gen(function* () {
+    const copy = yield* copyRows(source, setup)
     yield* Files.append(id, [large(4), large(5)], 3)
     expect(yield* list(setup.store, setup.prefix)).toHaveLength(2)
-    return { ...setup, original, foreign, sourcePrefix: family(source, setup.store.prefix) }
+    return copy
   })
 
 export const offloadSuite = (
@@ -610,6 +616,48 @@ export const offloadSuite = (
       ),
   )
 
+  for (const withStore of [false, true]) {
+    it.effect(
+      `retaining only foreign refs skips the object check ${withStore ? "with" : "without"} a store`,
+      () =>
+        onTable((source) =>
+          run((setup) =>
+            Effect.gen(function* () {
+              const { table, store, prefix, foreign, original } = yield* copyRows(source, setup)
+              if (withStore) yield* stray(store, prefix)
+              const gets: Array<string> = []
+              const purge = withGate(Inline.purge(id), (op, input, send) => {
+                if (op === "getItem") gets.push(input.Key.sk.S)
+                return send
+              })
+              const report = yield* withStore
+                ? purge
+                : purge.pipe(
+                    Effect.updateContext((context: Context.Context<DynamoClient | TableConfig>) =>
+                      Context.omit(BlobStore)(context),
+                    ),
+                  )
+              expect(gets).toEqual([snap, snap, snap])
+              expect(report).toMatchObject({
+                ...empty,
+                rows: { events: 3, snapshots: 1, commands: 0 },
+                versions: {
+                  listed: withStore ? 1 : 0,
+                  deleted: 0,
+                  retainedYoung: withStore ? 1 : 0,
+                },
+              })
+              expect(report.foreign).toHaveLength(4)
+              expect(report.foreign).toEqual(expect.arrayContaining(foreign))
+              expect(yield* partition(table)).toEqual([])
+              expect(yield* original.read(id, consistent)).toHaveLength(3)
+              expect((yield* original.readSnapshot(id))._tag).toBe("Some")
+            }),
+          ),
+        ),
+    )
+  }
+
   it.effect("deleteForeign deletes only pinned versions, counting one already gone", () =>
     onCopy(({ table, store, prefix, sourcePrefix, foreign }) =>
       Effect.gen(function* () {
@@ -824,7 +872,7 @@ export const offloadSuite = (
     }
   }
 
-  it.effect("a stream that stopped offloading needs a store only upon meeting a pointer", () =>
+  it.effect("a stream that stopped offloading needs a store to delete its own versions", () =>
     run(({ store, table, prefix }) =>
       Effect.gen(function* () {
         yield* mixed

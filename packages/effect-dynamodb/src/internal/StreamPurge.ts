@@ -435,19 +435,12 @@ export const purgeStream = (
     let sawPointer = false
     let family: string | undefined
     const segment = () => (family ??= Gc.familySegment(s.table, { S: s.pk }, STREAM_FAMILY_SK))
-    const storeFor = (state: boolean, ref?: BlobRef) =>
-      Effect.gen(function* () {
-        const ctx = {
-          operation,
-          entityType: state ? s.member.snapshotType : s.member.eventType,
-          attribute: state ? "state" : "data",
-          committed: wrote(),
-        }
-        const store = yield* Effect.serviceOption(BlobStore)
-        if (Option.isNone(store))
-          return yield* blobError(ctx, "delete", "NotProvided", ref, undefined)
-        return { store: store.value, ctx }
-      })
+    const storeContext = (state: boolean) => ({
+      operation,
+      entityType: state ? s.member.snapshotType : s.member.eventType,
+      attribute: state ? "state" : "data",
+      committed: wrote(),
+    })
 
     // D27. The closing reads L last and checks all its rows together.
     const stillBound = (binding: Guard) =>
@@ -474,7 +467,7 @@ export const purgeStream = (
           const pointer = Gc.pointerOf(isState ? row.state : row.data)
           if (pointer === undefined) continue
           const leading = Gc.leadingPrefix(pointer.ref.key, segment(), Gc.FAMILY_REST)
-          // Attribute for the first ref passed to storeFor, preferring own.
+          // Attribute for the first ref sent to the store, preferring own.
           if (own.length === 0 && (leading !== undefined || copied.length === 0)) state = isState
           if (leading === undefined) copied.push(pointer.ref)
           else {
@@ -482,16 +475,19 @@ export const purgeStream = (
             families.add(leading + segment())
           }
         }
-        if (own.length + copied.length > 0) {
+        const refs = deleteForeign && copied.length > 0 ? own.concat(copied) : own
+        if (refs.length > 0) {
           if (binding.kind !== "closing" && !(yield* stillBound(binding))) return false
-          sawPointer = true
-          const { store, ctx } = yield* storeFor(state, own[0] ?? copied[0])
-          const refs = deleteForeign && copied.length > 0 ? own.concat(copied) : own
+          const ctx = storeContext(state)
+          const store = yield* Effect.serviceOption(BlobStore)
+          if (Option.isNone(store))
+            return yield* blobError(ctx, "delete", "NotProvided", refs[0], undefined)
           // BlobStore.delete is idempotent. A retry counts even a version
           // the interrupted call already removed. Never fetch it first.
-          yield* Gc.deleteRefs(store, ctx, refs)
+          yield* Gc.deleteRefs(store.value, ctx, refs)
           versions.deleted += refs.length
         }
+        if (own.length + copied.length > 0) sawPointer = true
         if (!(yield* transact(s, client, deletes(s, batch, binding), committed))) return false
         races[binding.kind] = 0
         for (const row of batch) {
@@ -534,12 +530,11 @@ export const purgeStream = (
 
     const finish = Effect.gen(function* () {
       if (offloads || sawPointer) {
-        const { store, ctx } = yield* storeFor(
-          s.member.event === undefined && s.member.snapshot !== undefined,
-        )
-        // Without list, the pieces already freed the named versions (D8, D15).
-        // Only a listing needs the partition's remaining references.
-        if (store.list !== undefined) {
+        // An inline definition may have seen only retained foreign pointers.
+        // Still clean up its own family if a listing is available.
+        const store = Option.getOrUndefined(yield* Effect.serviceOption(BlobStore))
+        if (store?.list !== undefined) {
+          const ctx = storeContext(s.member.event === undefined && s.member.snapshot !== undefined)
           // A concurrent upload may land during a long read. Judge its age
           // at the START of that read. Every type in the partition protects refs.
           const now = yield* Clock.currentTimeMillis
