@@ -65,7 +65,7 @@ import {
   keyToWire,
   toBase64Url,
   type WireValue,
-} from "./Cursor.js"
+} from "./CursorWire.js"
 import { digest } from "./Digest.js"
 import type { UnprovableRow } from "./ExpressionLimits.js"
 

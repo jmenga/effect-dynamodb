@@ -27,6 +27,7 @@ import { Effect, Function, Option, Pipeable, Result, Stream } from "effect"
 import { DynamoClient, type DynamoClientError, type DynamoClientService } from "./DynamoClient.js"
 import * as Capacity from "./internal/Capacity.js"
 import * as Cursor from "./internal/Cursor.js"
+import * as CursorSeal from "./internal/CursorSeal.js"
 import {
   compileExpr,
   type Expr,
@@ -1211,8 +1212,8 @@ export const ignoreOwnership = <A, E = never, O extends OffloadState = NoOffload
 
 /**
  * Set the starting cursor for pagination. The cursor is an opaque string
- * returned by {@link execute} that encodes where the query resumes. Pass an
- * empty string to start from the beginning.
+ * returned by {@link execute} that encodes where the query resumes. An empty
+ * string leaves the query as it is, including any earlier cursor.
  *
  * The cursor is read when a terminal runs, not here: a malformed one fails
  * the terminal with a `ValidationError` (`[EDD-9094]`,
@@ -2460,10 +2461,20 @@ const prepared = (
   state: QueryState,
   tableName: string,
 ): Effect.Effect<QueryState, DynamoClientError | ValidationError, DynamoClient> =>
-  state.deferredRead === undefined
-    ? preparedNow(state, tableName)
-    : // A provided shard table's partitions, from the context the terminal runs in (#287).
-      Effect.suspend(() => preparedNow(resolveDeferred(state), tableName))
+  Effect.gen(function* () {
+    // Open before even a prepare step can read (versions probes legacy history).
+    const cursorText =
+      state.cursorText === undefined
+        ? undefined
+        : yield* CursorSeal.open(
+            state.cursorText,
+            state.entityTypes.join(", ") || "unknown",
+            "query.startFrom",
+          )
+    const opened = cursorText === state.cursorText ? state : { ...state, cursorText }
+    // A provided shard table's partitions come from the context the terminal runs in (#287).
+    return yield* preparedNow(resolveDeferred(opened), tableName)
+  })
 
 const preparedNow = (
   state: QueryState,
@@ -3113,11 +3124,11 @@ const collectRanges = <A>(
 export const execute = <A, E = never, O extends OffloadState = NoOffloadState>(
   self: Query<A, E, O>,
 ): Effect.Effect<Page<A>, DynamoClientError | ValidationError | E, DynamoClient> =>
-  Capacity.delegate("Query.execute", operationOptions(self), executeCore(self)) as Effect.Effect<
-    Page<A>,
-    DynamoClientError | ValidationError | E,
-    DynamoClient
-  >
+  Capacity.delegate(
+    "Query.execute",
+    operationOptions(self),
+    Effect.flatMap(executeCore(self), (page) => CursorSeal.sealPage(page)),
+  ) as Effect.Effect<Page<A>, DynamoClientError | ValidationError | E, DynamoClient>
 
 const executeCore = <A, E = never, O extends OffloadState = NoOffloadState>(
   self: Query<A, E, O>,
@@ -3479,9 +3490,12 @@ const paginateInternal = <A, E = never, O extends OffloadState = NoOffloadState>
     const tableName = self._state.resolveTableName
       ? yield* self._state.resolveTableName
       : self._state.tableName
-    // Prepared when the stream runs, so a failure is the stream's.
+    // The bound context is here, but prepared runs later, in the consumer's
+    // fiber. Carry the setting (including disabled) across that boundary.
+    const sealing = yield* CursorSeal.Setting
     return Stream.unwrap(
       prepared(self._state, tableName).pipe(
+        Effect.provideService(CursorSeal.Setting, sealing),
         Effect.provideService(DynamoClient, client),
         Effect.map((state) => pageStream<A>(client, tableName, state)),
       ),

@@ -4,22 +4,58 @@
  */
 import { readFileSync } from "node:fs"
 import { describe, expect, it } from "@effect/vitest"
-import { Effect } from "effect"
+import { Effect, Layer, Redacted } from "effect"
+import { CursorSealing } from "../src/index.js"
+import * as CursorSeal from "../src/internal/CursorSeal.js"
 import { bind, capture, populate, recording } from "./helpers/CursorPages.js"
 
 const published = JSON.parse(
   readFileSync(new URL("./fixtures/cursors-1.52.0.json", import.meta.url), "utf8"),
-)
+) as Effect.Success<ReturnType<typeof capture>>
+const keys = { k1: Redacted.make(new Uint8Array(32).fill(1)) }
 
 describe("1.52.0 page cursors, requests and refusals", () => {
-  it.effect("with no setting", () => {
-    const { layer, table } = recording()
-    return Effect.gen(function* () {
-      const db = yield* bind
-      yield* populate(db)
-      table.take()
-      const actual = yield* capture(db, table.take)
-      expect(JSON.stringify(actual)).toBe(JSON.stringify(published))
-    }).pipe(Effect.provide(layer, { local: true }))
-  })
+  for (const [mode, setting] of [
+    ["no setting", Layer.empty],
+    ["disabled", CursorSealing.disabled],
+    ["open only", CursorSealing.layer({ keys })],
+  ] as const) {
+    it.effect(mode, () => {
+      const { layer, table } = recording()
+      return Effect.gen(function* () {
+        const db = yield* bind
+        yield* populate(db)
+        table.take()
+        const actual = yield* capture(db, table.take)
+        expect(JSON.stringify(actual)).toBe(JSON.stringify(published))
+      }).pipe(Effect.provide(Layer.merge(layer, setting), { local: true }))
+    })
+  }
+
+  for (const acceptUnsealed of [true, false]) {
+    it.effect(
+      `sealed (acceptUnsealed: ${acceptUnsealed}) opens to the same bytes and resumes with the same requests`,
+      () => {
+        const { layer, table } = recording()
+        const setting = CursorSealing.layer({ keys, seal: "k1", acceptUnsealed })
+        return Effect.gen(function* () {
+          const db = yield* bind
+          yield* populate(db)
+          table.take()
+          const actual = yield* capture(db, table.take)
+          expect(actual.cases).toHaveLength(published.cases.length)
+          for (const [i, page] of actual.cases.entries()) {
+            expect(page.cursor, page.name).toMatch(/^s1\.k1\.[A-Za-z0-9_-]+$/)
+            const cursor = yield* CursorSeal.open(page.cursor, "Device", "query.startFrom")
+            expect(JSON.stringify({ ...page, cursor }), page.name).toBe(
+              JSON.stringify(published.cases[i]),
+            )
+          }
+          if (acceptUnsealed) {
+            expect(JSON.stringify(actual.refusals)).toBe(JSON.stringify(published.refusals))
+          }
+        }).pipe(Effect.provide(Layer.merge(layer, setting), { local: true }))
+      },
+    )
+  }
 })

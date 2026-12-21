@@ -120,6 +120,7 @@ import * as BlobLedger from "./internal/BlobLedger.js"
 import type { BlobStoreService } from "./internal/BlobStoreContract.js"
 import type { WriteOpBlobErrors } from "./internal/BoundCrud.js"
 import * as Capacity from "./internal/Capacity.js"
+import * as CursorSeal from "./internal/CursorSeal.js"
 import { type EventProjection, ProjectionRoutes, type Route } from "./internal/EventProjection.js"
 import { type Expr, eq } from "./internal/Expr.js"
 import { asReadGuard, wholeRowGuard } from "./internal/ExpressionLimits.js"
@@ -5566,7 +5567,7 @@ export const makeStream = <
         { ...options, offloaded: "lazy" },
         "EventStore.currentVersion",
       )
-      const page = yield* Query.execute(query)
+      const page = yield* CursorSeal.withoutSealing(Query.execute(query))
       const newest = page.items[0]
       if (newest === undefined) return 0
       return newest.version
@@ -5591,7 +5592,7 @@ export const makeStream = <
         { ...options, offloaded: "lazy" },
         "EventStore.headAbove",
       )
-      const page = yield* Query.execute(query)
+      const page = yield* CursorSeal.withoutSealing(Query.execute(query))
       const newest = page.items[0]
       return newest === undefined ? floorVersion : newest.version
     })
