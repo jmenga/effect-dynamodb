@@ -197,10 +197,10 @@ const reads = (s: Stream, client: DynamoClientService) => {
   return { ends, get, take, snapshot, referenced, finalRead }
 }
 
-const absent = (s: Stream, version: number): TransactWriteItem => ({
+const absent = (s: Stream, sk: string): TransactWriteItem => ({
   ConditionCheck: {
     TableName: s.table,
-    Key: key(s, s.eventSk(version)),
+    Key: key(s, sk),
     ConditionExpression: "attribute_not_exists(#pk)",
     ExpressionAttributeNames: { "#pk": "pk" },
   },
@@ -241,7 +241,7 @@ const fenceItems = (
   const markHead = opening || (distinct && !sealedWith(s, head.row, token))
   const markSnapshot = snapshot !== undefined && !sealedWith(s, snapshot, token)
   if (!markHead && !markSnapshot) return []
-  const items: Array<TransactWriteItem> = [absent(s, head.version + 1)]
+  const items: Array<TransactWriteItem> = [absent(s, s.eventSk(head.version + 1))]
   if (markHead) items.unshift(mark(head.row, true))
   if (!opening) items.push({ ConditionCheck: marked(s, oldest, token) })
   else if (distinct) items.push(mark(oldest.row, false))
@@ -373,8 +373,12 @@ const deletes = (
     const { oldest, head, snapshot } = binding.fence
     const items: Array<TransactWriteItem> = [{ Delete: marked(s, oldest, binding.token) }]
     if (oldest.version !== head.version) items.push({ Delete: marked(s, head, binding.token) })
-    if (snapshot !== undefined) items.push(deleteSnapshot(s, snapshot, binding.token))
-    items.push(absent(s, head.version + 1))
+    // A snapshot can appear and even acquire this token after our last read.
+    // Retry with it inside the fence instead of leaving it behind on a reused id.
+    items.push(
+      snapshot === undefined ? absent(s, s.snapshotSk) : deleteSnapshot(s, snapshot, binding.token),
+      absent(s, s.eventSk(head.version + 1)),
+    )
     return items
   }
   const items = rows.map(
@@ -385,7 +389,7 @@ const deletes = (
   )
   items.push(
     binding.kind === "strays"
-      ? absent(s, 1)
+      ? absent(s, s.eventSk(1))
       : { ConditionCheck: marked(s, binding.oldest, binding.token) },
   )
   return items

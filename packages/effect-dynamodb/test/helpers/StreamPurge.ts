@@ -598,6 +598,40 @@ export const suite = (onTable: OnTable, connected: boolean) => {
     ),
   )
 
+  it.effect("a first snapshot arriving at closing is fenced and deleted with the ends", () =>
+    run((table) =>
+      Effect.gen(function* () {
+        yield* Plain.append(id, [event(1), event(2)], 0)
+        const writes: Array<TransactWriteItemsCommandInput> = []
+        const held = yield* pause(
+          withGate(Inline.purge(id), (op, input, send) => {
+            if (op === "transactWriteItems") writes.push(input)
+            return send
+          }),
+          at("closing"),
+        )
+        yield* Inline.writeSnapshot(id, { n: 2, text: "late" }, 2)
+        expect(yield* held.resume).toMatchObject({ ...empty, rows: { events: 2, snapshots: 1 } })
+        expect(writes.map((tx) => phase(tx))).toEqual(["fence", "closing", "fence", "closing"])
+        expect(writes[1]!.TransactItems).toContainEqual({
+          ConditionCheck: {
+            TableName: table,
+            Key: { pk: { S: pk }, sk: { S: snap } },
+            ConditionExpression: "attribute_not_exists(#pk)",
+            ExpressionAttributeNames: { "#pk": "pk" },
+          },
+        })
+        const token = writes[0]!.TransactItems![0]!.Update!.ExpressionAttributeValues![":token"]
+        const closing = writes[3]!.TransactItems!.filter((item) => item.Delete)
+        expect(closing.map((item) => item.Delete!.Key!.sk!.S)).toEqual([sk(1), sk(2), snap])
+        for (const item of closing) {
+          expect(item.Delete!.ExpressionAttributeValues![":token"]).toEqual(token)
+        }
+        expect(yield* partition(table)).toEqual([])
+      }),
+    ),
+  )
+
   it.effect("checks expectedVersion before writing, skips empty streams and resumes progress", () =>
     run(() =>
       Effect.gen(function* () {

@@ -333,6 +333,39 @@ export const offloadSuite = (
       ),
   )
 
+  it.effect("a concurrent purge cannot strand a newly fenced snapshot at closing", () =>
+    run(({ table, store, prefix }) =>
+      Effect.gen(function* () {
+        yield* Files.append(id, [event(1)], 0)
+        const writes: Array<string> = []
+        const held = yield* pause(
+          withGate(Files.purge(id), (op, input, send) => {
+            if (op === "transactWriteItems") writes.push(phase(input))
+            return send
+          }),
+          at("closing"),
+        )
+        // Another purge stamps the snapshot after the first saw its key empty.
+        yield* Files.writeSnapshot(id, { n: 1, text: long }, 1)
+        const other = yield* pause(Files.purge(id), at("fence"), "after")
+        yield* other.interrupt
+        const token = (yield* stored(table, sk(1)))!.__edd_pt__!.S
+        expect((yield* stored(table, snap))?.__edd_pt__?.S).toBe(token)
+        expect(yield* list(store, prefix)).toHaveLength(1)
+        expect(yield* held.resume).toMatchObject({
+          ...empty,
+          rows: { events: 1, snapshots: 1 },
+          versions: { deleted: 1 },
+        })
+        expect(writes).toEqual(["fence", "closing", "closing"])
+        expect(yield* partition(table)).toEqual([])
+        expect(yield* list(store, prefix)).toEqual([])
+        yield* Files.append(id, [large(1)], 0)
+        expect(yield* Files.purge(id)).toMatchObject({ ...empty, rows: { events: 1 } })
+      }),
+    ),
+  )
+
   for (const point of ["query", "transaction"] as const) {
     it.effect(`never frees a new stream's objects when held before a piece's ${point}`, () =>
       run(({ table, store, prefix }) =>
