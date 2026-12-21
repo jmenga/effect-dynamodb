@@ -431,7 +431,8 @@ export interface BoundQueryBase<
   >
 
   /**
-   * Execute a count-only query (no items returned).
+   * Count matching items, resuming from the same `.startFrom()` position as
+   * `.collect()`. No items are returned.
    *
    * Under `.filterBy()` there is nothing to count server-side — `Select:
    * "COUNT"` returns no items to run the predicate against — so the rows are

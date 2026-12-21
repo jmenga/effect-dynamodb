@@ -35,7 +35,9 @@ import {
   gateway,
   MainTable,
   pages,
+  plainCounts,
   populate,
+  populateNotes,
   recording,
 } from "./helpers/CursorPages.js"
 import { mockDynamoClientLayer } from "./helpers/MockDynamoClient.js"
@@ -304,37 +306,63 @@ describe("the cursor a page hands back", () => {
     }).pipe(Effect.provide(Layer.merge(layer, m3), { local: true }))
   })
 
-  it.effect("plain counts validate the cursor and send the same requests as 1.52.0", () => {
-    const { table, layer } = recording()
-    return Effect.gen(function* () {
-      const plain = yield* bind
-      const sealed = yield* bound(m3)
-      yield* populate(plain)
-      for (const kind of ["query", "scan"] as const) {
-        const count = (db: Client) =>
+  for (const [kind, make, total] of plainCounts) {
+    it.effect(`a plain ${kind} counts from the cursor in every sealing mode`, () => {
+      const { table, layer } = recording()
+      return Effect.gen(function* () {
+        const plain = yield* bind
+        const strict = yield* bound(m3)
+        yield* populate(plain)
+        yield* populateNotes(plain)
+        const original = cursorOf(yield* make(plain).limit(2).fetch())
+        const sealed = cursorOf(yield* make(strict).limit(2).fetch())
+        expect(original.startsWith("s1.")).toBe(false)
+        expect(sealed).toMatch(/^s1\.older\./)
+        table.take()
+        const count = (db: Client, cursor: string) =>
           Effect.gen(function* () {
-            const d = db.entities.Devices
-            const query = kind === "scan" ? d.scan() : d.byAccount(account)
-            const cursor = cursorOf(yield* query.limit(2).fetch())
+            const query = make(db)
+            expect(yield* query.count()).toBe(total)
+            const full = table.take()
+            expect(full).toHaveLength(1)
+            expect(full[0]!.input.ExclusiveStartKey).toBeUndefined()
+
             const resumed = query.startFrom(cursor)
-            expect(yield* resumed.collect()).toHaveLength(10)
-            expect(yield* resumed.filterBy(() => true).count()).toBe(10)
+            const remaining = yield* resumed.collect()
+            expect(remaining).toHaveLength(total - 2)
+            const key = table.take()[0]!.input.ExclusiveStartKey
+            expect(key).toBeDefined()
+            expect(yield* resumed.filterBy(() => true).count()).toBe(remaining.length)
             table.take()
-            // The published plain COUNT loops start at the beginning, even with startFrom.
-            expect(yield* resumed.count()).toBe(12)
+
+            // C4 fixes plain count() ignoring startFrom in 1.52.0. The first
+            // request now differs from a full count only by ExclusiveStartKey.
+            expect(yield* resumed.count()).toBe(remaining.length)
             const requests = table.take()
-            expect(requests).toHaveLength(1)
-            expect(requests[0]!.input.ExclusiveStartKey).toBeUndefined()
-            if (db === sealed) {
+            expect(requests).toEqual([
+              { command: full[0]!.command, input: { ...full[0]!.input, ExclusiveStartKey: key } },
+            ])
+            if (cursor.startsWith("s1.")) {
               yield* refusal(query.startFrom(`${cursor}!`).count(), altered)
               expect(table.take()).toEqual([])
             }
-            return requests
+            return { full, requests }
           })
-        expect(yield* count(sealed)).toEqual(yield* count(plain))
-      }
-    }).pipe(Effect.provide(layer, { local: true }))
-  })
+        const expected = yield* count(plain, original)
+        const disabled = yield* bound(none)
+        expect(yield* count(disabled, original)).toEqual(expected)
+        expect(yield* count(strict, sealed)).toEqual(expected)
+        for (const mode of [m1, m2]) {
+          const reader = yield* bound(mode)
+          expect(yield* count(reader, original)).toEqual(expected)
+          expect(yield* count(reader, sealed)).toEqual(expected)
+        }
+        yield* refusal(make(strict).startFrom(original).count(), unsealed)
+        yield* refusal(make(disabled).startFrom(sealed).count(), noKeys)
+        expect(table.take()).toEqual([])
+      }).pipe(Effect.provide(layer, { local: true }))
+    })
+  }
 
   it.effect("opens before the existing plan, shard checksum and list checks", () => {
     const { table, layer } = recording()

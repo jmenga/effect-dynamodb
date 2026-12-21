@@ -3782,8 +3782,9 @@ const plannedPageStream = <A>(
 }
 
 /**
- * Execute a count query. Uses `Select: "COUNT"` on DynamoDB — no items are returned.
- * Returns the total count across all requests (respects {@link maxPages}).
+ * Count matching items from the {@link startFrom} position across requests,
+ * respecting {@link maxPages}. Uses `Select: "COUNT"` when DynamoDB can
+ * determine which rows to count.
  *
  * {@link limit} caps the count, keeping `count()` equal to `collect().length`
  * for the same query: `.limit(n).count()` returns `min(matching, n)` and stops
@@ -3844,7 +3845,7 @@ const countCore = <A, E = never, O extends OffloadState = NoOffloadState>(
       }
       let counted = 0
       let pages = 0
-      let start: Record<string, AttributeValue> | undefined
+      let start = state.exclusiveStartKey
       let est = emptyEstimator
       do {
         pages++
@@ -3876,7 +3877,7 @@ const countCore = <A, E = never, O extends OffloadState = NoOffloadState>(
 
     let total = 0
     let pageCount = 0
-    let exclusiveStartKey: Record<string, AttributeValue> | undefined
+    let exclusiveStartKey = state.exclusiveStartKey
     let est = emptyEstimator
 
     do {

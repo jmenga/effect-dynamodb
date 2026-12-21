@@ -4,7 +4,15 @@ import { Config, Effect, Layer, Option, Redacted } from "effect"
 import { afterAll, beforeAll, expect } from "vitest"
 import { ConsumedCapacity, CursorSealing, DynamoClient } from "../src/index.js"
 import { collectReports } from "./helpers/CapacityMock.js"
-import { bind, devices, MainTable, pages, populate } from "./helpers/CursorPages.js"
+import {
+  bind,
+  devices,
+  MainTable,
+  pages,
+  plainCounts,
+  populate,
+  populateNotes,
+} from "./helpers/CursorPages.js"
 
 const endpoint = Effect.runSync(
   Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8000")),
@@ -32,6 +40,7 @@ beforeAll(() =>
       const db = yield* bind
       yield* db.tables.MainTable.create()
       yield* populate(db)
+      yield* populateNotes(db)
     }).pipe(provide),
   ),
 )
@@ -72,6 +81,22 @@ for (const kind of ["legacy", "scan", "binary", "skip", "jump", "shards"] as con
       const results = yield* walk(page[kind])
       const matching = kind === "skip" || kind === "jump" ? devices.slice(1) : devices
       expect(ids(results.flatMap((p) => p.items))).toEqual(ids(matching))
+    }).pipe(provide),
+  )
+}
+
+for (const [kind, make, total] of plainCounts) {
+  it.effect(`counts the remaining rows of a plain ${kind} from unsealed and sealed cursors`, () =>
+    Effect.gen(function* () {
+      for (const db of [yield* bind, yield* client("first")]) {
+        const query = make(db).pageSize(2)
+        const first = yield* query.limit(2).fetch()
+        const resumed = query.startFrom(Option.getOrThrow(first.cursor))
+        const remaining = yield* resumed.collect()
+        expect(remaining).toHaveLength(total - 2)
+        expect(yield* resumed.count()).toBe(remaining.length)
+        expect(yield* query.count()).toBe(total)
+      }
     }).pipe(provide),
   )
 }

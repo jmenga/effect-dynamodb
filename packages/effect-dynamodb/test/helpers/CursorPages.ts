@@ -132,6 +132,27 @@ export const populate = (db: Client) =>
     }
   })
 
+/** Each retained note also writes a snapshot, which a primary query or scan must drop. */
+export const populateNotes = (db: Client) =>
+  Effect.gen(function* () {
+    for (const noteId of ["a", "b", "c"]) yield* db.entities.Notes.put({ ...account, noteId })
+  })
+
+/** Plain counts use Select: COUNT even under a filter, but read projected rows for history. */
+export const plainCounts = [
+  ["query", (db: Client) => db.entities.Devices.byAccount(account), 12],
+  ["query with a binary key", (db: Client) => db.entities.Devices.byPoint(account), 12],
+  ["scan", (db: Client) => db.entities.Devices.scan(), 12],
+  [
+    "filtered query",
+    (db: Client) => db.entities.Devices.byAccount(account).filter({ fleet: "f-2" }),
+    6,
+  ],
+  ["filtered scan", (db: Client) => db.entities.Devices.scan().filter({ fleet: "f-2" }), 6],
+  ["query with history", (db: Client) => db.entities.Notes.primary(account), 3],
+  ["scan with history", (db: Client) => db.entities.Notes.scan(), 3],
+] as const
+
 /** E1–E5, including both forms of a key and a page with no accepted row. */
 export const pages = (db: Client) => {
   const d = db.entities.Devices
