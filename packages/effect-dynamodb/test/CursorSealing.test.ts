@@ -270,7 +270,7 @@ describe("the cursor a page hands back", () => {
     }).pipe(Effect.provide(layer, { local: true }))
   })
 
-  it.effect("every terminal resumes the same cursor, including count's predicate path", () => {
+  it.effect("every terminal resumes a sharded cursor, including count's predicate path", () => {
     const { layer } = recording()
     return Effect.gen(function* () {
       const db = yield* bind
@@ -289,6 +289,18 @@ describe("the cursor a page hands back", () => {
       const decrypt = vi.spyOn(globalThis.crypto.subtle, "decrypt")
       expect(yield* filtered.count()).toBe(even.length)
       expect(decrypt).toHaveBeenCalledTimes(2)
+    }).pipe(Effect.provide(Layer.merge(layer, m3), { local: true }))
+  })
+
+  it.effect("a planned count resumes at the sealed position", () => {
+    const { layer } = recording()
+    return Effect.gen(function* () {
+      const db = yield* bind
+      yield* populate(db)
+      const planned = db.entities.Devices.byFleet(account).within({ x: { gte: 1 } })
+      const page = yield* planned.limit(2).fetch()
+      expect(page.items).toHaveLength(2)
+      expect(yield* planned.startFrom(cursorOf(page)).count()).toBe(9)
     }).pipe(Effect.provide(Layer.merge(layer, m3), { local: true }))
   })
 

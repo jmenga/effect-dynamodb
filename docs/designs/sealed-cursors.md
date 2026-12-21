@@ -251,7 +251,9 @@ E1 to E4 cover every path that returns a page: `BoundQuery.fetch()` on entity in
 `scan()`, `history()`, `versions`, `deleted.list`, `.within()` and `.zorder()`; collections (whose
 `fetch` runs the same `Query.execute` under `collectionProvide`, and `groupCollected` passes the
 cursor through); `Entity.fetch` / `scanFetch`; an unbound `Query.execute`; #305's planned list.
-A1 covers every terminal, so a sealed cursor resumes `collect`, `paginate` and `count` too.
+A1 covers every terminal, so a sealed cursor resumes `collect`, `paginate`, and a `count` that runs a
+plan, fans out over shards or uses `filterBy`. A plain query or scan `count` opens and checks the
+cursor, then counts from the beginning, as on 1.52.0 (named limit 18).
 `count` under `filterBy` prepares twice today (`countCore` calls `prepared`, then `collectCore`,
 which calls it again), so it opens a sealed cursor twice: about 20 µs of local work on a rare path,
 no request added or changed. Left as it is (named limit 15).
@@ -495,8 +497,9 @@ Unit (`test/CursorSealing.test.ts` unless named; `it.effect`, recording table or
 9. **Filtered `maxPages(1)` empty page:** the issue's query returns no items and a sealed cursor that
    opens, and resuming reads on from the right key (the cursor is all the progress the client has);
    the over-read path (`cursorFromItem`) too.
-10. **Every terminal:** `collect`, `paginate` and `count` (with and without `filterBy`) resume from
-    a sealed cursor.
+10. **Every terminal:** `collect`, `paginate`, and planned, fan-out and `filterBy` counts resume from
+    a sealed cursor. A plain query or scan `count` opens it (a bad one is refused before any request)
+    and sends 1.52.0's requests, counting from the beginning (named limit 18).
 11. **Every emitter:** entity index, `scan()`, `history()`, a collection, `.within()` skip-scan,
     `.zorder()` jump, a sharded fan-out (`z` and `c` intact after opening), `Aggregate.list`
     legacy and v2; a sharded list refuses a sealed cursor with `EDD-9051`.
@@ -580,7 +583,7 @@ reads simply: with a sealing key, no cursor leaves readable.
 **Recommendation:** open at A1 (every terminal, through `prepared`) and A2 (`Aggregate.list`); A3
 unchanged.
 **Alternatives:** open only in `fetch()`.
-**Why:** a cursor from `fetch()` may resume `collect`, `paginate` or `count`; all go through
+**Why:** a cursor from `fetch()` may be handed to `collect`, `paginate` or `count`. All go through
 `prepared`, so one place covers them.
 
 ### D3. Two choke points, plus a guard (in)
@@ -869,3 +872,6 @@ Recorded 2026-12-21.
     one, the consuming fiber's, where a bound stream is built); an unbound `Query.paginate` under the
     setting of the fiber that ran its effect, even if another fiber consumes it, as for `Reporting`
     (§4.1).
+18. **A plain `count` doesn't resume.** As on 1.52.0, a plain query or scan `count()` opens and
+    validates a `startFrom` cursor and then counts from the beginning. A planned, fan-out or
+    `filterBy` count resumes. Sealing keeps the original requests (§10).

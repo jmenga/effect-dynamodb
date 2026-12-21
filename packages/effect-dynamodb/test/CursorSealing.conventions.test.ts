@@ -26,3 +26,15 @@ it("uses explicit lambdas for the Effect catch handlers in CursorSeal", () => {
   visit(parse("CursorSeal.ts", read("../src/internal/CursorSeal.ts")))
   expect(tacit).toEqual([])
 })
+
+const design = read("../../../docs/designs/sealed-cursors.md").replace(/\n +/g, " ")
+const section = (n: number) => design.split(`\n## ${n}. `)[1]!.split("\n## ")[0]!
+const limit = (n: number) =>
+  section(19)
+    .split("\n")
+    .find((line) => line.startsWith(`${n}. `)) ?? ""
+
+it("documents the plain count exception in both the terminal contract and its test plan", () => {
+  expect(limit(18)).toMatch(/plain .*count.*beginning.*filterBy.*resumes/i)
+  for (const n of [7, 14]) expect(section(n)).toContain("named limit 18")
+})
