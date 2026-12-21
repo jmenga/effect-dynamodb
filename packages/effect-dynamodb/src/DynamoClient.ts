@@ -223,6 +223,7 @@ import {
   sdkCredentials,
 } from "./internal/ClientOptions.js"
 import { redactCredentialRefusal } from "./internal/CredentialRefusal.js"
+import * as CursorSeal from "./internal/CursorSeal.js"
 import { createConditionOps, type Expr, ExprTag, type StoredFormAt } from "./internal/Expr.js"
 import type { Modes } from "./internal/OffloadRead.js"
 import type { StateOf } from "./internal/OffloadTypes.js"
@@ -1905,6 +1906,9 @@ export class DynamoClient extends Context.Service<DynamoClient, DynamoClientServ
    *   are written to and read from (#179). It wins over a `BlobStore` in
    *   context at bind time, which is captured otherwise; it is validated as
    *   `BlobStore.layer` validates a store.
+   * @param config.requireSealedCursors - Require a sealing key where this client
+   *   binds. Merge `CursorSealing.layer` beside the raw client layer.
+   * @throws `[EDD-9198]` when sealed cursors are required but no sealing key is in context.
    * @throws `[EDD-9116]` when `blobStore` is not a valid store.
    */
   static readonly make: {
@@ -1920,6 +1924,7 @@ export class DynamoClient extends Context.Service<DynamoClient, DynamoClientServ
       readonly embedder?: EmbedderService
       readonly compressors?: ReadonlyArray<Compressor>
       readonly blobStore?: BlobStoreService
+      readonly requireSealedCursors?: boolean
     }): Effect.Effect<
       TypedClient<TEntities, TAggregates, TTables>,
       never,
@@ -1936,6 +1941,7 @@ export class DynamoClient extends Context.Service<DynamoClient, DynamoClientServ
       readonly embedder?: EmbedderService
       readonly compressors?: ReadonlyArray<Compressor>
       readonly blobStore?: BlobStoreService
+      readonly requireSealedCursors?: boolean
     }): Effect.Effect<
       TypedClient<TEntities, TAggregates, Record<string, TableLike>>,
       never,
@@ -1952,6 +1958,7 @@ export class DynamoClient extends Context.Service<DynamoClient, DynamoClientServ
       readonly embedder?: EmbedderService
       readonly compressors?: ReadonlyArray<Compressor>
       readonly blobStore?: BlobStoreService
+      readonly requireSealedCursors?: boolean
     }): Effect.Effect<
       TypedClient<TEntities, Record<string, never>, TTables>,
       never,
@@ -1964,6 +1971,7 @@ export class DynamoClient extends Context.Service<DynamoClient, DynamoClientServ
       readonly embedder?: EmbedderService
       readonly compressors?: ReadonlyArray<Compressor>
       readonly blobStore?: BlobStoreService
+      readonly requireSealedCursors?: boolean
     }): Effect.Effect<
       TypedClient<TEntities, Record<string, never>, Record<string, TableLike>>,
       never,
@@ -2669,6 +2677,7 @@ const makeFromConfig = (config: {
   readonly embedder?: EmbedderService
   readonly compressors?: ReadonlyArray<Compressor>
   readonly blobStore?: BlobStoreService
+  readonly requireSealedCursors?: boolean
 }): Effect.Effect<any, never, DynamoClient | TableConfig> =>
   Effect.gen(function* () {
     // A member may be a pure `@effect-dynamodb/schema` EntityDefinition (the headline output of the
@@ -2704,6 +2713,7 @@ const makeFromConfig = (config: {
     // admit `SecureRandom`. See `DESIGN.md` for the `R = never` rationale.
     // Detached: no current operation or parent span is pinned for later calls (#174).
     const baseCtx = Capacity.detachContext(yield* Effect.context<DynamoClient | TableConfig>())
+    if (config.requireSealedCursors === true) yield* CursorSeal.requireSealing(baseCtx)
     const cryptoService = config.crypto ?? makeDefaultCrypto()
     const withCrypto = Context.add(baseCtx, SecureRandom.SecureRandom, cryptoService)
     // Bundle the Embedder the same way, so entities with `vectorIndexes` keep

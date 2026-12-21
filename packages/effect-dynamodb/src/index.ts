@@ -155,6 +155,7 @@ export { BlobStore, BlobStoreFailure } from "./BlobStore.js"
 export type { Collection as CollectionType } from "./Collection.js"
 export * as Collection from "./Collection.js"
 export * as ConsumedCapacity from "./ConsumedCapacity.js"
+export * as CursorSealing from "./CursorSealing.js"
 export type {
   CollectionAccessors,
   CollectionQuery,

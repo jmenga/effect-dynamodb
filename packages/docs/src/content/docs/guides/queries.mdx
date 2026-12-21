@@ -401,7 +401,9 @@ const page = yield* db.entities.TaskEntity.byProject({ projectId: "proj-alpha" }
 // page.cursor: Option<string> — Some resumes after the 3rd item, None when done
 ```
 
-The cursor always resumes **after the last item you were handed**, even when the underlying request read past it and the surplus was discarded. A `None` cursor means the key range is genuinely exhausted.
+When a request reads past the page limit, the cursor resumes after the last item returned so the next page can still include the surplus. If a filter drops every item and `maxPages` stops the call, even an empty page can have a cursor. Keep going until the cursor is `None`.
+
+**Sealed cursors.** By default, the cursor can reveal the table and index keys of a row the filter dropped. [Seal cursors](/effect-dynamodb/guides/cursor-sealing/) with an application key to hide the position and detect edits. Set `requireSealedCursors: true` when binding a client that must seal. **Never compare cursors by text.** The same position seals differently each time.
 
 :::caution[Changed in 1.37]
 `cursor` is an `Option<string>`; it was `string | null`. Where something needs a nullable, such as a JSON response, use `Option.getOrNull(page.cursor)` (or a `Schema.OptionFromNullOr` field). `.startFrom()` still takes a string.
@@ -429,14 +431,18 @@ To read every page by cursor, `Stream.paginate` takes the cursor as its stop sig
 
 A query on a [sharded index](/effect-dynamodb/guides/sharding/#cursors) has a cursor with one position per shard, under the same contract.
 
-A cursor is opaque and belongs to the query that produced it: resume with the same accessor, bounds, `.within()` and direction. It is read when the terminal runs, not by `.startFrom()`, so the order of `.startFrom()` and `.within()` in the chain doesn't matter.
+Treat the cursor as opaque. Resume with the same accessor, bounds, `.within()` and direction. The terminal reads it, so the order of `.startFrom()` and `.within()` in the chain doesn't matter. `.startFrom("")` leaves the query unchanged, including any earlier cursor.
 
-A malformed cursor fails the terminal with a `ValidationError` (`EDD-9094`, `operation: "query.startFrom"`). So does a cursor that only a `.within()` query could have written, given to a query without `.within()`. A `.within()` query also checks the cursor against its plan, and fails the same way for a cursor from a `.within()` query with other bounds, another partition, the other direction or another index declaration, or one whose position lies outside the plan. A query without `.within()` can't tell another query's well-formed cursor from its own: its cursors are the same as in earlier releases, with nothing to check. DynamoDB may reject that cursor, failing the query with a `DynamoValidationError`, or the query resumes from wherever the cursor points.
+`fetch()`, `collect()`, `paginate()` and `count()` all resume from the cursor, sealed or unsealed. On a query or scan, `startFrom(cursor).count()` counts the matches that `startFrom(cursor).collect()` would return with the same filters, `limit` and `maxPages`. To count all matches from the beginning, omit `startFrom`.
+
+A malformed cursor fails the terminal with a `ValidationError` (`EDD-9094`, `operation: "query.startFrom"`). Sealing adds four reasons for the same refusal before any request. The client may have no keys for a sealed cursor, lack the indicated key, detect altered data or different key bytes, or receive an unsealed cursor when only sealed input is allowed.
+
+After opening, a query without `.within()` refuses a cursor that only a `.within()` query could have written. A `.within()` query also checks the cursor against its plan, and fails the same way for a cursor from a `.within()` query with other bounds, another partition, the other direction or another index declaration, or one whose position lies outside the plan. An ordinary unsharded query cannot distinguish another query's well-formed key cursor from its own, even with sealing. DynamoDB may reject that cursor, failing the query with a `DynamoValidationError`, or the query resumes from wherever the cursor points.
 
 A `.within()` query's cursor records how far through its plan the query has got, so it stays valid if you change `maxSkips` or the [Z-order](/effect-dynamodb/guides/zorder/#cursors) strategy options between pages.
 
 :::caution[Changed in 1.37]
-A malformed cursor used to throw from `.startFrom()` itself. It now fails the query, with a `ValidationError` on the terminal's error channel. Cursors from earlier releases still work.
+A malformed cursor used to throw from `.startFrom()` itself. It now fails the query, with a `ValidationError` on the terminal's error channel. Cursors from earlier releases still work while the reader accepts unsealed cursors.
 :::
 
 ### Streaming

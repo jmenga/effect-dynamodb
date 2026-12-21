@@ -30,6 +30,7 @@ packages/effect-dynamodb/src/
 ├── VectorSearchEmulation.ts # Scan + brute-force stand-in for SearchVectors (DDB Local has none)
 ├── DynamoClient.ts     # Context.Service wrapping AWS SDK + DynamoClient.make({ entities, aggregates?, tables? }) typed gateway
 ├── ConsumedCapacity.ts # Opt-in consumed-capacity reporting (#174): layer / layerEffect / disabled, observer reports, withOperation(Stream), span Attributes, detachContext
+├── CursorSealing.ts    # Opt-in page encryption (#309), layer / layerConfig / disabled and status
 ├── Marshaller.ts       # Thin wrapper around @aws-sdk/util-dynamodb; a value with no DynamoDB form throws the tagged UnstorableValue (EDD-9124), an attribute or a map entry named `__proto__` too (EDD-9165), which a read leaves out
 ├── StorageEncoding.ts  # Packed storage helpers: encode / decode (AttributeValue) / decodeUnmarshalled one value (pointers resolved through the ambient BlobStore), pointer, valueBytes (stored size), each with a *Sync twin; limits
 ├── BlobStore.ts        # BlobStore service (#179): layer, memory / layerMemory (test store with fault injection + inspect), crc64nvme; the BlobStoreService contract
@@ -47,6 +48,8 @@ packages/effect-dynamodb/src/
 │   ├── Rekey.ts        # rekey driver (#171): parallel Scan, each row to its member's RekeyHandler, resume tokens, the report
 │   ├── KeyText136.ts   # (schema pkg) The key texts rows can be under (1.36 and off, 1.37.0 and 1.38.0, on), the inverted form and the valueless marks, for rekey only (#171, #183)
 │   ├── Cursor.ts       # Opaque cursors: legacy btoa(LastEvaluatedKey) and v2 ("v2." + base64url JSON: fingerprint, mode, position)
+│   ├── CursorWire.ts   # Base64 and key representations shared with the planner and rekey
+│   ├── CursorSeal.ts   # Context.Reference, key checks, s1 seal/open via globalThis.crypto, optional Web compression streams and internal bypass
 │   ├── ZOrderCurve.ts  # (schema pkg) Z-order algebra: quantize, MSB-aligned interleave, address bytes, boxes, BIGMIN/LITMAX, capped range plan, prefix segments
 │   ├── Shards.ts       # (schema pkg) Write sharding (#183): FNV-1a-32 shard function with its case fold, the `!<count>.<shard>` marker, ShardSourceError
 │   ├── ShardMerge.ts   # Pure k-way merge of a sharded index's partitions (#183): buffers, boundaries, selection; Query.ts sends the requests
@@ -104,6 +107,9 @@ compression/zlib → node:zlib, Compression (schema pkg, types only)
 Projection → (standalone)
 Errors → effect (Data)
 ConsumedCapacity → internal/Capacity → DynamoClient (service key + types)
+CursorSealing → internal/CursorSeal → internal/CursorWire, effect, ValidationError, globalThis.crypto, globalThis.CompressionStream / DecompressionStream
+Query / Aggregate → internal/Cursor (legacy and v2), internal/CursorSeal (page boundary)
+DynamoClient / EventStore → internal/CursorSeal (bind requirement / discarded head cursors)
 Entity, Query, Batch, Transaction, Aggregate, EventStore, ProjectionEngine, BoundVectorQuery, CheckpointStore → internal/Capacity (`Capacity.client` — never the raw DynamoClient)
 ```
 
@@ -143,6 +149,7 @@ db.collections.assignments({ employee: "dfinlay" }).collect()
 
 | Decision | Rationale |
 |----------|-----------|
+| Seal caller-facing page positions only (#309) | Keep cryptography in the runtime package, private to `internal/CursorSeal`, with no Node import. `EventStore.currentVersion` and `headAbove` discard page cursors under `withoutSealing`. Workflow `bindStorage` pins `CursorSealing.disabled` for stable text across delivery, sweep, queue order and cleanup. Leave operator tokens (`rekey`, `sweepStore`) alone. |
 | Native build (not wrapping ElectroDB) | Full control over Effect integration, no impedance mismatch |
 | Raw AWS SDK (not @effect-aws) | Avoid extra dependency; thin wrapper is simple enough |
 | Effect Schema as sole schema system | Native Effect integration, bidirectional transforms, branded types |

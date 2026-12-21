@@ -322,7 +322,7 @@ UserEntity.get({ userId: "u-1" }).asEffect().pipe(Effect.map(/* … */))
 
 ### Client Gateway Pattern
 
-`DynamoClient.make({ entities, aggregates?, tables? })` resolves dependencies and returns a typed client with executable operations for all listed entities and aggregates, namespaced under `entities`, `aggregates`, `collections`, and `tables`:
+`DynamoClient.make({ entities, aggregates?, tables?, requireSealedCursors? })` resolves dependencies and returns a typed client with executable operations for all listed entities and aggregates, namespaced under `entities`, `aggregates`, `collections`, and `tables`:
 
 ```typescript
 const MainTable = Table.make({ schema: AppSchema, entities: { UserEntity } })
@@ -517,7 +517,7 @@ import { Query } from "effect-dynamodb"
 | `execute` | `Effect<Page<A>>` | Execute and return a page: `{ items: Array<A>, cursor: Option<string> }` |
 | `collect` | `Effect<Array<A>>` | Execute, fetch all pages, and flatten into a single array |
 | `paginate` | `Effect<Stream<Array<A>>>` | Execute and return a Stream of pages for lazy pagination |
-| `count` | `Effect<number>` | Execute with `SELECT COUNT` — returns total matching items (respects `maxPages`) |
+| `count` | `Effect<number>` | Count matching items from the `startFrom` position, respecting `limit` and `maxPages`. Uses `Select: "COUNT"` when DynamoDB can determine which rows to count |
 | `explain` | `Effect<QueryExplain, never, never>` | Describe the plan, its reason, the key ranges known up front, the fields checked per row and the request sizing, without sending anything. A `startFrom` cursor is not read |
 | `asParams` | `Effect<Record<string, unknown>, ValidationError>` | Return built DynamoDB command input without executing — useful for debugging. Fails with a `ValidationError` for a filter the query would refuse to send, or a value no key can hold |
 
@@ -549,7 +549,7 @@ Used in entity-level `filter()`:
 
 | Type | Description |
 |------|-------------|
-| `Page<A>` | `{ items: Array<A>, cursor: Option<string> }` — `cursor` is `None` on the last page; `startFrom` takes the string inside a `Some` |
+| `Page<A>` | `{ items: Array<A>, cursor: Option<string> }`. `Page.cursor` is `None` on the last page. Pass the text of `Some` unchanged to `startFrom`. [CursorSealing](#cursorsealing) seals this text, including on an empty page |
 | `PlanMode` | `"key" \| "skip-scan" \| "filter" \| "naive" \| "jump" \| "precise" \| "empty"` |
 | `QueryExplain` | `{ index, plan: PlanMode, reason, keyConditions: { lower, upper, exact }[], filter, rowChecks, sizing: "fixed" \| "natural" \| "budget" \| "adaptive", zorder?: { bits, box, fill, exactRanges }, shards?: { count, previous, partitions }, fanOut?: { partitions, pruned, concurrency }, maxSkips? }`. `shards` is set on every query of a sharded index: the pinned value's resolved layout and the partitions read ([Per-value layouts](/effect-dynamodb/guides/sharding/#per-value-layouts)) |
 | `QueryRequestEvent` | `{ kind: "read" \| "probe" \| "count", request, lower, upper, limit, scannedCount, count, accepted, discarded }` |
@@ -616,7 +616,7 @@ Combinators are immutable — each call returns a new `BoundQuery`. Terminals ex
 | `.collect()` | `Effect<Array<A>, DynamoClientError \| ValidationError, never>` — drain all pages into a single array. |
 | `.fetch()` | `Effect<Page<A>, DynamoClientError \| ValidationError, never>` — single page + opaque cursor. `Page<A>` is `{ items: Array<A>, cursor: Option<string> }`; `cursor` is `None` on the last page. |
 | `.paginate()` | `Stream<A, DynamoClientError \| ValidationError, never>` — lazy stream that paginates automatically. |
-| `.count()` | `Effect<number, DynamoClientError \| ValidationError, never>` — count-only query (`Select: COUNT`); items are not returned. |
+| `.count()` | `Effect<number, DynamoClientError \| ValidationError, never>` — count matching items from the same `.startFrom(cursor)` position as `.collect()`, sealed or unsealed. |
 | `.explain()` | `Effect<QueryExplain, never, never>` — the plan the terminals would run, and why, without sending anything. |
 
 ### `where` typing
@@ -715,7 +715,7 @@ A collection query takes `.filter()`, `.select()`, `.limit()`, `.pageSize()`, `.
 | `.collect()` | The grouped result, `{ Employees: Employee[], Tasks: Task[] }` |
 | `.fetch()` | One page, grouped the same way, with its `cursor` (`Option<string>`, `None` on the last page) |
 | `.paginate()` | A `Stream` of every item, each tagged with its member: `{ member: "Employees", item: Employee }` (`CollectionStreamItem`) |
-| `.count()` | The number of items, every member's together |
+| `.count()` | The number of matching items across all members, resuming from the supplied `.startFrom(cursor)` position |
 
 A filter or select names each member's **domain** fields: on a member that stores a field under another name (`DynamoModel.configure(..., { field })`) it reads that attribute. A member without the field reads it as absent — `eq` doesn't match, `not(eq(...))` and `notExists(...)` do — and an attribute it stores under that name never stands in for the field. `.select()` returns partial records grouped per member. The query also takes `.maxPages()`, `.ignoreOwnership()` and `.consistentRead()`. A collection over a GSI, which DynamoDB reads only eventually consistently, fails `.consistentRead()` with a `ValidationError` naming the index, from DynamoDB's rejection. Its types (`CollectionQuery`, `CollectionStreamItem`, `CollectionSelected`, `CollectionAccessors`) are exported.
 
@@ -1137,6 +1137,40 @@ import { Marshaller } from "effect-dynamodb"
 
 ---
 
+## CursorSealing
+
+Import `CursorSealing` from `effect-dynamodb`. See [Sealed cursors](/effect-dynamodb/guides/cursor-sealing/) for layer placement, rollout and rotation.
+
+| Export | Type | Behavior |
+| --- | --- | --- |
+| `layer(options)` | `Layer<never>` | Import and test the supplied keys, then provide the setting where the client binds or the operation runs |
+| `layerConfig(options)` | `Layer<never, ConfigError>` | Read the keys and optional settings from Effect `Config` |
+| `disabled` | `Layer<never>` | Pin the original cursor format and refuse sealed input, even when another layer is present at operation time |
+| `status` | `Effect<Status>` | Inspect the setting of the current fiber without exposing key material |
+
+| Type | Fields or values |
+| --- | --- |
+| `KeyInput` | `Redacted<string>` (base64 or base64url) or `Redacted<Uint8Array>`, exactly 32 decoded bytes |
+| `Options<K extends string = string>` | `keys: Readonly<Record<K, KeyInput>>`, `seal?: NoInfer<K>`, `acceptUnsealed?: boolean`, `compress?: boolean` |
+| `ConfigOptions` | `keys` is a record of `Config<Redacted<string>>` or one `Config<Readonly<Record<string, Redacted<string>>>>`. Optional `seal?: Config<string>`, `acceptUnsealed?: Config<boolean>` and `compress?: Config<boolean>` |
+| `Status` | `sealsWith: Option<string>`, `opens: ReadonlyArray<string>`, `acceptsUnsealed: boolean` |
+
+Every listed key opens cursors. Key IDs match `[A-Za-z0-9_-]{1,32}`. Omit `seal` to emit original cursors and accept both formats. Selecting a sealing key rejects unsealed input by default. Set `acceptUnsealed: true` for a migration window. A bound client retains an explicit setting, or inherits the operation's setting if none was bound. Bound operations keep `R = never`.
+
+`compress` defaults to `false`. With `true`, the layer tests Web deflate and inflate at startup and writers compress before sealing only when strictly smaller. Readers always accept compressed cursors with a listed key. They verify the tag before inflating and refuse output past 1 MiB with `EDD-9094`. A compression stream failure dies with `EDD-9197`. [Leave compression off](/effect-dynamodb/guides/cursor-sealing/#compressing-sealed-cursors) if callers can choose key text alongside hidden key text in one cursor, whether in a sharded cursor's other positions or in the same key. The length can reveal matches.
+
+Use one configuration record to distribute opening keys without naming each ID in code. In this example the configuration provider must supply all three values.
+
+```typescript region="record" example="guide-cursor-sealing.ts"
+const RotationConfig = CursorSealing.layerConfig({
+  keys: Config.Record(Schema.String, Schema.RedactedFromValue(Schema.String), "CURSOR_KEYS"),
+  seal: Config.String("CURSOR_SEAL_KEY"),
+  acceptUnsealed: Config.Boolean("CURSOR_ACCEPT_UNSEALED"),
+})
+```
+
+Refused input fails the terminal with `ValidationError` (`EDD-9094`) before any request. `startFrom("")` leaves the query unchanged. An empty list cursor still fails. An invalid configuration or unavailable Web Crypto causes the defect `EDD-9197`. A runtime failure to seal a page also dies with `EDD-9197`.
+
 ## DynamoClient
 
 Effect service wrapping AWS SDK `DynamoDBClient`.
@@ -1152,6 +1186,7 @@ import { DynamoClient } from "effect-dynamodb"
 | `DynamoClient` | `Context.Service` | Effect service class |
 | `DynamoClient.layer(config)` | `Layer<DynamoClient>` | Create live layer with region + optional endpoint/credentials. `credentials` is `{ accessKeyId, secretAccessKey, sessionToken? }`, all strings (`sessionToken` for temporary credentials) |
 | `DynamoClient.layerConfig(config)` | `Layer<DynamoClient, ConfigError>` | Create live layer from Effect `Config` providers. Accepts `{ region, endpoint?, credentials? }` as `Config.Config<...>` values; the credentials are strings, read with `Config.String` |
+| `requireSealedCursors` option | `boolean` | On every `DynamoClient.make` overload. When `true`, binding dies with `EDD-9198` unless the captured [CursorSealing](#cursorsealing) setting seals outgoing cursors. Defaults to `false` |
 | `blobStore` option | `BlobStoreService` | On `DynamoClient.make({ ..., blobStore })`: bind the [blob store](#blobstore) into every operation of that client (bound builders handed to `Batch`, `Transaction` and `additionalItems` keep it), ahead of an ambient `BlobStore`. A member with an offloaded field and no store resolvable at `make` is the `[EDD-9115]` defect, and one on a schema without `escapeKeys: true` the `[EDD-9146]` defect; an invalid store throws `[EDD-9116]` |
 | `compressors` option | `ReadonlyArray<Compressor>` | On `layer` / `layerConfig`: also provide a `Compression` registry for [packed storage](/effect-dynamodb/guides/packed-storage/) (the layer's output becomes `DynamoClient \| Compression`); it does not survive a wrapper layer that consumes this layer through `Layer.provide`, so prefer `Compression.layer([...])` merged into the application layer. On `DynamoClient.make({ ..., compressors })`: bind the registry into every operation of that client, ahead of any ambient `Compression` |
 
@@ -1326,6 +1361,8 @@ const MatchAggregate = Aggregate.make(Match, {
 | `aggregate.update(key, fn, options?)` | `Effect<Domain, AggregateUpdateError>` | Read (strongly consistent on a base-table collection) → mutate → diff → write only the changed rows, each guarded on the row as read, in one transaction when they fit. `fn` receives `UpdateContext` with `{ state, cursor, optic, current, version }`. `AggregateUpdateError` is `AggregateWriteError \| ConcurrentModification \| OptimisticLockError`: another writer changed a row since the read (`ConcurrentModification`, `attributes` as member paths), or, on a `versioned` aggregate, the version moved (`OptimisticLockError`). `options.expectedVersion` (a `versioned` aggregate only; `EDD-9178` for an untyped caller) applies the update only at that version, compared before `fn` runs. The mutation is never re-run: retry the update |
 | `aggregate.delete(key)` | `Effect<void, AggregateAssemblyError \| DynamoError>` | Remove the rows of the aggregate's entity types from its partition. With `fence` (or `versioned`), the root first, then one consistent read and the rest; without, a consistent second read deletes what a concurrent writer added, unless it finds a root |
 | `aggregate.list(key, options?)` | `Effect<ListResult<Domain>, AggregateAssemblyError \| DynamoError \| ValidationError>` | Page aggregates off the list index. `options`: `limit` (at most _n_ aggregates), `pageSize` (rows examined per request), `filter` (server-side `FilterExpression`, callback or shorthand; an empty part under `or()` / `not()` or an `or()` with no parts fails with a `ValidationError` before sending; an `isIn` with no values is sent, and DynamoDB's rejection named), `reverse`, `cursor` (one that can't be decoded fails with a `ValidationError`, `EDD-9094`, `operation: "list"`), `prefix` (match the last list sort key value given as a prefix of its value, not the whole value; a numeric composite stays whole). Returns `{ data, cursor }`; `cursor` is an `Option<string>`, `None` only when exhausted, and always `None` on a sharded (`cardinality`) list, which rejects a passed cursor with `EDD-9051` |
+
+`ListResult.cursor` is covered by [CursorSealing](#cursorsealing). Pass a `Some` value back unchanged in `options.cursor`. A refusal to open it has operation `list` and code `EDD-9094`.
 
 ### Edge Types
 

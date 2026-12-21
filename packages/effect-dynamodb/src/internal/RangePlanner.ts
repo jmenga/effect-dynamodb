@@ -47,7 +47,7 @@ import {
 } from "@effect-dynamodb/schema/internal/ZOrderCurve.js"
 import { SORT_KEY_MAX } from "@effect-dynamodb/schema/KeyComposer.js"
 import type { KeyCondition, KeyValue, PlanMode, QueryExplain, ZOrderOptions } from "../Query.js"
-import * as Cursor from "./Cursor.js"
+import * as Cursor from "./CursorWire.js"
 import { compileExpr, type Expr } from "./Expr.js"
 import { compareBytes, compareUtf8 } from "./Utf8Order.js"
 

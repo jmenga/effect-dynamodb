@@ -1,0 +1,187 @@
+---
+title: "Sealed cursors"
+description: "Hide the key a page resumes from, reject altered cursors, and roll out or rotate application keys without interrupting paging."
+---
+
+If your API hands page cursors to clients, set `requireSealedCursors: true` on `DynamoClient.make` and provide a sealing key at bind time. This prevents a missing layer from silently exposing keys. For an existing deployment, [enable readers first](#rolling-out-sealing) so every instance can open the new cursors.
+
+By default, a cursor encodes a DynamoDB position anyone can read. A filter can drop the last row DynamoDB examined, leaving that row's table and index keys in the cursor. Even a page with **no items** can reveal a device ID from another fleet. `CursorSealing` encrypts the position and detects changes. You can still pass the cursor through your API as a single string.
+
+## Require sealing at bind time
+
+Give every instance the same 32 random bytes through your secret configuration. Here `CURSOR_KEY_1` contains their base64 or base64url encoding and `CURSOR_SEAL_KEY` contains the public identifier `k1`. Import `CursorSealing` and `DynamoClient` from `effect-dynamodb`, and `Config`, `Effect`, `Layer` and `Option` from `effect`.
+
+```typescript region="layer" example="guide-cursor-sealing.ts"
+const bind = DynamoClient.make({
+  entities: { Devices },
+  tables: { MainTable },
+  requireSealedCursors: true,
+})
+
+const Sealing = CursorSealing.layerConfig({
+  keys: { k1: Config.Redacted("CURSOR_KEY_1") },
+  seal: Config.String("CURSOR_SEAL_KEY"),
+})
+
+const AppLayer = Layer.mergeAll(
+  DynamoClient.layer(clientOptions),
+  MainTable.layer({ name: tableName }),
+  Sealing,
+)
+```
+
+Bind the client with `const db = yield* bind` inside an effect that runs under `Effect.provide(AppLayer)`. Merge the sealing layer **beside** `DynamoClient.layer`, or provide it to the service whose construction calls `DynamoClient.make`. Providing it *into* the raw `DynamoClient.layer` consumes the setting before the bind sees it.
+
+With `requireSealedCursors: true`, binding dies with `EDD-9198` if the setting is absent, explicitly disabled or only able to open cursors. It succeeds in either mode that seals. The option defaults to `false`. If you omit the option and no sealing key reaches the operation, the cursor is readable.
+
+### Verify the setting
+
+`CursorSealing.status` describes the current fiber. Check it where the client binds. It reports the active key ID in `sealsWith`, the IDs it can open in `opens` and the migration policy in `acceptsUnsealed`. It contains no key bytes.
+
+```typescript region="status" example="guide-cursor-sealing.ts"
+const status = yield* CursorSealing.status
+if (Option.isNone(status.sealsWith)) {
+  return yield* Effect.die(new Error("This service requires sealed cursors"))
+}
+```
+
+The bind option already enforces this for the bound client. For direct `Query`, `Entity` or `Aggregate` calls there is no bind check, so check the status in the same context as the call. In an integration test, fetch a page with a continuation and assert that the cursor starts with `s1.`.
+
+## Resume an empty page
+
+In this example, `byAccount` orders twelve devices by ID. The first six belong to `f-2`. The filter accepts only `f-1`. DynamoDB examines four devices, then `maxPages(1)` stops the call. The cursor is the only progress the client has. The example's `check` throws if an assertion fails.
+
+```typescript region="empty-page" example="guide-cursor-sealing.ts"
+const query = db.entities.Devices.byAccount({ accountId: "a-1" })
+  .filter({ fleet: "f-1" })
+  .pageSize(4)
+  .maxPages(1)
+
+const first = yield* query.fetch()
+const cursor = Option.getOrThrow(first.cursor)
+check(first.items.length === 0, "The first four devices are in a different fleet")
+check(cursor.startsWith("s1."), "Expected a sealed cursor")
+
+const second = yield* query.startFrom(cursor).fetch()
+const count = yield* query.startFrom(cursor).count()
+check(count === second.items.length, "Expected the same matches after the empty page")
+```
+
+The second page returns `d-06` and `d-07`. Every `count()` resumes from its cursor, sealed or unsealed, just like `collect()`. With `pageSize(4).maxPages(1)`, both `fetch()` and `count()` examine the next four rows, so the count is two.
+
+Keep paging until `cursor` is `None`. Pass the text inside `Some` back unchanged to the same query or list. **Never compare cursors by text.** Two seals of the same position use fresh randomness.
+
+The same layer covers entity indexes, scans, history, versions, deleted items, collections, `.within()` plans, Z-order, sharded queries and `Aggregate.list`. A sharded aggregate list has no continuation and still refuses a cursor with `EDD-9051`. Sealing adds no DynamoDB request or consumed capacity.
+
+## Rolling out sealing
+
+Select **one** of these settings per deployment. `CursorSealing.layer` accepts a record of `Redacted` values, each a byte array or encoded text. IDs are 1 to 32 ASCII letters, digits, underscores or hyphens. They are visible in the cursor. Use labels that reveal nothing sensitive.
+
+```typescript region="modes" example="guide-cursor-sealing.ts"
+const keys = { k1: yield* Config.Redacted("CURSOR_KEY_1") }
+const off = CursorSealing.disabled
+const openOnly = CursorSealing.layer({ keys })
+const window = CursorSealing.layer({ keys, seal: "k1", acceptUnsealed: true })
+const strict = CursorSealing.layer({ keys, seal: "k1" })
+```
+
+| Mode | Setting | Emits | Opens |
+| --- | --- | --- | --- |
+| M0 | No setting or `off` | Original cursors | Original cursors |
+| M1 | `openOnly` | Original cursors | Original and sealed |
+| M2 | `window` | Sealed cursors | Original and sealed |
+| M3 | `strict` | Sealed cursors | Sealed only |
+
+Every sealed input requires a listed key with the right bytes. The default for `acceptUnsealed` is `true` without `seal` and `false` with it.
+
+1. Deploy `openOnly` everywhere first, leaving `requireSealedCursors` off. Instances still emit readable cursors. An older instance or one in M0 would refuse a sealed cursor and its clients would need to restart paging.
+2. Once every reader has the key, deploy `window` with `requireSealedCursors: true`. These instances seal every cursor they emit. Until the window closes, callers can still supply a crafted unsealed position within what a query reads.
+3. After the last M1 instance is gone, allow time for outstanding original cursors to be used. Then deploy `strict`. Clients holding an original cursor must now restart.
+
+For a new deployment you can start in M3. If you roll back, keep readers that can open the keys used by outstanding cursors.
+
+## Compressing sealed cursors
+
+A sharded cursor can hold a key for every partition. If that makes your URLs too long, `compress: true` lets the writer compress the position before sealing. In one 20-partition test the sealed cursor shrank from 7,161 to 1,002 characters. The savings depend on your keys.
+
+**Leave compression off if callers can choose key text that lands in a cursor beside key text they weren't given.** For example, a sharded query can put a caller's device ID in one position and the ID of a filtered-out device in another. Even one key can mix a label the caller wrote with a ticket ID they can't see. The `LastEvaluatedKey` keeps both composites even if a filter dropped the last row DynamoDB evaluated or `.select()` omitted the ID. Matching text can shorten the compressed cursor. A caller who pages repeatedly can see those length changes even though the keys are encrypted.
+
+Compression is off by default. To enable it, use one of these layers in place of `Sealing` where the client binds. The second reads `CURSOR_COMPRESS` from configuration and defaults to `false` if the value is missing.
+
+```typescript region="compression" example="guide-cursor-sealing.ts"
+// Leave compression off if caller-chosen and hidden keys can share a cursor.
+const compressed = CursorSealing.layer({ keys, seal: "k1", compress: true })
+const compressedFromConfig = CursorSealing.layerConfig({
+  keys: { k1: Config.Redacted("CURSOR_KEY_1") },
+  seal: Config.String("CURSOR_SEAL_KEY"),
+  compress: Config.Boolean("CURSOR_COMPRESS").pipe(Config.withDefault(false)),
+})
+```
+
+The writer uses the compressed form only when it is strictly smaller. All readers with the key can open it, even in M1 or after you turn compression off. There is no extra rollout step. Check that every reader's runtime supports `DecompressionStream("deflate")`. With compression enabled, the layer tests both `CompressionStream("deflate")` and `DecompressionStream("deflate")` at startup.
+
+Readers authenticate the cursor before inflating it. More than 1 MiB of inflated output causes the usual `EDD-9094` refusal. A missing or broken compression stream causes the defect `EDD-9197`, including on a reader that first needs to inflate at run time. The runtime defect keeps the stream error as its `cause`, so a runtime or polyfill whose errors quote their input could put cursor contents in your logs.
+
+## Rotating keys
+
+Use fresh bytes and a new ID for each rotation. Keep the bind requirement on for all three deployments.
+
+```typescript region="rotation" example="guide-cursor-sealing.ts"
+const both = { ...keys, k2: yield* Config.Redacted("CURSOR_KEY_2") }
+const distribute = CursorSealing.layer({ keys: both, seal: "k1" })
+const switchKey = CursorSealing.layer({ keys: both, seal: "k2" })
+const retire = CursorSealing.layer({ keys: { k2: both.k2 }, seal: "k2" })
+```
+
+Distribute both keys everywhere while sealing with `k1`. Then switch writers to `k2`. Retire `k1` only when you are prepared to refuse its remaining cursors. Cursors have no built-in expiry. Each instance needs only the configured keys, with no shared cursor store.
+
+You can also give `layerConfig` [one `Config.Record` of redacted strings](/effect-dynamodb/reference/api-reference/#cursorsealing) for the entire key set. This lets you add or remove IDs in configuration. Rebuild the layer and bind new clients to pick up the change.
+
+With `layerConfig`, moving from M1 to M2 means adding the `seal` field, so it is a code deployment, like turning on `requireSealedCursors`. After that, rotating keys through one `Config.Record` and closing the window by changing `acceptUnsealed` to `false` can be configuration changes.
+
+## Handling a refusal
+
+A cursor that cannot be opened fails the terminal before any request. The error is a `ValidationError` with `EDD-9094`, operation `query.startFrom` or `list`. An HTTP handler can invite the caller to restart without echoing the token or swallowing unrelated validation errors.
+
+```typescript region="refusal" example="guide-cursor-sealing.ts"
+const resume = (token: string) =>
+  query.startFrom(token).fetch().pipe(
+    Effect.map((page) => ({ status: 200, body: page } as const)),
+    Effect.catchTag("ValidationError", (error) =>
+      error.operation === "query.startFrom" &&
+      typeof error.cause === "string" &&
+      error.cause.startsWith("[EDD-9094]")
+        ? Effect.succeed({ status: 400, body: "Restart from the first page." } as const)
+        : Effect.fail(error),
+    ),
+  )
+```
+
+If refusals increase during deployment, use the cause to check your configuration.
+
+| Reason | What to check |
+| --- | --- |
+| The client holds no cursor keys | Did the layer reach every reader? |
+| The client lacks the key | Did you switch writers before distributing the new key, or retire an old key early? |
+| The cursor was altered or sealed with other bytes | Do all readers use the same bytes for that ID? Is the API preserving the string exactly? |
+| The client accepts only sealed cursors | Is a writer still emitting original cursors, or is a caller holding one from before the migration? |
+
+After opening, all existing [query and plan checks](/effect-dynamodb/guides/queries/#cursor-based-pagination) still apply.
+
+If a query is invalid for another reason too, for example a key value no key can hold, and its cursor can't be opened, the cursor refusal is reported first. Nothing is sent either way.
+
+A missing configuration value fails `layerConfig` with `ConfigError`. Invalid settings and unavailable Web Crypto cause a startup defect, `EDD-9197`. The layer imports each key and tests a seal and open, including in M1. If key derivation or sealing fails later, the operation dies with `EDD-9197` and returns no page. A failed authentication is a cursor refusal. The refusal does not echo the cursor, the key ID from its header or any plaintext.
+
+## Where the setting applies
+
+A bound client retains the setting present at bind, including `CursorSealing.disabled`. Without an explicit setting there, each operation uses its fiber's setting. Unbound operations also read the fiber. A bound `paginate()` stream uses the binding, or the consuming fiber if nothing was bound. An unbound `Query.paginate` stream keeps the setting where its effect ran, even if another fiber consumes it.
+
+The workflow store pins its own server-held cursors to `disabled` so it can detect a repeated position. Operator tokens such as `rekey` resume tokens and `BlobGc.sweepStore`'s `startAfter` stay readable.
+
+## What a seal protects
+
+- **Access control stays in the application.** A valid cursor can be replayed or presented to another query. Sealing does not bind it to a query, partition or caller. Authorize every request and keep tenant constraints on every read.
+- **The server sees the key.** DynamoDB still receives `ExclusiveStartKey`. SDK middleware or a decorated client that logs requests can record it. The library's `onRequest` event omits it. Keep cursors and secrets out of application logs.
+- **The ID and length are visible.** The URL-safe envelope is `s1.<id>.<payload>`. Without compression, for a position of `n` decoded bytes, its length is `4 + id.length + ceil(4 * (n + 33) / 3)` characters. Budget about 48 extra characters plus the ID for an original base64 cursor. [Compression](#compressing-sealed-cursors) makes length depend on the key text. Set input limits at the HTTP boundary. The library has no cursor input length cap.
+- **The runtime needs Web Crypto.** With a sealing layer, `globalThis.crypto` must provide randomness and `subtle` with HKDF-SHA256 and AES-256-GCM. Each seal uses a fresh 16-byte random salt to derive a single-use key. The authenticated header includes the version and ID. At 2⁴⁸ seals per configured key, the chance of a repeated salt is about 2⁻³³. Count all instances sharing that key when planning rotation.
+- **Keep the keys private.** The imported key is non-extractable. `Redacted` limits accidental display, but a JavaScript string remains in memory until collected. The [runnable example](https://github.com/jmenga/effect-dynamodb/blob/main/packages/effect-dynamodb/examples/guide-cursor-sealing.ts) generates disposable keys for one local run. Use stable secrets shared across your servers.

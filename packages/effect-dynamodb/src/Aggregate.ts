@@ -141,6 +141,7 @@ import * as BlobLedger from "./internal/BlobLedger.js"
 import { entityNaming } from "./internal/BoundQuery.js"
 import * as Capacity from "./internal/Capacity.js"
 import { decodeKeyCursor, encodeKeyCursor } from "./internal/Cursor.js"
+import * as CursorSeal from "./internal/CursorSeal.js"
 import { digest } from "./internal/Digest.js"
 import { offloaded as offloadedCombinator } from "./internal/EntityCombinators.js"
 import {
@@ -6777,7 +6778,9 @@ const makeAggregate = <TSchema extends Schema.Top>(
             // `!== undefined`, as above: an empty string is a cursor no list
             // returned, not a way of saying "from the start".
             const startKey =
-              options?.cursor === undefined ? undefined : decodeKeyCursor(options.cursor)
+              options?.cursor === undefined
+                ? undefined
+                : decodeKeyCursor(yield* CursorSeal.open(options.cursor, aggregateName, "list"))
             if (options?.cursor !== undefined && startKey === undefined) {
               return yield* new ValidationError({
                 entityType: aggregateName,
@@ -6841,7 +6844,7 @@ const makeAggregate = <TSchema extends Schema.Top>(
 
           const cursor = nextKey ? Option.some(encodeKeyCursor(nextKey)) : Option.none()
 
-          return { data: aggregates, cursor }
+          return yield* CursorSeal.sealPage({ data: aggregates, cursor })
         }),
     }),
   )
