@@ -2688,7 +2688,7 @@ export interface EventStream<
    * versions. Stop writers and drain change-feed consumers first. Once fenced,
    * the stream is retired. Each piece deletes the selected versions before its
    * rows, regardless of age. Closing deletes both ends and the snapshot together,
-   * checking that a missing snapshot is still absent. A piece retaining all its
+   * checking for a late snapshot by type. A piece retaining all its
    * pointers needs no store delete or extra fence read.
    *
    * Foreign versions are kept by default. {@link PurgeOptions.deleteForeign}

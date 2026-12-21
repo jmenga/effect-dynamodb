@@ -212,6 +212,17 @@ const absent = (s: Stream, sk: string): TransactWriteItem => ({
   },
 })
 
+// Match reads().snapshot(): another member's row at this key may stay.
+const noSnapshot = (s: Stream): TransactWriteItem => ({
+  ConditionCheck: {
+    TableName: s.table,
+    Key: key(s, s.snapshotSk),
+    ConditionExpression: "attribute_not_exists(#pk) OR #type <> :snapshotType",
+    ExpressionAttributeNames: { "#pk": "pk", "#type": "__edd_e__" },
+    ExpressionAttributeValues: { ":snapshotType": { S: s.member.snapshotType } },
+  },
+})
+
 const marked = (s: Stream, end: End, token: string) => ({
   TableName: s.table,
   Key: keyOf(end.row),
@@ -382,7 +393,7 @@ const deletes = (
     // A snapshot can appear and even acquire this token after our last read.
     // Retry with it inside the fence instead of leaving it behind on a reused id.
     items.push(
-      snapshot === undefined ? absent(s, s.snapshotSk) : deleteSnapshot(s, snapshot, binding.token),
+      snapshot === undefined ? noSnapshot(s) : deleteSnapshot(s, snapshot, binding.token),
       absent(s, s.eventSk(head.version + 1)),
     )
     return items

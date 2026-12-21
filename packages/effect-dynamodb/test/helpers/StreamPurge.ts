@@ -598,6 +598,22 @@ export const suite = (onTable: OnTable, connected: boolean) => {
     ),
   )
 
+  it.effect("a different row type at the snapshot key survives without blocking closing", () =>
+    run((table) =>
+      Effect.gen(function* () {
+        yield* Plain.append(id, [event(1), event(2)], 0)
+        const other = { pk: { S: pk }, sk: { S: snap }, __edd_e__: { S: "other.snapshot" } }
+        const client = yield* DynamoClient
+        yield* client.putItem({ TableName: table, Item: other })
+        expect(yield* Inline.purge(id)).toMatchObject({
+          ...empty,
+          rows: { events: 2, snapshots: 0, commands: 0 },
+        })
+        expect(yield* partition(table)).toEqual([other])
+      }),
+    ),
+  )
+
   it.effect("a first snapshot arriving at closing is fenced and deleted with the ends", () =>
     run((table) =>
       Effect.gen(function* () {
@@ -617,8 +633,9 @@ export const suite = (onTable: OnTable, connected: boolean) => {
           ConditionCheck: {
             TableName: table,
             Key: { pk: { S: pk }, sk: { S: snap } },
-            ConditionExpression: "attribute_not_exists(#pk)",
-            ExpressionAttributeNames: { "#pk": "pk" },
+            ConditionExpression: "attribute_not_exists(#pk) OR #type <> :snapshotType",
+            ExpressionAttributeNames: { "#pk": "pk", "#type": "__edd_e__" },
+            ExpressionAttributeValues: { ":snapshotType": { S: "totals.snapshot" } },
           },
         })
         const token = writes[0]!.TransactItems![0]!.Update!.ExpressionAttributeValues![":token"]
