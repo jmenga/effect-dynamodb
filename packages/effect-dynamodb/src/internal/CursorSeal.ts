@@ -172,7 +172,7 @@ const checkedKey = (id: string, input: KeyInput) =>
       configurationError(
         `Key "${id}" must be a Redacted value of 32 bytes or their base64 or base64url text.`,
       )
-    const bytes = yield* Effect.try({ try: () => keyBytes(input), catch: invalid }).pipe(
+    const bytes = yield* Effect.try({ try: () => keyBytes(input), catch: () => invalid() }).pipe(
       Effect.orDie,
     )
     if (bytes === undefined) return yield* Effect.die(invalid())
@@ -189,7 +189,7 @@ const checkedKey = (id: string, input: KeyInput) =>
         const header = `s1.${id}.`
         return openWith(material, header, text.slice(header.length))
       },
-      catch: failed,
+      catch: () => failed(),
     }).pipe(Effect.orDie)
     if (opened !== check) return yield* Effect.die(failed())
     return material
@@ -245,7 +245,7 @@ export const sealPage = <P extends { readonly cursor: Option.Option<string> }>(
     const text = page.cursor.value
     const sealed = yield* Effect.tryPromise({
       try: () => seal(sealer, text),
-      catch: cryptoFailure,
+      catch: (cause) => cryptoFailure(cause),
     }).pipe(Effect.orDie)
     return { ...page, cursor: Option.some(sealed) }
   })
@@ -281,7 +281,7 @@ export const open = (
     if (key === undefined) return yield* refuse("it was sealed with a key this client doesn't hold")
     const opened = yield* Effect.tryPromise({
       try: () => openWith(key, text.slice(0, end + 1), text.slice(end + 1)),
-      catch: cryptoFailure,
+      catch: (cause) => cryptoFailure(cause),
     }).pipe(Effect.orDie)
     if (opened === undefined) return yield* altered()
     return opened

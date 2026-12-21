@@ -172,6 +172,16 @@ describe("the sealing layer", () => {
     )
   }
 
+  it.effect("reports a wiped key as invalid without retaining the exception", () =>
+    Effect.gen(function* () {
+      const key = Redacted.make(base64)
+      Redacted.wipeUnsafe(key)
+      const error = yield* defect(read(CursorSealing.layer({ keys: { k: key } })))
+      expect(error.message).toMatch(/EDD-9197.*Key "k" must be a Redacted value/)
+      expect(error.cause).toBeUndefined()
+    }),
+  )
+
   it.effect("dies without crypto.subtle, while no setting and disabled need no Web Crypto", () =>
     Effect.gen(function* () {
       vi.stubGlobal("crypto", {})
