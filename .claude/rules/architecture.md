@@ -49,7 +49,7 @@ packages/effect-dynamodb/src/
 │   ├── KeyText136.ts   # (schema pkg) The key texts rows can be under (1.36 and off, 1.37.0 and 1.38.0, on), the inverted form and the valueless marks, for rekey only (#171, #183)
 │   ├── Cursor.ts       # Opaque cursors: legacy btoa(LastEvaluatedKey) and v2 ("v2." + base64url JSON: fingerprint, mode, position)
 │   ├── CursorWire.ts   # Base64 and key representations shared with the planner and rekey
-│   ├── CursorSeal.ts   # Context.Reference, key checks, s1 seal/open via globalThis.crypto and internal bypass
+│   ├── CursorSeal.ts   # Context.Reference, key checks, s1 seal/open via globalThis.crypto, optional Web compression streams and internal bypass
 │   ├── ZOrderCurve.ts  # (schema pkg) Z-order algebra: quantize, MSB-aligned interleave, address bytes, boxes, BIGMIN/LITMAX, capped range plan, prefix segments
 │   ├── Shards.ts       # (schema pkg) Write sharding (#183): FNV-1a-32 shard function with its case fold, the `!<count>.<shard>` marker, ShardSourceError
 │   ├── ShardMerge.ts   # Pure k-way merge of a sharded index's partitions (#183): buffers, boundaries, selection; Query.ts sends the requests
@@ -107,7 +107,7 @@ compression/zlib → node:zlib, Compression (schema pkg, types only)
 Projection → (standalone)
 Errors → effect (Data)
 ConsumedCapacity → internal/Capacity → DynamoClient (service key + types)
-CursorSealing → internal/CursorSeal → internal/CursorWire, effect, ValidationError, globalThis.crypto
+CursorSealing → internal/CursorSeal → internal/CursorWire, effect, ValidationError, globalThis.crypto, globalThis.CompressionStream / DecompressionStream
 Query / Aggregate → internal/Cursor (legacy and v2), internal/CursorSeal (page boundary)
 DynamoClient / EventStore → internal/CursorSeal (bind requirement / discarded head cursors)
 Entity, Query, Batch, Transaction, Aggregate, EventStore, ProjectionEngine, BoundVectorQuery, CheckpointStore → internal/Capacity (`Capacity.client` — never the raw DynamoClient)

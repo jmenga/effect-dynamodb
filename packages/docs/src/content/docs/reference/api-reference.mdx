@@ -1151,11 +1151,13 @@ Import `CursorSealing` from `effect-dynamodb`. See [Sealed cursors](/effect-dyna
 | Type | Fields or values |
 | --- | --- |
 | `KeyInput` | `Redacted<string>` (base64 or base64url) or `Redacted<Uint8Array>`, exactly 32 decoded bytes |
-| `Options<K extends string = string>` | `keys: Readonly<Record<K, KeyInput>>`, `seal?: NoInfer<K>`, `acceptUnsealed?: boolean` |
-| `ConfigOptions` | `keys` is a record of `Config<Redacted<string>>` or one `Config<Readonly<Record<string, Redacted<string>>>>`. Optional `seal: Config<string>` and `acceptUnsealed: Config<boolean>` |
+| `Options<K extends string = string>` | `keys: Readonly<Record<K, KeyInput>>`, `seal?: NoInfer<K>`, `acceptUnsealed?: boolean`, `compress?: boolean` |
+| `ConfigOptions` | `keys` is a record of `Config<Redacted<string>>` or one `Config<Readonly<Record<string, Redacted<string>>>>`. Optional `seal?: Config<string>`, `acceptUnsealed?: Config<boolean>` and `compress?: Config<boolean>` |
 | `Status` | `sealsWith: Option<string>`, `opens: ReadonlyArray<string>`, `acceptsUnsealed: boolean` |
 
 Every listed key opens cursors. Key IDs match `[A-Za-z0-9_-]{1,32}`. Omit `seal` to emit original cursors and accept both formats. Selecting a sealing key rejects unsealed input by default. Set `acceptUnsealed: true` for a migration window. A bound client retains an explicit setting, or inherits the operation's setting if none was bound. Bound operations keep `R = never`.
+
+`compress` defaults to `false`. With `true`, the layer tests Web deflate and inflate at startup and writers compress before sealing only when strictly smaller. Readers always accept compressed cursors with a listed key. They verify the tag before inflating and refuse output past 1 MiB with `EDD-9094`. A compression stream failure dies with `EDD-9197`. [Leave compression off](/effect-dynamodb/guides/cursor-sealing/#compressing-sealed-cursors) if callers can choose key text alongside hidden keys in a sharded cursor. The length can reveal matches.
 
 Use one configuration record to distribute opening keys without naming each ID in code. In this example the configuration provider must supply all three values.
 

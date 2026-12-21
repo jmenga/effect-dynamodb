@@ -86,8 +86,8 @@ const AppLayer = Layer.mergeAll(
 
 | Export | Type | Meaning |
 |---|---|---|
-| `CursorSealing.layer(options)` | `Layer<never>` | Imports the keys (async, Web Crypto), seals and opens one test cursor with each, and provides the setting. A configuration or runtime it can't use is the defect `EDD-9197` when the layer is built (§9.2) |
-| `CursorSealing.layerConfig(options)` | `Layer<never, ConfigError>` | The same, each field a `Config`: `keys` either a record of `Config<Redacted<string>>` or one `Config` of the whole record (`Config.Record` in effect 4.2), so adding or dropping a rotation key can be a configuration change, not a code change; `seal` and `acceptUnsealed` optional configs (an absent `acceptUnsealed` takes `layer`'s default). When given, `seal` is a `Config<string>` that configuration alone can't leave unset. Moving from open only (M1) to sealing (M2) adds the field, a code change (accepting a `Config<Option<string>>` there would be additive later). A missing value is the `ConfigError`; a value it can't use is `EDD-9197` |
+| `CursorSealing.layer(options)` | `Layer<never>` | Imports the keys (async, Web Crypto), seals and opens one test cursor with each, checks deflate and inflate when `compress: true`, and provides the setting. A configuration or runtime it can't use is the defect `EDD-9197` when the layer is built (§9.2) |
+| `CursorSealing.layerConfig(options)` | `Layer<never, ConfigError>` | The same, with a `Config` per field. Supply `keys` as a record of `Config<Redacted<string>>` or one `Config` of the whole record (`Config.Record` in effect 4.2), so adding or dropping a rotation key can be a configuration change. Omit `acceptUnsealed` or `compress` (both `Config<boolean>`) for the defaults below. When given, `seal` is a `Config<string>` that configuration alone can't leave unset. Moving from open only (M1) to sealing (M2) adds the field, a code change (accepting a `Config<Option<string>>` there would be additive later). A missing configured value is a `ConfigError`. An unusable setting is `EDD-9197` |
 | `CursorSealing.disabled` | `Layer<never>` | Pins "no sealing" where it is provided: a client bound under it neither seals nor opens, whatever is ambient when it runs (§4) |
 | `CursorSealing.status` | `Effect<CursorSealing.Status>` | The setting in force in the current fiber, without key material: `{ sealsWith: Option<string>, opens: ReadonlyArray<string>, acceptsUnsealed: boolean }` (§4.3) |
 | `CursorSealing.Options`, `ConfigOptions`, `KeyInput`, `Status` | types | `KeyInput = Redacted<string> \| Redacted<Uint8Array>` |
@@ -97,6 +97,7 @@ type Options<K extends string = string> = {
   readonly keys: { readonly [id in K]: KeyInput }   // every listed key opens
   readonly seal?: NoInfer<K>                        // the key that seals; absent = open only
   readonly acceptUnsealed?: boolean                 // default: true without seal, false with it
+  readonly compress?: boolean                       // default: false, affects sealing only
 }
 ```
 
@@ -161,7 +162,7 @@ or merged beside the client layer, it reads the value. The guide's answer:
   `None` in an environment that must seal.
 - In an integration test, assert that a returned cursor starts with `s1.`.
 
-## 5. Crypto
+## 5. Crypto and compression
 
 | Item | Choice |
 |---|---|
@@ -171,6 +172,7 @@ or merged beside the client layer, it reads the value. The guide's answer:
 | Associated data | The envelope header's ASCII bytes, `s1.<kid>.`: binds the format version and the key id |
 | Randomness | `crypto.getRandomValues`, as `DefaultCrypto` already uses for `SecureRandom` |
 | Key import | `importKey("raw", bytes, "HKDF", false, ["deriveKey"])`: non-extractable, once, when the layer is built |
+| Optional compression (OD3) | zlib deflate (RFC 1950) of the complete original plaintext before encryption, via `new globalThis.CompressionStream("deflate")`. After authentication, use `new globalThis.DecompressionStream("deflate")` to open form `0x03` |
 | Cost | Measured on Node 26 (Web Crypto, a 210-byte cursor): about 20 µs a seal and 19 µs an open (HKDF + AES-GCM), against 10.8 µs a seal for a direct AES-GCM key. Nothing is sent |
 
 **The per-key limit.** With a random 96-bit nonce under one key, NIST SP 800-38D §8.3 caps the key at
@@ -195,6 +197,13 @@ start-up (`EDD-9197`). A Web Crypto rejection after that, which those checks mak
 fault rather than a configuration one, is the run-time defect of §9.3. Without the layer nothing
 needs `crypto.subtle`.
 
+**Compression is off by default.** With `compress: true`, the layer also deflates and inflates a
+fixed text once, even in open-only mode. A missing stream, a failure or a changed result is
+`EDD-9197` at start-up. Readers with compression off need no streams until they open a compressed
+cursor. At that point a runtime that can't inflate dies with `EDD-9197` (§9.3). These are Web
+standards, independent of the packed-storage compressors. The main entry imports no platform codec.
+Before enabling compression, check the length side channel in named limit 20.
+
 ## 6. Envelope and size
 
 ```
@@ -204,17 +213,33 @@ s1.<kid>.<base64url, unpadded: salt (16) ‖ ciphertext ‖ tag (16)>
 - `s1` is the format version. A later format takes `s2`.
 - `kid` is the key id, `[A-Za-z0-9_-]{1,32}`, in the clear (it picks the key) and authenticated
   (it is in the associated data).
-- The plaintext is one form byte and the bytes the library's cursor text decodes to: `0x00` =
-  legacy (the bytes of `atob(text)`, rebuilt as `btoa`), `0x02` = v2 (the base64url payload after
-  `v2.`, decoded, rebuilt as `"v2." + base64url`), `0x01` = the text's UTF-8 bytes as they are.
-  Sealing checks that the compact form rebuilds the text exactly and falls back to `0x01` otherwise
-  (never for text the library emits), so **the opened text is always byte for byte the text the
-  library would have emitted unsealed**. Everything downstream (`resume`, `resumeFanOut`, the
-  planners' `start`, `decodeKeyCursor`) sees 1.52.0's text and doesn't change.
+- The first byte of the plaintext identifies its form. It is encrypted with the payload.
+  All four forms use the same envelope.
 - Every character is in `[A-Za-z0-9._-]`: URL-safe, which the legacy cursor (`+`, `/`, `=`) isn't.
 
-**Size.** For a cursor whose text decodes to n bytes, the sealed length is `4 + |kid| + ⌈4(n + 33)/3⌉`.
-A legacy cursor is `4⌈n/3⌉`, so sealing adds about 48 + |kid| characters, whatever the cursor.
+| Form | Bytes after the form byte | Rebuild after verifying the tag |
+|---|---|---|
+| `0x00` | Legacy cursor decoded by `atob` | `btoa` |
+| `0x01` | Complete cursor text as UTF-8 | Decode UTF-8 verbatim |
+| `0x02` | Decoded base64url payload following `v2.` | `"v2." + base64url` |
+| `0x03` | zlib deflate of one of the above, **including its form byte** | Inflate once, then rebuild the inner form |
+
+Sealing first builds `0x00` or `0x02` if the result rebuilds exactly, otherwise `0x01`. With
+`compress` absent or false, that is the plaintext. With `compress: true`, use `0x03` only if
+the deflated payload **plus** the outer form byte is strictly smaller. A tie keeps the original
+form. A plaintext larger than the inflate limit stays in its original form so every emitted
+cursor can be reopened.
+
+Every mode that opens sealed cursors (M1 to M3) accepts all four forms regardless of `compress`.
+Authenticate before constructing the inflater. Count output as it arrives, including the inner
+form byte, and stop past 1 MiB (1,048,576 bytes). An over-limit or unknown inner form, including
+another `0x03`, is the "doesn't open" refusal (§9.1). **The opened text is always byte for byte
+the text the library would have emitted unsealed.** Everything downstream (`resume`, `resumeFanOut`,
+the planners' `start`, `decodeKeyCursor`) sees 1.52.0's text and doesn't change.
+
+**Size.** For n bytes after the outer form byte, the sealed length is `4 + |kid| + ⌈4(n + 33)/3⌉`.
+For `0x03`, n is the size of the zlib stream. Without compression a legacy cursor is `4⌈n/3⌉`,
+so sealing adds about 48 + |kid| characters. The first table has compression off.
 
 | Cursor | Unsealed | Sealed, kid `k1` | Added |
 |---|---|---|---|
@@ -229,6 +254,21 @@ The synthetic rows were sealed with Web Crypto; the DynamoDB Local row is the re
 formula. The kid `2026-12` adds 5 characters. Alternatives measured: a random 12-byte nonce instead
 of the salt saves 5 to 6 characters (and costs the 2^32 limit); sealing the cursor text as it is,
 base64 inside base64, makes the short-key GSI cursor 374 instead of 292.
+
+**Measured sharded cursors.** These are character counts for the same positions in each column,
+using key ID `k1` and Node 26.13.1's Web streams. The fixture in
+`test/CursorSealing.compression.test.ts` uses 2,000 devices with deterministic 36-character IDs.
+Each partition examines one row that the filter drops, so **every** position holds a key. The
+short synthetic keys in the first table are a different example.
+
+| Sharded v2 cursor | 8 partitions | 20 partitions | 64 partitions |
+|---|---:|---:|---:|
+| Unsealed | 2,890 | 7,114 | 22,602 |
+| Sealed, compression off | 2,937 | 7,161 | 22,649 |
+| Sealed, `compress: true` | 552 | 1,002 | 2,738 |
+
+Key text and the runtime's deflate implementation affect the compressed lengths. The tests bound
+the sizes and compare resume requests, leaving the exact compressed bytes to the runtime.
 
 ## 7. Emitters and acceptors
 
@@ -319,6 +359,8 @@ Nothing leaks.
 
 **Adoption.** Upgrade the library (M0, same cursor bytes). Deploy M1 to every instance. Then M2 (cursors
 issued before sealing still resume). After the longest time a client may hold a cursor, M3.
+Form `0x03` ships with the first sealing release. Once all readers can inflate (§5), changing
+`compress` needs no additional rollout step. Readers still inflate outstanding cursors after it is off.
 
 **Rotation** uses the same two steps. Add the new key to `keys` everywhere, still sealing with the old
 one. Then point `seal` at the new key. After the cursor lifetime, drop the old key; a cursor sealed
@@ -346,10 +388,12 @@ The `ValidationError` every resume refusal already is: `EDD-9094`, operation `qu
 | Doesn't open | `[EDD-9094] The cursor can't be opened: it was altered, or sealed with other key bytes.` |
 | Unsealed refused | `[EDD-9094] The cursor can't be opened: it isn't sealed, and this client accepts only sealed cursors.` |
 
+- An authenticated `0x03` whose output exceeds 1 MiB or whose inner form can't be rebuilt has the
+  same "doesn't open" refusal, before any request. A runtime failure to inflate is a defect (§9.3).
 - Nothing from the cursor is echoed: not its text, its kid, its length or any opened byte. The
   rejection of `decrypt` (`OperationError`, the tag didn't verify) is discarded, never kept as
-  `cause`. Only `decrypt` can fail because of the cursor: `deriveKey` takes any 16-byte salt, so its
-  rejection is the environment's (§9.3), never a "doesn't open".
+  `cause`. Of the Web Crypto operations, only `decrypt` can fail because of the cursor.
+  `deriveKey` takes any 16-byte salt, so its rejection is an environment fault (§9.3).
 - A cursor that opens and then doesn't belong to the query is refused by the existing checks with
   their existing texts. Those interpolate no key value. One of them names the plan mode the cursor
   recorded (`its plan (skip-scan) can't continue as jump`): opened content, but one of seven fixed
@@ -364,11 +408,11 @@ A defect when `CursorSealing.layer` or `layerConfig` is built, naming the proble
 isn't exactly 32 bytes (text that isn't base64 or base64url of 32 bytes, or a `Uint8Array` of
 another length); `seal` naming an id not in `keys`; `acceptUnsealed: false` without `seal` (a
 client that would refuse its own cursors); `importKey` failing; the test seal and open of a fixed
-text with each key (§5) failing or not giving the text back. A defect, as `EDD-9182`'s
-`ShardLayouts` misuse is: a deploy with a bad key, or a runtime without HKDF or AES-GCM, fails on
-start, not on the first page.
+text with each key (§5) failing or not giving the text back. A non-boolean `compress` also fails.
+When `compress: true`, the start-up deflate and inflate must return the fixed text unchanged.
+As with `EDD-9182` for `ShardLayouts`, this catches a bad deployment at start-up.
 
-### 9.3 Web Crypto failing at run time: the defect `EDD-9197`
+### 9.3 Web Crypto or compression failing at run time (`EDD-9197`)
 
 After a layer is built, a rejection of `getRandomValues`, `deriveKey` or `encrypt` while sealing, or of
 `deriveKey` while opening, is a defect (`Effect.die`) whose message is the fixed sentence
@@ -379,6 +423,10 @@ fail open exactly where sealing was asked for. Not a typed failure either: no er
 nothing the caller sent caused it. The start-up check (§9.2) runs the same operations, so this is
 an environment fault (a runtime that withdrew Web Crypto, a broken polyfill), not a case to handle
 (named limit 16). The registry row of `EDD-9197` covers both raise sites.
+
+A failure of deflate while sealing or inflate after authentication is also a defect, with a
+fixed `[EDD-9197]` message identifying the operation and the original error as `cause`. This
+includes a reader without `compress` whose runtime can't inflate. It returns no page.
 
 ## 10. Cursor bytes and resume requests
 
@@ -458,9 +506,9 @@ cursors stay 1.52.0's text whatever the application provides. Its `invalidCursor
 
 ## 13. Documentation
 
-- New `guides/cursor-sealing.mdx`, backed by `examples/guide-cursor-sealing.ts` (regions: the layer,
-  the modes, rotation, the status check, handling a refusal), and its sidebar entry in
-  `packages/docs/astro.config.mjs`.
+- New `guides/cursor-sealing.mdx`, backed by `examples/guide-cursor-sealing.ts`, and its sidebar
+  entry in `packages/docs/astro.config.mjs`. The example covers the layer, modes, compression and
+  its length risk, rotation, the status check and handling a refusal.
 - `guides/queries.mdx` (Pagination): a "Sealed cursors" paragraph, the four refusal reasons in the
   `EDD-9094` paragraph, and "never compare cursors by text".
 - `guides/aggregates.mdx` (list cursors), `guides/sharding.mdx` and `guides/zorder.mdx`: one line
@@ -529,7 +577,8 @@ Unit (`test/CursorSealing.test.ts` unless named; `it.effect`, recording table or
 15. **Pinned bytes** (`test/CursorBytes152.test.ts`, `test/fixtures/cursors-1.52.0.json` from the
     published 1.52.0): every emitter's cursor and the requests for its first and next pages,
     with no setting, with `disabled` and in M1. Pin counts without a cursor too (§10).
-16. **Same requests:** a resume from a sealed cursor sends the requests of its unsealed text.
+16. **Same requests.** With compression on or off, a resume from a sealed cursor sends the requests
+    of its unsealed text. `CursorBytes152.test.ts` compares every emitter with the published fixture.
 17. **Capacity:** reports identical on and off (`ConsumedCapacity.coverage` cases unchanged).
 18. **Guards:** `test/web-crypto-guard.test.ts`: no `src` file of any package imports `node:crypto`
     or `crypto`, and the repository's own import graph from each package entry (relative specifiers
@@ -553,20 +602,26 @@ Unit (`test/CursorSealing.test.ts` unless named; `it.effect`, recording table or
 21. **Empty string:** `startFrom("")` starts from the beginning in M0 to M3 with no refusal, and
     leaves an earlier `startFrom`'s cursor in place; `list(key, { cursor: "" })` is refused with its
     1.52.0 sentence in M0 to M3.
+22. **Compression (OD3).** `CursorSealing.compression.test.ts` checks all three inner forms, a tie,
+    the original bytes with compression off, readers in M1 to M3, authentication before inflation
+    or any read, both sides of the 1 MiB limit, `layerConfig`, and the sharded lengths and resume
+    requests in §6. The crypto and type suites cover start-up checks, runtime failures and both
+    options' types.
 
 Connected (`test/connected.cursor-sealing.test.ts`, DynamoDB Local): sealed pagination through an
 entity index, a scan, a collection, `.within()`, `.zorder()`, a sharded index and `Aggregate.list`;
 the filtered empty page; two clients with different settings over one table (rotation, M0 refusing a
 sealed cursor); a tampered cursor refused with no request (the recording client or capacity report
 sees none). For plain queries and scans, compare counts with the length of `collect()` from
-the same sealed or unsealed cursor across multiple requests. The example runs.
+the same sealed or unsealed cursor across multiple requests. An open-only client resumes compressed
+query, sharded and aggregate pages. The example runs.
 
 ## 15. Codes
 
 | Code | Raised | Condition |
 |---|---|---|
 | `EDD-9094` (existing) | terminals (`query.startFrom`), `Aggregate.list` (`list`) | gains the four sealing reasons of §9.1 |
-| `EDD-9197` (new) | `CursorSealing.layer` / `layerConfig`, when the layer is built; a terminal sealing or opening a cursor (both defects) | a configuration or runtime the layer can't use, its start-up seal and open included (§9.2); Web Crypto rejecting a seal, or an open's key derivation, after that check passed (§9.3) |
+| `EDD-9197` (new) | `CursorSealing.layer` / `layerConfig` at build or a terminal sealing or opening a cursor (both defects) | Invalid configuration or failed start-up seal and open, including the optional deflate and inflate check (§9.2). At run time a seal, key derivation or compression stream fails (§9.3). |
 
 `EDD-9196` is taken by #308 on a branch in flight; `EDD-9197` is allocated in the registry by this
 commit.
@@ -574,7 +629,7 @@ commit.
 ## 16. Out of scope
 
 Binding a cursor to its query, partition or caller; application context or a pinned range in a cursor
-(the application can seal its own `{ since, cursor }` token); compacting a sharded cursor; `rekey`'s
+(the application can seal its own `{ since, cursor }` token); `rekey`'s
 resume token and `BlobGc.sweepStore`'s `startAfter`; any change to the language service. Each is a decision in §17.
 
 ## 17. Scoping decisions
@@ -770,11 +825,14 @@ opening.
 **Alternatives:** a `cursorContext` carried and authenticated in the envelope.
 **Why:** the issue's suggestion stands: an application can seal its own `{ since, cursor }` token.
 
-### D25. No compaction of sharded cursors (out)
-**Recommendation:** out.
-**Alternatives:** compress the plaintext before sealing.
-**Why:** sealing adds a constant ~48 characters, so a sharded cursor grows by the same as any other;
-compaction is its own change.
+### D25. Opt-in compression before sealing (in via OD3)
+A sharded cursor can exceed a URL budget, and the application can't compress the ciphertext
+afterwards. Set `compress: true` to shorten the plaintext inside the seal (§§5–6). Every reader
+opens the compressed form from the first release.
+
+Compression is opt-in because the length can reveal matches between keys (named limit 20).
+Padding to size buckets still exposes bucket boundaries. Recomposing keys from composites would
+require parsing key text, which is ambiguous with `escapeKeys` off.
 
 ### D26. No language-service change (out)
 **Recommendation:** none.
@@ -882,8 +940,8 @@ Recorded 2026-12-21.
    unsealed).
 3. **No expiry.** A sealed cursor opens for as long as its key is listed; key rotation is the only
    lifetime.
-4. **The key id and the length are visible.** The kid is in the clear, and the length reveals the
-   plaintext's length (for example a sharded cursor's partition count).
+4. **The key id and the length are visible.** The kid is in the clear, and the length reveals how
+   many bytes went into encryption, after compression if used (see limit 20).
 5. **Fails open, unless required.** A client that never sees the setting emits plaintext cursors
    silently. `DynamoClient.make({ requireSealedCursors: true })` (OD1) makes a bound client die at bind
    instead; an unbound `Query` / `Entity` call has no such check, and `status` plus the guide's recipe
@@ -899,8 +957,8 @@ Recorded 2026-12-21.
    accepted, as on 1.52.0, within what the query reads.
 10. **A skipped rollout step restarts paging.** An instance in M0, or on 1.52.0, refuses a sealed
     cursor; its clients restart their paging. Nothing leaks.
-11. **No length cap.** An incoming cursor of any length is base64-decoded and decrypted (about 20 µs
-    for a typical cursor), as an unsealed one is parsed today; the application's HTTP limits bound it.
+11. **No input length cap.** The application's HTTP limits bound incoming cursor text. The 1 MiB
+    limit applies only to the output of inflating an authenticated `0x03` (§6).
 12. **Web Crypto required to seal.** A runtime without `crypto.subtle`, or whose `crypto.subtle`
     lacks HKDF or AES-GCM (Node 18 without its flag, an insecure browser context), can't build the
     layer (`EDD-9197`, found by the start-up seal and open); without the layer it runs as today.
@@ -911,9 +969,9 @@ Recorded 2026-12-21.
 15. **`count` under `filterBy` opens twice.** It prepares twice today (`countCore`, then
     `collectCore`), so a sealed cursor is opened twice there: about 20 µs more local work, no request
     added or changed (§7).
-16. **Web Crypto failing after start-up is a defect.** A rejection the start-up check didn't foresee
-    (a runtime that withdrew Web Crypto, a broken polyfill) fails the terminal as `[EDD-9197]`: the
-    page read is not returned, and no unsealed cursor is (§9.3).
+16. **Web Crypto or compression failing at run time is a defect.** A failed seal, key derivation,
+    deflate or inflate dies with `[EDD-9197]`. This includes an open-only reader that can't inflate.
+    No page or unsealed cursor is returned (§9.3).
 17. **A stream keeps the setting where it was built.** A `paginate` stream opens its cursor under the
     setting in force where the stream was built: a bound one under its binding's (or, bound without
     one, the consuming fiber's, where a bound stream is built); an unbound `Query.paginate` under the
@@ -927,3 +985,10 @@ Recorded 2026-12-21.
     base64url, wire keys) is imported by the codec, the seal, `RangePlanner` and `Rekey` without a
     guard. A new page path must return its cursor through `Query.execute` or call
     `CursorSeal.sealPage` itself. The guard can't see one that builds text from the wire helpers.
+20. **The length side channel.** With `compress: true` the sealed length depends on what the keys
+    say, not only on their length (compression before encryption, as CRIME and BREACH exploit).
+    A caller who can choose key text that lands in the same cursor as a key it wasn't given
+    (a sharded cursor holds one key per partition) can page repeatedly and watch the length.
+    The effect measured on a 20-partition cursor was a few bytes between no match and a full match,
+    under about ±10 bytes of noise. A plain cursor holds one key and isn't exposed. Leave compression
+    off when caller-chosen and hidden keys can share a cursor.

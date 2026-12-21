@@ -134,7 +134,7 @@ const program = Effect.gen(function* () {
   // #endregion
 
   const optional = DynamoClient.make({ entities: { Devices } })
-  const read = (setting: Layer.Layer<never>, requireSealing: boolean) =>
+  const read = <E>(setting: Layer.Layer<never, E>, requireSealing: boolean) =>
     Effect.gen(function* () {
       const client = requireSealing ? yield* bind : yield* optional
       return client.entities.Devices.byAccount({ accountId: "a-1" }).limit(2)
@@ -153,6 +153,26 @@ const program = Effect.gen(function* () {
   yield* writer.startFrom(sealed).fetch()
   const refused = yield* Effect.flip(writer.startFrom(oldCursor).fetch())
   check(refused._tag === "ValidationError", "Strict readers refuse unsealed cursors")
+
+  // #region compression
+  // Leave compression off if caller-chosen and hidden keys can share a cursor.
+  const compressed = CursorSealing.layer({ keys, seal: "k1", compress: true })
+  const compressedFromConfig = CursorSealing.layerConfig({
+    keys: { k1: Config.Redacted("CURSOR_KEY_1") },
+    seal: Config.String("CURSOR_SEAL_KEY"),
+    compress: Config.Boolean("CURSOR_COMPRESS").pipe(Config.withDefault(false)),
+  })
+  // #endregion
+
+  const original = Option.getOrThrow((yield* writer.fetch()).cursor)
+  for (const setting of [compressed, compressedFromConfig]) {
+    const query = yield* read(setting, true)
+    const shorter = Option.getOrThrow((yield* query.fetch()).cursor)
+    check(shorter.startsWith("s1.k1.") && shorter.length < original.length, "Expected a shorter seal")
+    const resumed = yield* writer.startFrom(shorter).fetch()
+    check(resumed.items.map((d) => d.deviceId).join() === "d-02,d-03", "Expected the same next page")
+  }
+  yield* Console.log("Resumed compressed cursors with compression off.")
 
   // #region rotation
   const both = { ...keys, k2: yield* Config.Redacted("CURSOR_KEY_2") }
@@ -185,6 +205,7 @@ const demoConfig = ConfigProvider.layer(
     CURSOR_SEAL_KEY: "k1",
     CURSOR_KEYS: demoKeys,
     CURSOR_ACCEPT_UNSEALED: "false",
+    CURSOR_COMPRESS: "true",
   }),
 )
 

@@ -10,4 +10,6 @@ Seal page cursors with application keys so clients cannot read the key of a filt
 
 For rolling deployments, give all readers the keys before choosing a sealing key. Use `acceptUnsealed: true` while old cursors are still in use. Without the layer, cursors keep their existing format.
 
+Set `compress: true` to shorten sealed cursors when possible. Leave it off when caller-chosen and hidden keys can share a cursor, since its length can reveal matches.
+
 On plain queries and scans, `count()` now resumes from a `startFrom` cursor. Previously it counted from the beginning.

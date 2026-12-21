@@ -25,9 +25,9 @@ export type Options<K extends string = string> = {
   /** Accept old cursors during migration. Defaults to false when sealing, true otherwise. */
   readonly acceptUnsealed?: boolean
   /**
-   * Compress before sealing only when smaller. Off by default. Leave off if a
-   * caller can choose key text alongside a hidden key in a multi-key cursor:
-   * the sealed length can reveal matches. Every reader opens both forms.
+   * Compress before sealing only when smaller. Off by default. Every reader
+   * opens both forms. Leave off if a caller can choose key text alongside a
+   * hidden key in a multi-key cursor. The sealed length can reveal matches.
    */
   readonly compress?: boolean
 }

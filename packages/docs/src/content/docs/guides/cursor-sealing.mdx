@@ -100,6 +100,28 @@ Every sealed input requires a listed key with the right bytes. The default for `
 
 For a new deployment you can start in M3. If you roll back, keep readers that can open the keys used by outstanding cursors.
 
+## Compressing sealed cursors
+
+A sharded cursor can hold a key for every partition. If that makes your URLs too long, `compress: true` lets the writer compress the position before sealing. In one 20-partition test the sealed cursor shrank from 7,161 to 1,002 characters. The savings depend on your keys.
+
+**Leave compression off if callers can choose key text that shares a cursor with a key they weren't given.** For example, a sharded query can put a caller's device ID in one position and the ID of a filtered-out device in another. Matches between the IDs can shorten the compressed cursor. A caller who pages repeatedly can see those length changes even though the keys are encrypted. A plain cursor holds one key, so it doesn't expose this comparison between rows.
+
+Compression is off by default. To enable it, use one of these layers in place of `Sealing` where the client binds. The second reads `CURSOR_COMPRESS` from configuration and defaults to `false` if the value is missing.
+
+```typescript region="compression" example="guide-cursor-sealing.ts"
+// Leave compression off if caller-chosen and hidden keys can share a cursor.
+const compressed = CursorSealing.layer({ keys, seal: "k1", compress: true })
+const compressedFromConfig = CursorSealing.layerConfig({
+  keys: { k1: Config.Redacted("CURSOR_KEY_1") },
+  seal: Config.String("CURSOR_SEAL_KEY"),
+  compress: Config.Boolean("CURSOR_COMPRESS").pipe(Config.withDefault(false)),
+})
+```
+
+The writer uses the compressed form only when it is strictly smaller. All readers with the key can open it, even in M1 or after you turn compression off. There is no extra rollout step. Check that every reader's runtime supports `DecompressionStream("deflate")`. With compression enabled, the layer tests both `CompressionStream("deflate")` and `DecompressionStream("deflate")` at startup.
+
+Readers authenticate the cursor before inflating it. More than 1 MiB of inflated output causes the usual `EDD-9094` refusal. A missing or broken compression stream causes the defect `EDD-9197`, including on a reader that first needs to inflate at run time.
+
 ## Rotating keys
 
 Use fresh bytes and a new ID for each rotation. Keep the bind requirement on for all three deployments.
@@ -160,6 +182,6 @@ The workflow store pins its own server-held cursors to `disabled` so it can dete
 
 - **Access control stays in the application.** A valid cursor can be replayed or presented to another query. Sealing does not bind it to a query, partition or caller. Authorize every request and keep tenant constraints on every read.
 - **The server sees the key.** DynamoDB still receives `ExclusiveStartKey`. SDK middleware or a decorated client that logs requests can record it. The library's `onRequest` event omits it. Keep cursors and secrets out of application logs.
-- **The ID and length are visible.** The URL-safe envelope is `s1.<id>.<payload>`. For a position of `n` decoded bytes, its length is `4 + id.length + ceil(4 * (n + 33) / 3)` characters. Budget about 48 extra characters plus the ID for an original base64 cursor. A sharded cursor still grows with the number of positions. Set input limits at the HTTP boundary. The library has no cursor length cap.
+- **The ID and length are visible.** The URL-safe envelope is `s1.<id>.<payload>`. Without compression, for a position of `n` decoded bytes, its length is `4 + id.length + ceil(4 * (n + 33) / 3)` characters. Budget about 48 extra characters plus the ID for an original base64 cursor. [Compression](#compressing-sealed-cursors) makes length depend on the key text. Set input limits at the HTTP boundary. The library has no cursor input length cap.
 - **The runtime needs Web Crypto.** With a sealing layer, `globalThis.crypto` must provide randomness and `subtle` with HKDF-SHA256 and AES-256-GCM. Each seal uses a fresh 16-byte random salt to derive a single-use key. The authenticated header includes the version and ID. At 2⁴⁸ seals per configured key, the chance of a repeated salt is about 2⁻³³. Count all instances sharing that key when planning rotation.
 - **Keep the keys private.** The imported key is non-extractable. `Redacted` limits accidental display, but a JavaScript string remains in memory until collected. The [runnable example](https://github.com/jmenga/effect-dynamodb/blob/main/packages/effect-dynamodb/examples/guide-cursor-sealing.ts) generates disposable keys for one local run. Use stable secrets shared across your servers.
