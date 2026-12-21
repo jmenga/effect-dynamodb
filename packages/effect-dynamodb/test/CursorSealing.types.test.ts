@@ -38,6 +38,26 @@ describe("CursorSealing types", () => {
     expectTypeOf(CursorSealing.status).toEqualTypeOf<Effect.Effect<CursorSealing.Status>>()
   })
 
+  it("types compression as an optional boolean or boolean configuration", () => {
+    expectTypeOf<CursorSealing.Options["compress"]>().toEqualTypeOf<boolean | undefined>()
+    expectTypeOf<CursorSealing.ConfigOptions["compress"]>().toEqualTypeOf<
+      Config.Config<boolean> | undefined
+    >()
+    expectTypeOf(CursorSealing.layer({ keys, seal: "b", compress: true })).toEqualTypeOf<
+      Layer.Layer<never>
+    >()
+    const ring = { a: Config.Redacted("KEY") }
+    expectTypeOf(
+      CursorSealing.layerConfig({ keys: ring, compress: Config.Boolean("COMPRESS") }),
+    ).toEqualTypeOf<Layer.Layer<never, Config.ConfigError>>()
+    // @ts-expect-error — the direct option takes a boolean
+    CursorSealing.layer({ keys, compress: "true" })
+    // @ts-expect-error — the configuration must produce a boolean
+    CursorSealing.layerConfig({ keys: ring, compress: Config.String("COMPRESS") })
+    // @ts-expect-error — compression cannot widen the key IDs
+    CursorSealing.layer({ keys, seal: "c", compress: true })
+  })
+
   it.effect("accepts the boolean option on every overload and keeps bound R and E", () => {
     const { layer } = recording()
     return Effect.gen(function* () {

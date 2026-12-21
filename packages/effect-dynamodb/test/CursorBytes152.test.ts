@@ -45,6 +45,7 @@ describe("1.52.0 page cursors, requests and refusals", () => {
     ["no setting", Layer.empty],
     ["disabled", CursorSealing.disabled],
     ["open only", CursorSealing.layer({ keys })],
+    ["open only with compress", CursorSealing.layer({ keys, compress: true })],
   ] as const) {
     it.effect(mode, () => {
       const { layer, table } = recording()
@@ -58,12 +59,18 @@ describe("1.52.0 page cursors, requests and refusals", () => {
     })
   }
 
-  for (const acceptUnsealed of [true, false]) {
+  for (const options of [
+    { acceptUnsealed: true },
+    { acceptUnsealed: false },
+    { acceptUnsealed: true, compress: true },
+    { acceptUnsealed: false, compress: true },
+  ]) {
+    const mode = options.compress ? "compressed and sealed" : "sealed"
     it.effect(
-      `sealed (acceptUnsealed: ${acceptUnsealed}) opens to the same bytes and resumes with the same requests`,
+      `${mode} (acceptUnsealed: ${options.acceptUnsealed}) opens to the same bytes and resumes with the same requests`,
       () => {
         const { layer, table } = recording()
-        const setting = CursorSealing.layer({ keys, seal: "k1", acceptUnsealed })
+        const setting = CursorSealing.layer({ keys, seal: "k1", ...options })
         return Effect.gen(function* () {
           const db = yield* bind
           yield* populate(db)
@@ -77,7 +84,7 @@ describe("1.52.0 page cursors, requests and refusals", () => {
               JSON.stringify(published.cases[i]),
             )
           }
-          if (acceptUnsealed) {
+          if (options.acceptUnsealed) {
             expect(JSON.stringify(actual.refusals)).toBe(JSON.stringify(published.refusals))
           }
         }).pipe(Effect.provide(Layer.merge(layer, setting), { local: true }))

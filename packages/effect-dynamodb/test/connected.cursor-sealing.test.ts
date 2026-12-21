@@ -149,6 +149,31 @@ it.effect("walks a grouped collection, time series and both aggregate list key f
   }).pipe(provide),
 )
 
+it.effect("an open-only client resumes compressed query, sharded and aggregate cursors", () =>
+  Effect.gen(function* () {
+    const plain = pages(yield* bind)
+    const reader = pages(
+      yield* bind.pipe(Effect.provide(CursorSealing.layer({ keys }), { local: true })),
+    )
+    const ordinary = pages(yield* client("first"))
+    const writer = pages(
+      yield* bind.pipe(
+        Effect.provide(CursorSealing.layer({ keys, seal: "first", compress: true }), {
+          local: true,
+        }),
+      ),
+    )
+    for (const kind of ["empty", "shards", "list", "unicodeList"] as const) {
+      const raw = Option.getOrThrow((yield* plain[kind]()).cursor)
+      const sealed = Option.getOrThrow((yield* ordinary[kind]()).cursor)
+      const compressed = Option.getOrThrow((yield* writer[kind]()).cursor)
+      expect(compressed).toMatch(/^s1\.first\./)
+      expect(compressed.length, kind).toBeLessThan(sealed.length)
+      expect(yield* reader[kind](compressed), kind).toEqual(yield* plain[kind](raw))
+    }
+  }).pipe(provide),
+)
+
 it.effect(
   "continues past the empty page at the request cap and the last returned over-read row",
   () =>

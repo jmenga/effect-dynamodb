@@ -14,6 +14,7 @@ import {
 } from "effect"
 import { afterEach, vi } from "vitest"
 import { CursorSealing, DynamoClient } from "../src/index.js"
+import * as CursorSeal from "../src/internal/CursorSeal.js"
 import { account, bind, gateway, pages, populate, recording } from "./helpers/CursorPages.js"
 
 const bytes = new Uint8Array(32).fill(0xfb)
@@ -160,6 +161,7 @@ describe("the sealing layer", () => {
     ["unknown seal", { keys, seal: "absent" }, "absent"],
     ["non-string seal", { keys, seal: bytes }, "seal key id"],
     ["non-boolean window", { keys, seal: "first", acceptUnsealed: "false" }, "acceptUnsealed"],
+    ["non-boolean compression", { keys, seal: "first", compress: "false" }, "compress"],
     ["incompatible window", { keys, acceptUnsealed: false }, "acceptUnsealed"],
     ["short bytes", { keys: { k: Redacted.make(new Uint8Array(31)) } }, '"k"'],
     ["long bytes", { keys: { k: Redacted.make(new Uint8Array(33)) } }, '"k"'],
@@ -233,6 +235,96 @@ describe("the sealing layer", () => {
       }),
     )
   }
+})
+
+describe("compression checks and runtime faults (#309 OD3)", () => {
+  const compressing = CursorSealing.layer({ keys, seal: "first", compress: true })
+  const page = { cursor: Option.some(btoa("device".repeat(100))) }
+
+  for (const stream of ["CompressionStream", "DecompressionStream"] as const) {
+    it.effect(`requires ${stream} at startup only with compress enabled`, () =>
+      Effect.gen(function* () {
+        vi.stubGlobal(stream, undefined)
+        yield* read(sealing)
+        for (const layer of [compressing, CursorSealing.layer({ keys, compress: true })]) {
+          const error = yield* defect(read(layer))
+          expect(error.message).toMatch(/EDD-9197.*deflate and inflate/)
+          expect(error.cause).toBeUndefined()
+        }
+      }),
+    )
+  }
+
+  it.effect("checks that the streams actually return the fixed text", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal(
+        "DecompressionStream",
+        class extends TransformStream {
+          constructor() {
+            super({ transform: (_, output) => output.enqueue(new Uint8Array([65])) })
+          }
+        },
+      )
+      const error = yield* defect(read(compressing))
+      expect(error.message).toMatch(/EDD-9197.*deflate and inflate/)
+    }),
+  )
+
+  it.effect("dies with the deflate failure instead of returning the page", () =>
+    Effect.gen(function* () {
+      const fault = new Error("compression stream unavailable")
+      vi.stubGlobal(
+        "CompressionStream",
+        class {
+          constructor() {
+            throw fault
+          }
+        },
+      )
+      const error = yield* defect(CursorSeal.sealPage(page))
+      expect(error.message).toMatch(/EDD-9197.*deflate/)
+      expect(error.cause).toBe(fault)
+    }).pipe(Effect.provide(compressing, { local: true })),
+  )
+
+  it.effect(
+    "a reader without DecompressionStream dies only when it opens a compressed cursor",
+    () =>
+      Effect.gen(function* () {
+        const sealed = yield* CursorSeal.sealPage(page).pipe(
+          Effect.provide(compressing, { local: true }),
+        )
+        vi.stubGlobal("DecompressionStream", undefined)
+        const error = yield* defect(
+          CursorSeal.open(Option.getOrThrow(sealed.cursor), "Device", "query.startFrom").pipe(
+            Effect.provide(sealing, { local: true }),
+          ),
+        )
+        expect(error.message).toMatch(/EDD-9197.*inflate/)
+        expect(error.cause).toBeInstanceOf(TypeError)
+      }),
+  )
+
+  it.effect("an inflate failure after authentication is a defect even on an open-only reader", () =>
+    Effect.gen(function* () {
+      const sealed = yield* CursorSeal.sealPage(page).pipe(
+        Effect.provide(compressing, { local: true }),
+      )
+      const fault = new Error("decompression stream unavailable")
+      vi.stubGlobal(
+        "DecompressionStream",
+        class extends TransformStream {
+          constructor() {
+            super({ transform: (_, output) => output.error(fault) })
+          }
+        },
+      )
+      const open = CursorSeal.open(Option.getOrThrow(sealed.cursor), "Device", "query.startFrom")
+      const error = yield* defect(open)
+      expect(error.message).toMatch(/EDD-9197.*inflate/)
+      expect(error.cause).toBe(fault)
+    }).pipe(Effect.provide(CursorSealing.layer({ keys }), { local: true })),
+  )
 })
 
 describe("Web Crypto faults after startup", () => {
