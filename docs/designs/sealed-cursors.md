@@ -806,6 +806,22 @@ the client for the server's environment.
 
 ## 18. Owner decisions
 
+Recorded 2026-12-21.
+
+- **OD1 (D9): add the fail-closed option.** `DynamoClient.make({ ..., requireSealedCursors: true })` dies
+  at bind with the defect `[EDD-9198]` when the cursor sealing setting in context where `make` runs has
+  no sealing key (`CursorSealing.status`'s `sealsWith` is `None`: no layer reached the bind,
+  `CursorSealing.disabled`, or an open-only setting). It checks the setting the client captures, so a
+  client that passes binds sealing every cursor it emits. Without the option, `make` is unchanged, and
+  `status` plus the guide's recipe stay as §4.3 describes. This is the one `DynamoClient.make` option
+  the feature adds, on every overload, typed as `boolean`; D7's "no `make` option" is superseded for
+  it alone (the setting still travels as the captured reference). It covers bound clients only: an
+  unbound `Query` / `Entity` call reads the fiber's setting as before (named limit 5). Tests: binds and
+  seals with a sealing key; dies with `EDD-9198` with no layer, with `disabled`, with an open-only
+  setting, and with the layer provided into `DynamoClient.layer` (the §4.3 trap); `false` / absent
+  binds as today; the types accept it on every overload. The guide's §4.3 recipe leads with it.
+- **OD2: every other decision, D1 to D8 and D10 to D30, is approved as recommended.**
+
 ## 19. Named limits
 
 1. **Tamper detection only.** A sealed cursor isn't bound to its query, partition or caller: a client
@@ -818,8 +834,10 @@ the client for the server's environment.
    lifetime.
 4. **The key id and the length are visible.** The kid is in the clear, and the length reveals the
    plaintext's length (for example a sharded cursor's partition count).
-5. **Fails open.** A client that never sees the setting emits plaintext cursors silently; `status`
-   and the guide's recipe are the check (§4.3).
+5. **Fails open, unless required.** A client that never sees the setting emits plaintext cursors
+   silently. `DynamoClient.make({ requireSealedCursors: true })` (OD1) makes a bound client die at bind
+   instead; an unbound `Query` / `Entity` call has no such check, and `status` plus the guide's recipe
+   are the check there (§4.3).
 6. **The per-key bound.** About 2^48 seals a key for a 2^-33 chance of one salt collision, which would
    expose only the two cursors sharing it.
 7. **Key material in memory.** A `Redacted` string can't be wiped; the imported `CryptoKey` is
