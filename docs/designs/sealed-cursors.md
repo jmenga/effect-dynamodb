@@ -834,6 +834,43 @@ Recorded 2026-12-21.
   setting, and with the layer provided into `DynamoClient.layer` (the §4.3 trap); `false` / absent
   binds as today; the types accept it on every overload. The guide's §4.3 recipe leads with it.
 - **OD2: every other decision, D1 to D8 and D10 to D30, is approved as recommended.**
+- **OD3 (reopens D25, from the review comment on #311): opt-in compression inside the seal step.**
+  Sealing makes the cursor ciphertext, so an application can no longer compact it afterwards; a
+  20-partition sharded cursor (about 8 KB sealed) no longer fits a URL. So:
+  - **A fourth plaintext form, `0x03`:** `0x03` ‖ zlib `deflate` (RFC 1950, `CompressionStream("deflate")`,
+    chosen over `deflate-raw` because every runtime with `CompressionStream` has it) of the plaintext
+    today's forms build (its form byte and bytes). Opening verifies the tag first, then inflates, then
+    rebuilds the text exactly as for that inner form, so the opened text is still byte for byte the
+    unsealed text and nothing downstream changes. Inflating stops past 1 MiB of output and that cursor
+    is refused as "doesn't open" (`EDD-9094`); it is defence in depth only, as only the application's
+    keys can produce a form `0x03` body.
+  - **Opening always accepts `0x03`,** with or without the option, in every mode that opens. This fixes
+    the wire format in the first sealing release, so turning compression on later needs no new
+    read-side-first step.
+  - **Sealing with it is opt-in:** `CursorSealing.layer({ ..., compress: true })` and `layerConfig`'s
+    `compress` (a `Config<boolean>`, absent = false). Off (the default), sealing builds exactly the
+    plaintext forms it builds without the option. On, seal deflates and uses `0x03` only when the result
+    is strictly smaller than the uncompressed plaintext.
+  - **Runtime:** `CompressionStream` / `DecompressionStream` are Web standards, so the main entry still
+    never imports `node:zlib` and `R` stays `never`. With `compress: true` the layer's start-up check
+    also deflates and inflates a fixed text, and a failure is the defect `EDD-9197`. Without it, a
+    runtime that can't inflate fails opening a `0x03` cursor as the run-time defect of §9.3 (`EDD-9197`
+    with the error as `cause`), never as an unsealed fallback.
+  - **New named limit, the length side channel:** with `compress: true` the sealed length depends on what
+    the keys say, not only on their length (compression before encryption, as CRIME and BREACH
+    exploit). A caller who can choose key text that lands in the same cursor as a key it wasn't given
+    (a sharded cursor holds one key per partition) can page repeatedly and watch the length: measured
+    on a 20-partition cursor, a few bytes between no match and a full match, under about ±10 bytes of
+    noise. A plain cursor holds one key and isn't exposed. The guide says when not to enable it.
+    Padding to size buckets was considered and rejected (boundary probing defeats it), as was a
+    compact form recomposing keys from composites (it needs key text parsed, which the library never
+    does and which is ambiguous with `escapeKeys` off).
+  - **Tests:** each inner form round trips through `0x03` to the same text; seal picks `0x03` only when
+    smaller; `compress` off never emits `0x03`; a layer without `compress` opens a `0x03` cursor; a
+    20-partition sharded cursor sealed with `compress` is under a pinned length; an altered `0x03`
+    cursor is refused with `EDD-9094` before inflating and before any request; an over-cap inflation is
+    refused; a resume from a `0x03` cursor sends the requests of its unsealed text; the start-up check
+    failing gives `EDD-9197`; `layerConfig`'s `compress` and the types.
 
 ## 19. Named limits
 
