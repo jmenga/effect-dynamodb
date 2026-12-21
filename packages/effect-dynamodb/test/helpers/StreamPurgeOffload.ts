@@ -2,6 +2,7 @@
 import { expect, it } from "@effect/vitest"
 import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import { isAwsTransactionCancelled } from "@effect-dynamodb/schema/Errors.js"
+import * as BlobPointer from "@effect-dynamodb/schema/internal/BlobPointer.js"
 import { crc64nvme } from "@effect-dynamodb/schema/internal/Crc64Nvme.js"
 import { Cause, Context, Effect, Exit, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
@@ -689,6 +690,67 @@ export const offloadSuite = (
       }),
     ),
   )
+
+  for (const reason of [
+    "an empty version",
+    "a non-library key",
+    "a filename after the hashes",
+  ] as const) {
+    it.effect(`deleteForeign keeps and reports a foreign pointer with ${reason}`, () =>
+      onCopy(({ table, store, sourcePrefix, foreign }) =>
+        Effect.gen(function* () {
+          // Exercise a middle piece and the closing, both with valid deletes alongside.
+          const middle = reason === "an empty version"
+          const row = (yield* stored(table, middle ? sk(2) : snap))!
+          const field = middle ? "data" : "state"
+          const original = pointerOf(row[field])!
+          const target = middle
+            ? original.ref
+            : yield* upload(
+                store,
+                reason === "a non-library key"
+                  ? `${sourcePrefix}report.json`
+                  : `${original.ref.key}.json`,
+              )
+          expect(target.version).not.toBe("")
+          const ref = middle ? { key: target.key, version: "" } : target
+          const pointer = BlobPointer.make({ ...original, ref })
+          if (typeof pointer === "string") return yield* Effect.die(pointer)
+          const client = yield* DynamoClient
+          yield* client.putItem({
+            TableName: table,
+            Item: { ...row, [field]: { B: BlobPointer.encode(pointer) } },
+          })
+          const sent: Array<BlobRef> = []
+          const report = yield* Files.purge(id, { deleteForeign: true }).pipe(
+            Effect.provideService(BlobStore, {
+              ...store,
+              delete: (refs) => {
+                sent.push(...refs)
+                return store.delete(refs)
+              },
+            }),
+          )
+          // A version can survive under an S3 delete marker. It must still be current.
+          expect(yield* Stream.runCollect(store.list!(target.key))).toMatchObject([
+            { ref: target, isLatest: true },
+          ])
+          expect(sent).not.toContainEqual(ref)
+          expect(sent).toHaveLength(5)
+          expect(sent).toEqual(
+            expect.arrayContaining(foreign.filter((f) => f.key !== original.ref.key)),
+          )
+          expect(report).toEqual({
+            ...empty,
+            rows: { events: 5, snapshots: 1, commands: 0 },
+            versions: { listed: 0, deleted: 5, retainedYoung: 0 },
+            foreign: [ref],
+          })
+          expect(yield* partition(table)).toEqual([])
+        }),
+      ),
+    )
+  }
 
   it.effect("a stale opted-in purge leaves a replacement's foreign versions alone", () =>
     onTable((source) =>

@@ -19,7 +19,7 @@ import type { DynamoClient, DynamoClientError, DynamoClientService } from "../Dy
 import type { PurgeOptions, PurgeReport } from "../EventStore.js"
 import { toAttributeMap } from "../Marshaller.js"
 import { blobError } from "./BlobCalls.js"
-import { STREAM_FAMILY_SK } from "./BlobKeys.js"
+import { HASHED_KEY_BYTES, STREAM_FAMILY_SK } from "./BlobKeys.js"
 import * as Capacity from "./Capacity.js"
 import * as Gc from "./GcSupport.js"
 import { BASE_DELAY_MS, MAX_RETRIES } from "./Hydrate.js"
@@ -61,6 +61,12 @@ const keyOf = (row: Row): Row => ({ pk: row.pk!, sk: row.sk! })
 const tokenOf = (row: Row | undefined) => row?.[PURGE_TOKEN_ATTRIBUTE]?.S
 const sealedWith = (s: Stream, row: Row, token: string) =>
   row[s.sealed]?.BOOL === true && tokenOf(row) === token
+
+// A versioned key ends in the ASCII P/F/O hashes, whatever the source
+// prefix. Only key-per-write stores append a suffix. Their empty version
+// is valid on own keys, but on S3 it would put a delete marker on the key.
+const pinnedLibraryVersion = (ref: BlobRef) =>
+  ref.version !== "" && Gc.listedFamily(ref.key.slice(-HASHED_KEY_BYTES), 0, []) !== undefined
 
 /** Read raw attributes, including pointers left by a previous storage config. */
 const reads = (s: Stream, client: DynamoClientService) => {
@@ -459,6 +465,7 @@ export const purgeStream = (
       Effect.gen(function* () {
         const own: Array<BlobRef> = []
         const copied: Array<BlobRef> = []
+        const retained: Array<BlobRef> = []
         const families = new Set<string>()
         let state = false
         for (const row of batch) {
@@ -466,16 +473,19 @@ export const purgeStream = (
           const isState = row.__edd_e__?.S === s.member.snapshotType
           const pointer = Gc.pointerOf(isState ? row.state : row.data)
           if (pointer === undefined) continue
-          const leading = Gc.leadingPrefix(pointer.ref.key, segment(), Gc.FAMILY_REST)
-          // Attribute for the first ref sent to the store, preferring own.
-          if (own.length === 0 && (leading !== undefined || copied.length === 0)) state = isState
-          if (leading === undefined) copied.push(pointer.ref)
-          else {
-            own.push(pointer.ref)
+          const { ref } = pointer
+          const leading = Gc.leadingPrefix(ref.key, segment(), Gc.FAMILY_REST)
+          // Use the first ref sent to the store for error context, own first.
+          if (leading !== undefined) {
+            if (own.length === 0) state = isState
+            own.push(ref)
             families.add(leading + segment())
-          }
+          } else if (deleteForeign && pinnedLibraryVersion(ref)) {
+            if (own.length === 0 && copied.length === 0) state = isState
+            copied.push(ref)
+          } else retained.push(ref)
         }
-        const refs = deleteForeign && copied.length > 0 ? own.concat(copied) : own
+        const refs = copied.length > 0 ? own.concat(copied) : own
         if (refs.length > 0) {
           if (binding.kind !== "closing" && !(yield* stillBound(binding))) return false
           const ctx = storeContext(state)
@@ -487,7 +497,7 @@ export const purgeStream = (
           yield* Gc.deleteRefs(store.value, ctx, refs)
           versions.deleted += refs.length
         }
-        if (own.length + copied.length > 0) sawPointer = true
+        if (refs.length + retained.length > 0) sawPointer = true
         if (!(yield* transact(s, client, deletes(s, batch, binding), committed))) return false
         races[binding.kind] = 0
         for (const row of batch) {
@@ -496,7 +506,7 @@ export const purgeStream = (
           else rows.commands++
         }
         if (binding.kind !== "closing") remaining -= batch.length
-        if (!deleteForeign) foreign.push(...copied)
+        foreign.push(...retained)
         named.push(...own)
         for (const prefix of families) prefixes.add(prefix)
         return true

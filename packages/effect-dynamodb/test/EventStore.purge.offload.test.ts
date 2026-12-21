@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
 import { Cause, Effect, Exit, Layer } from "effect"
+import { TestClock } from "effect/testing"
 import { beforeEach } from "vitest"
 import { BlobStore } from "../src/BlobStore.js"
 import * as EventStore from "../src/EventStore.js"
@@ -18,6 +19,30 @@ describe("stream purge with offloaded data and state", () => {
     (body) => body(`files-${sequence++}`).pipe(Effect.provide(InMemoryClient, { local: true })),
     (prefix) => BlobStore.layerMemory({ prefix }),
   )
+
+  it.effect("deletes named and listed own immutable keys with empty versions", () => {
+    const store = BlobStore.memory({ versioning: "keyPerWrite" })
+    return Effect.gen(function* () {
+      yield* mixed
+      // The superseded snapshot is only reachable by listing.
+      yield* Files.writeSnapshot(id, { n: 6, text: "large".repeat(100) }, 6)
+      const { versions } = store.inspect()
+      expect(versions).toHaveLength(6)
+      expect(versions.every(({ ref }) => ref.version === "")).toBe(true)
+      yield* TestClock.adjust("2 hours")
+      expect(yield* Files.purge(id, { deleteForeign: true })).toMatchObject({
+        ...empty,
+        versions: { listed: 1, deleted: 6, retainedYoung: 0 },
+        foreign: [],
+      })
+      expect(store.inspect().versions).toEqual([])
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(InMemoryClient, Main.layer({ name: "main" }), BlobStore.layer(store)),
+        { local: true },
+      ),
+    )
+  })
 
   it.effect("does not upload, resolve, list or delete anything before committing the fence", () => {
     const store = BlobStore.memory()
