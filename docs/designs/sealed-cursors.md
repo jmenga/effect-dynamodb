@@ -173,7 +173,7 @@ or merged beside the client layer, it reads the value. The guide's answer:
 | Randomness | `crypto.getRandomValues`, as `DefaultCrypto` already uses for `SecureRandom` |
 | Key import | `importKey("raw", bytes, "HKDF", false, ["deriveKey"])`: non-extractable, once, when the layer is built |
 | Optional compression (OD3) | zlib deflate (RFC 1950) of the complete original plaintext before encryption, via `new globalThis.CompressionStream("deflate")`. After authentication, use `new globalThis.DecompressionStream("deflate")` to open form `0x03` |
-| Cost | Measured on Node 26 (Web Crypto, a 210-byte cursor): about 20 µs a seal and 19 µs an open (HKDF + AES-GCM), against 10.8 µs a seal for a direct AES-GCM key. Nothing is sent |
+| Cost | On Node 26 with a 210-byte cursor, Web Crypto took about 20 µs a seal and 19 µs an open (HKDF + AES-GCM), against 10.8 µs a seal for a direct AES-GCM key. A separate Node 26.13.1 run compared compression off and on with the same 210-byte GSI key (280 legacy characters, 330 sealed, 188 compressed and sealed). Across 12 rounds of 10,000 sequential calls per case, `sealPage` with deflate cost 1.60–1.85× as much as without it in the same round. Opening `0x03` cost 1.52–1.78× as much as opening the original form. Every reader of `0x03` pays for inflate, even with `compress` off. Nothing is sent |
 
 **The per-key limit.** With a random 96-bit nonce under one key, NIST SP 800-38D §8.3 caps the key at
 2^32 encryptions. The library can't count seals across instances (constraint 2), so that limit
