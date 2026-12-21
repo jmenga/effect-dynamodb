@@ -35,7 +35,14 @@ const id = { id: "a" }
 it.effect("purge preserves the stream id, error and service types on both handles", () =>
   Effect.gen(function* () {
     resetStore()
-    const options: EventStore.PurgeOptions = { maxRows: 1, expectedVersion: 0, deleteForeign: true }
+    const options: EventStore.PurgeOptions = {
+      maxRows: 1,
+      expectedVersion: 0,
+      deleteForeign: { fromTables: ["source", "earlier"] as const },
+    }
+    expectTypeOf(options.deleteForeign).toEqualTypeOf<
+      { readonly fromTables: ReadonlyArray<string> } | undefined
+    >()
     const inline = Plain.purge(id, options)
     expectTypeOf<Effect.Error<typeof inline>>().toEqualTypeOf<Failure>()
     expectTypeOf<Effect.Services<typeof inline>>().toEqualTypeOf<DynamoClient | Table.TableConfig>()
@@ -66,17 +73,26 @@ it.effect("purge preserves the stream id, error and service types on both handle
   ),
 )
 
-it("rejects unknown options, non-boolean deleteForeign and misspelled ids", () => {
+it("rejects unknown options, boolean deleteForeign, invalid sources and misspelled ids", () => {
   // @ts-expect-error maxRows counts sentinels as well as events
   const events: EventStore.PurgeOptions = { maxEvents: 2 }
   // @ts-expect-error foreign is a report field
   const copied: EventStore.PurgeOptions = { foreign: "delete" }
-  // @ts-expect-error deleting foreign versions requires an explicit boolean
-  const invalid: EventStore.PurgeOptions = { deleteForeign: "true" }
+  // @ts-expect-error deleting foreign versions requires named source tables
+  const invalid: EventStore.PurgeOptions = { deleteForeign: true }
+  // @ts-expect-error omit deleteForeign to keep all foreign versions
+  const keep: EventStore.PurgeOptions = { deleteForeign: false }
+  // @ts-expect-error fromTables is required
+  const missing: EventStore.PurgeOptions = { deleteForeign: {} }
+  // @ts-expect-error each source table name must be a string
+  const wrongName: EventStore.PurgeOptions = { deleteForeign: { fromTables: [1] } }
   // @ts-expect-error the id is the same one append accepts
   const badId: Parameters<typeof Plain.purge>[0] = { other: "x" }
   expectTypeOf(events).toEqualTypeOf<EventStore.PurgeOptions>()
   expectTypeOf(copied).toEqualTypeOf<EventStore.PurgeOptions>()
   expectTypeOf(invalid).toEqualTypeOf<EventStore.PurgeOptions>()
+  expectTypeOf(keep).toEqualTypeOf<EventStore.PurgeOptions>()
+  expectTypeOf(missing).toEqualTypeOf<EventStore.PurgeOptions>()
+  expectTypeOf(wrongName).toEqualTypeOf<EventStore.PurgeOptions>()
   expectTypeOf(badId).toEqualTypeOf<{ readonly id: string }>()
 })

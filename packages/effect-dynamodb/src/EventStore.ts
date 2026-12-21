@@ -104,6 +104,7 @@ import {
   type Duration,
   Effect,
   Exit,
+  Formatter,
   Function,
   Option,
   Pipeable,
@@ -702,18 +703,20 @@ export type PurgeOptions = {
    */
   readonly expectedVersion?: number | undefined
   /**
-   * Also delete pinned versions in other library families in the same
-   * `BlobStore`. Defaults to false. Only a library blob key (`edd-blob/1`)
-   * with a nonempty version id qualifies. Other foreign refs stay in
-   * {@link PurgeReport.foreign}. No foreign prefix is listed.
+   * For a copy or restore, name the physical source tables whose versions
+   * may be deleted. Omit to keep all foreign versions. `fromTables` must be
+   * a nonempty array of nonempty strings without U+0000 (`EDD-9196`).
+   * Only a nonempty version id and the exact key hashes for this row and
+   * attribute under a named source qualify. The leading prefix may differ.
+   * Other foreign refs stay in {@link PurgeReport.foreign}. The purge never
+   * lists a foreign prefix.
    *
-   * **This grants delete authority over other families, including a live
-   * source table's data.** Purge trusts the pointers in the rows. Limit the
+   * **A live source may still need the pinned version.** Limit the
    * role's `s3:DeleteObjectVersion` grant to the intended prefixes. Use the
    * same setting on every call, including retries. Deleted rows take their
    * pointers with them.
    */
-  readonly deleteForeign?: boolean | undefined
+  readonly deleteForeign?: { readonly fromTables: ReadonlyArray<string> } | undefined
 }
 
 /** Work processed by one call. Parallel or resumed calls can count the same deletes. */
@@ -733,8 +736,9 @@ export type PurgeReport = {
     readonly retainedYoung: number
   }
   /**
-   * Foreign refs retained from rows this call deleted. Even with
-   * `deleteForeign: true`, this includes empty versions and non-library keys.
+   * Foreign refs retained from rows this call deleted. Even with `fromTables`,
+   * this includes empty versions and keys that match no named source for
+   * the row and attribute.
    */
   readonly foreign: ReadonlyArray<BlobRef>
 }
@@ -2692,8 +2696,8 @@ export interface EventStream<
    * pointers needs no store delete or extra fence read.
    *
    * Foreign versions are kept by default. {@link PurgeOptions.deleteForeign}
-   * can delete pinned versions in other library families in the same store,
-   * including a live source's data. Check {@link PurgeReport.foreign} even
+   * can delete a named source table's pinned version for the same row and
+   * attribute, even if still live. Check {@link PurgeReport.foreign} even
    * when opting in.
    * After a failure or while `complete` is false, call again with the same
    * `deleteForeign` setting. Once a call sees or commits a fence, it leaves a
@@ -6291,12 +6295,16 @@ export const makeStream = <
       const keysError = OffloadWrite.unescapedKeysError(operation, storeRequirements)
       if (keysError !== undefined)
         return yield* new ValidationError({ entityType, operation, cause: keysError })
-      const { maxRows, expectedVersion, deleteForeign } = options ?? {}
-      const invalid = (name: keyof PurgeOptions, value: unknown, expected: string) =>
+      const { maxRows, expectedVersion, deleteForeign: foreign } = options ?? {}
+      const invalid = (
+        name: keyof PurgeOptions | `deleteForeign.fromTables${string}`,
+        value: unknown,
+        expected: string,
+      ) =>
         new ValidationError({
           entityType,
           operation,
-          cause: `[EDD-9196] ${name} must be a ${expected}, got ${String(value)}.`,
+          cause: `[EDD-9196] ${name} must be a ${expected}, got ${Formatter.format(value)}.`,
         })
       if (maxRows !== undefined && (!Number.isSafeInteger(maxRows) || maxRows < 1)) {
         return yield* invalid("maxRows", maxRows, "positive safe integer")
@@ -6307,8 +6315,30 @@ export const makeStream = <
       ) {
         return yield* invalid("expectedVersion", expectedVersion, "non-negative safe integer")
       }
-      if (deleteForeign !== undefined && typeof deleteForeign !== "boolean") {
-        return yield* invalid("deleteForeign", deleteForeign, "boolean")
+      let deleteForeign: PurgeOptions["deleteForeign"]
+      if (foreign !== undefined) {
+        if (typeof foreign !== "object" || foreign === null || Array.isArray(foreign)) {
+          return yield* invalid("deleteForeign", foreign, "configuration with fromTables")
+        }
+        const names = foreign.fromTables
+        if (!Array.isArray(names) || names.length === 0) {
+          return yield* invalid("deleteForeign.fromTables", names, "nonempty array of table names")
+        }
+        // Keep only the names validated here, even if the caller mutates
+        // its array while the purge is waiting on a request.
+        const fromTables: Array<string> = []
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i]
+          if (typeof name !== "string" || name.length === 0 || name.includes("\u0000")) {
+            return yield* invalid(
+              `deleteForeign.fromTables[${i}]`,
+              name,
+              "nonempty string without U+0000",
+            )
+          }
+          fromTables.push(name)
+        }
+        deleteForeign = { fromTables }
       }
       const pk = yield* gcSupport.partitionOfKey(streamId, operation)
       const { name: table } = yield* config.table.Tag

@@ -670,7 +670,7 @@ const program = Effect.gen(function* () {
   // #region purge-stream
   // The ledger is sealed, writers have stopped and consumers have caught up.
   // Keep foreign versions, the default. A source table may still need them.
-  const options = { expectedVersion: closed.version, maxRows: 1, deleteForeign: false }
+  const options = { expectedVersion: closed.version, maxRows: 1 }
   const foreign: Array<BlobRef> = []
   let deleted = 0
   let report: EventStore.PurgeReport

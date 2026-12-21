@@ -649,6 +649,36 @@ export const suite = (onTable: OnTable, connected: boolean) => {
     ),
   )
 
+  it.effect("refuses invalid fromTables with EDD-9196 before any request", () =>
+    run(() =>
+      Effect.gen(function* () {
+        const requests: Array<string> = []
+        for (const deleteForeign of [
+          {},
+          { fromTables: null },
+          { fromTables: "source" },
+          { fromTables: [] },
+          { fromTables: ["source", ""] },
+          { fromTables: ["source", 1] },
+          { fromTables: [null] },
+          { fromTables: ["bad\u0000name"] },
+        ]) {
+          // @ts-expect-error exercise invalid input from untyped callers
+          const purge = Inline.purge(id, { deleteForeign })
+          const error = yield* withGate(purge, (op, _, send) => {
+            requests.push(op)
+            return send
+          }).pipe(Effect.flip)
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: expect.stringContaining("[EDD-9196] deleteForeign.fromTables"),
+          })
+        }
+        expect(requests).toEqual([])
+      }),
+    ),
+  )
+
   it.effect("checks expectedVersion before writing, skips empty streams and resumes progress", () =>
     run(() =>
       Effect.gen(function* () {

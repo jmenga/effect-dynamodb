@@ -9,8 +9,9 @@
  *   and family, whatever leading prefix stands in front of them (an earlier
  *   `offload.prefix` or store prefix keeps a version own). Any other pointer a
  *   row holds is **foreign**. GC and entity purge leave it alone. Stream
- *   purge can opt into deleting foreign refs with a library key and a
- *   nonempty version id. No foreign prefix joins the listing here.
+ *   purge can delete a pinned foreign version only when its key hashes
+ *   match that row and attribute under a named source table. No foreign
+ *   prefix joins the listing here.
  * - **Holders.** Every pointer-shaped value on any top-level attribute of a
  *   row counts as a holder ({@link pointersOfRow}) — configured offloaded
  *   attribute or not — so a field whose `external` was switched off (§4.7)

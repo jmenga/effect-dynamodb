@@ -255,7 +255,7 @@ const MemoryLayer = BlobStore.layerMemory({ presign: true })
 
 The policy above serves every role. To split it: a reader needs `s3:GetObjectVersion`, `s3:ListBucket` and `kms:Decrypt`. A writer adds `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:DeleteObjectVersion` (rollback) and `kms:GenerateDataKey`, plus `s3:ListBucketVersions` if it purges entities or streams. The collector (`BlobGc`) needs the reader's permissions plus `s3:ListBucketVersions`, `s3:DeleteObjectVersion` and the two version-tagging actions.
 
-For [stream purge](#purging-a-stream) with `deleteForeign: true`, the purge role also needs [`s3:DeleteObjectVersion`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html) on the foreign prefixes it may clear. Scope the object resource ARNs to those prefixes wherever possible. The purge lists only its own family, so the option needs no additional `s3:ListBucketVersions` grant.
+For [stream purge](#purging-a-stream) with `deleteForeign.fromTables`, the purge role also needs [`s3:DeleteObjectVersion`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html) on the source prefixes it may clear. Scope the object resource ARNs to those prefixes wherever possible. The purge lists only its own family, so the option needs no additional `s3:ListBucketVersions` grant.
 
 **Unsupported bucket settings.** Object Lock and MFA Delete block deletes by version: writes and reads work, but rollback and GC deletes fail as `AccessDenied`. Lifecycle rules: see [Lifecycle rules](#lifecycle-rules).
 
@@ -657,7 +657,7 @@ First follow the [shutdown order](/effect-dynamodb/tutorials/event-sourcing/#pur
 ```typescript region="purge-stream" example="guide-blob-offload.ts"
 // The ledger is sealed, writers have stopped and consumers have caught up.
 // Keep foreign versions, the default. A source table may still need them.
-const options = { expectedVersion: closed.version, maxRows: 1, deleteForeign: false }
+const options = { expectedVersion: closed.version, maxRows: 1 }
 const foreign: Array<BlobRef> = []
 let deleted = 0
 let report: EventStore.PurgeReport
@@ -671,7 +671,7 @@ do {
 
 **What a call does.** A transaction seals the head and snapshot and marks the oldest event so even a stale append there fails. It puts the same random purge token on each of these rows, including any already sealed. A call that finds this fence adopts its token. The purge deletes the middle events in ascending order, then the sentinels, in transactions of up to 99 rows each, fewer when `maxRows` leaves less. Each transaction checks the oldest event's mark and token.
 
-The closing transaction checks the token on both ends and the snapshot before deleting them together. If the last read found no snapshot, the transaction checks that its key is still empty. A snapshot that appears in between cancels the closing so the purge can fence it and delete it with the ends. With no events, the purge removes stray snapshots and sentinels only while event 1 is absent.
+The closing transaction checks the token on both ends and the snapshot before deleting them together. If the last read found no snapshot, the transaction checks for a late snapshot of this stream. A late snapshot cancels the closing so the purge can fence it and delete it with the ends. A row of another type at that key stays in place and allows the purge to finish. With no events, the purge removes stray snapshots and sentinels only while event 1 is absent.
 
 - **`expectedVersion`** checks the live head until the first committed table write or the first store delete sent. A difference fails with `VersionConflict` and this call has written nothing. There is no comparison without an event or when a purge is in progress. An ordinary seal still requires the comparison. A purge token on the oldest event means the stream is already retired, even if it has only one event.
 - **`maxRows`** is an optional positive safe integer. It counts the middle events, sentinels and strays this call deletes. The fence, closing transaction (up to three rows) and store step fall outside it. There is no default bound. Use several small calls for a long stream on a busy partition. Pure throttling cancellations retry inside the call with jittered exponential backoff from 100 ms, up to five retries. Three lost races on one transaction can also return `complete: false`.
@@ -692,13 +692,15 @@ On a store with `list`, the finishing call takes the time, reads every reference
 
 **Copied and restored tables.** By default the purge keeps foreign versions and returns their `BlobRef`s in `report.foreign` for the rows deleted by that call. Collect them on every pass, as in the example.
 
-:::danger[Deleting foreign versions can destroy live data]
-`deleteForeign: true` gives pointers in the rows **delete authority over other library families in the same store**. A pointer can name another stream's objects or a live source table's data. Purge checks the key's shape without consulting the source. Opt in only if you trust the rows and no other table or restore needs these versions. Limit the [purge role's permissions](#iam) to the intended prefixes.
+:::danger[A live source can lose data]
+Only name a source table if it and every other copy can lose the pinned versions. The purge checks the object key locally. It never asks the source whether it still uses a version. Limit the [purge role's permissions](#iam) to the intended prefixes.
 :::
 
-To opt in, set `deleteForeign: true` on **every** call, including retries. The foreign key must end in the library's three `edd-blob/1` hashes and the version id must be nonempty. Each piece deletes those exact versions through the current `BlobStore` before deleting its rows. It never lists a foreign prefix. Turning the option on later cannot recover a pointer whose row has already gone.
+For a restore of the physical table `ledger-2025`, add `deleteForeign: { fromTables: ["ledger-2025"] }` to the options on **every** call, including retries. If the copy contains rows from several sources, list each source you intend to clear. An empty array or a name that is empty, contains U+0000 or isn't a string fails with `ValidationError` (`[EDD-9196]`) before any read. Adding a source later cannot recover a pointer whose row is gone.
 
-**Check `report.foreign` even when opting in.** A foreign pointer with an empty version or a key outside the library scheme stays in this list and adds nothing to `versions.deleted`. On S3, omitting the version id would hide the current object behind a [delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html). A store that gives each write a unique immutable key can legitimately use an empty version. The purge still deletes its own objects on such a store.
+For each foreign pointer, purge recomputes the three object key hashes using the named table, the row's partition and sort keys, and the field holding the pointer (`data` for events or `state` for snapshots). All three hashes must match for one source. The leading prefix may differ. Each piece deletes only the exact, nonempty version id through the current `BlobStore` before deleting its rows. It never lists a foreign prefix.
+
+**Check `report.foreign` even when opting in.** A pointer for another table, stream, row or field stays in this list and adds nothing to `versions.deleted`. So does a foreign pointer with an empty version. On S3, omitting the version id would hide the current object behind a [delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html). A store that gives each write a unique immutable key can legitimately use an empty version. The purge still deletes its own objects on such a store.
 
 **Give a copy a different table name or a different bucket**, even across accounts or regions. With the same name and bucket its objects look like the source's own. Backups, exports, point-in-time recovery and the change feed retain data for their own retention periods. See [Global Tables and replication](#global-tables-and-replication) for replicas.
 

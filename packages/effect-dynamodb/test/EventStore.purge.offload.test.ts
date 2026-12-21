@@ -30,7 +30,7 @@ describe("stream purge with offloaded data and state", () => {
       expect(versions).toHaveLength(6)
       expect(versions.every(({ ref }) => ref.version === "")).toBe(true)
       yield* TestClock.adjust("2 hours")
-      expect(yield* Files.purge(id, { deleteForeign: true })).toMatchObject({
+      expect(yield* Files.purge(id, { deleteForeign: { fromTables: ["source"] } })).toMatchObject({
         ...empty,
         versions: { listed: 1, deleted: 6, retainedYoung: 0 },
         foreign: [],

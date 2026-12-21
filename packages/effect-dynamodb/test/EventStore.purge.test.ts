@@ -255,8 +255,8 @@ describe("stream purge", () => {
           expect(String(error.cause)).toContain(String(value))
         }
       }
-      for (const deleteForeign of ["true", "false", 1, 0, null]) {
-        // @ts-expect-error untyped callers cannot opt in with a truthy value
+      for (const deleteForeign of [true, false, "true", "false", 1, 0, null]) {
+        // @ts-expect-error untyped callers must supply a configuration object
         const error = yield* Inline.purge(id, { deleteForeign }).pipe(Effect.flip)
         expect(error._tag).toBe("ValidationError")
         if (error._tag !== "ValidationError") continue

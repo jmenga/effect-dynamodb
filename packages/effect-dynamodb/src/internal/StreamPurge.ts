@@ -19,7 +19,7 @@ import type { DynamoClient, DynamoClientError, DynamoClientService } from "../Dy
 import type { PurgeOptions, PurgeReport } from "../EventStore.js"
 import { toAttributeMap } from "../Marshaller.js"
 import { blobError } from "./BlobCalls.js"
-import { HASHED_KEY_BYTES, STREAM_FAMILY_SK } from "./BlobKeys.js"
+import { HASHED_KEY_BYTES, objectKey, STREAM_FAMILY_SK } from "./BlobKeys.js"
 import * as Capacity from "./Capacity.js"
 import * as Gc from "./GcSupport.js"
 import { BASE_DELAY_MS, MAX_RETRIES } from "./Hydrate.js"
@@ -62,11 +62,24 @@ const tokenOf = (row: Row | undefined) => row?.[PURGE_TOKEN_ATTRIBUTE]?.S
 const sealedWith = (s: Stream, row: Row, token: string) =>
   row[s.sealed]?.BOOL === true && tokenOf(row) === token
 
-// A versioned key ends in the ASCII P/F/O hashes, whatever the source
-// prefix. Only key-per-write stores append a suffix. Their empty version
-// is valid on own keys, but on S3 it would put a delete marker on the key.
-const pinnedLibraryVersion = (ref: BlobRef) =>
-  ref.version !== "" && Gc.listedFamily(ref.key.slice(-HASHED_KEY_BYTES), 0, []) !== undefined
+// D14. Replay the writer's key derivation for this field. A restore can
+// change the leading prefix. An empty version would add a delete marker on S3.
+const pinnedSourceVersion = (
+  ref: BlobRef,
+  row: Row,
+  attribute: "data" | "state",
+  fromTables: ReadonlyArray<string>,
+) => {
+  if (ref.version === "") return false
+  const hashes = ref.key.slice(-HASHED_KEY_BYTES)
+  const target = {
+    pk: { S: row.pk!.S! },
+    familySk: STREAM_FAMILY_SK,
+    rowSk: { S: row.sk!.S! },
+    attribute,
+  }
+  return fromTables.some((table) => objectKey("", { table, ...target }) === hashes)
+}
 
 /** Read raw attributes, including pointers left by a previous storage config. */
 const reads = (s: Stream, client: DynamoClientService) => {
@@ -430,7 +443,7 @@ export const purgeStream = (
     const rows = { events: 0, snapshots: 0, commands: 0 }
     const versions = { listed: 0, deleted: 0, retainedYoung: 0 }
     const foreign: Array<BlobRef> = []
-    const deleteForeign = options.deleteForeign === true
+    const fromTables = options.deleteForeign?.fromTables
     const incomplete: PurgeReport = { complete: false, recreated: false, rows, versions, foreign }
     let remaining = options.maxRows ?? Infinity
     // A new piece has a fresh budget. A successful re-fence after the
@@ -482,7 +495,8 @@ export const purgeStream = (
         for (const row of batch) {
           if (row.__edd_e__?.S === s.commandType) continue
           const isState = row.__edd_e__?.S === s.member.snapshotType
-          const pointer = Gc.pointerOf(isState ? row.state : row.data)
+          const attribute = isState ? "state" : "data"
+          const pointer = Gc.pointerOf(row[attribute])
           if (pointer === undefined) continue
           const { ref } = pointer
           const leading = Gc.leadingPrefix(ref.key, segment(), Gc.FAMILY_REST)
@@ -491,7 +505,10 @@ export const purgeStream = (
             if (own.length === 0) state = isState
             own.push(ref)
             families.add(leading + segment())
-          } else if (deleteForeign && pinnedLibraryVersion(ref)) {
+          } else if (
+            fromTables !== undefined &&
+            pinnedSourceVersion(ref, row, attribute, fromTables)
+          ) {
             if (own.length === 0 && copied.length === 0) state = isState
             copied.push(ref)
           } else retained.push(ref)
