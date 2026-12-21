@@ -44,3 +44,8 @@ it("documents which refusal wins when a cursor and a key are both invalid", () =
   expect(limit(19)).toMatch(/cursor refusal.*first.*EDD-9096.*EDD-9094/i)
   expect(guide).toMatch(/cursor refusal .*first/i)
 })
+
+it("documents the layerConfig code change from M1 to M2", () => {
+  expect(section(3)).toMatch(/Config<string>.*M1.*M2.*code change/)
+  expect(guide).toMatch(/M1 to M2.*`seal`.*code deployment.*acceptUnsealed/)
+})

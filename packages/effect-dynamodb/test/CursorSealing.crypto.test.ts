@@ -84,11 +84,19 @@ describe("the sealing layer", () => {
         keys: record,
         seal: Config.String("SEAL"),
         acceptUnsealed: Config.Boolean("ACCEPT"),
-      }).pipe(Layer.provide(provider))
-      expect(yield* read(whole)).toEqual({
+      })
+      expect(yield* read(whole.pipe(Layer.provide(provider)))).toEqual({
         sealsWith: Option.some("next"),
         opens: ["old", "next"],
         acceptsUnsealed: true,
+      })
+      const strict = ConfigProvider.layer(
+        ConfigProvider.fromUnknown({ KEYS: { next: url }, SEAL: "next", ACCEPT: "false" }),
+      )
+      expect(yield* read(whole.pipe(Layer.provide(strict)))).toEqual({
+        sealsWith: Option.some("next"),
+        opens: ["next"],
+        acceptsUnsealed: false,
       })
       expect(
         yield* read(CursorSealing.layerConfig({ keys: record }).pipe(Layer.provide(provider))),

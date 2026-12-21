@@ -111,6 +111,8 @@ Distribute both keys everywhere while sealing with `k1`. Then switch writers to 
 
 You can also give `layerConfig` [one `Config.Record` of redacted strings](/effect-dynamodb/reference/api-reference/#cursorsealing) for the entire key set. This lets you add or remove IDs in configuration. Rebuild the layer and bind new clients to pick up the change.
 
+With `layerConfig`, moving from M1 to M2 means adding the `seal` field, so it is a code deployment, like turning on `requireSealedCursors`. After that, rotating keys through one `Config.Record` and closing the window by changing `acceptUnsealed` to `false` can be configuration changes.
+
 ## Handling a refusal
 
 A cursor that cannot be opened fails the terminal before any request. The error is a `ValidationError` with `EDD-9094`, operation `query.startFrom` or `list`. An HTTP handler can invite the caller to restart without echoing the token or swallowing unrelated validation errors.
