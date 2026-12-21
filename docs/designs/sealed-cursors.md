@@ -428,9 +428,19 @@ nothing the caller sent caused it. The start-up check (§9.2) runs the same oper
 an environment fault (a runtime that withdrew Web Crypto, a broken polyfill), not a case to handle
 (named limit 16). The registry row of `EDD-9197` covers both raise sites.
 
-A failure of deflate while sealing or inflate after authentication is also a defect, with a
-fixed `[EDD-9197]` message identifying the operation and the original error as `cause`. This
-includes a reader without `compress` whose runtime can't inflate. It returns no page.
+A failure of deflate while sealing or inflate after authentication is also a defect. This
+includes a reader without `compress` whose runtime can't inflate. It returns no page. The fixed
+`[EDD-9197]` message names the operation. The defect keeps the runtime's stream error as its
+`cause`, exactly as thrown.
+
+On Node 26.13.1, corrupt, trailing and truncated input to inflate each produced a `TypeError`
+whose only extra field was a `code` (`Z_DATA_ERROR`, `ERR_TRAILING_JUNK_AFTER_STREAM_END` and
+`Z_BUF_ERROR`, respectively). A missing stream gives a `TypeError` naming the constructor.
+Neither error includes input. The guarantee above for Web Crypto errors doesn't extend to
+other runtimes or stream polyfills. If a stream error quotes its input, the defect's `cause`
+could put cursor plaintext in application logs. The client never receives the defect and can't
+trigger it by choosing input. Only authenticated bytes reach the inflater, and deflate accepts
+any byte sequence (named limit 16).
 
 ## 10. Cursor bytes and resume requests
 
@@ -451,7 +461,8 @@ includes a reader without `compress` whose runtime can't inflate. It returns no 
   or off; a refused cursor sends nothing, as today.
 - Opening runs inside the terminal's existing operation scope (`Capacity.delegate("Query.execute")`,
   `Aggregate.list`'s operation), before its first request; sealing after its last. No new span, no
-  new attribute. No cursor text, opened text or key reaches a span, a log or an error.
+  new attribute. The library adds no cursor text, opened text or key to spans, logs or errors.
+  A runtime's own stream error can quote its input (§9.3, named limit 16).
 - The server side still sees the key it resumes from, as it must: the DynamoDB request's
   `ExclusiveStartKey`, and so anything that logs requests (SDK middleware, a decorated
   `DynamoClient`). An `onRequest` observer doesn't: its event carries the display form of the key
@@ -975,7 +986,12 @@ Recorded 2026-12-21.
     added or changed (§7).
 16. **Web Crypto or compression failing at run time is a defect.** A failed seal, key derivation,
     deflate or inflate dies with `[EDD-9197]`. This includes an open-only reader that can't inflate.
-    No page or unsealed cursor is returned (§9.3).
+    No page or unsealed cursor is returned (§9.3). A stream failure retains the original error
+    as `cause`. On Node 26, inflate failures gave a `TypeError` with only a `code` field and a
+    missing stream gave a `TypeError` naming the constructor. Neither included input. Other
+    runtimes or polyfills could quote input in `cause`, exposing cursor plaintext in application
+    logs. The client never receives this error and can't trigger it with input. Only authenticated
+    bytes reach the inflater, and deflate accepts any bytes.
 17. **A stream keeps the setting where it was built.** A `paginate` stream opens its cursor under the
     setting in force where the stream was built: a bound one under its binding's (or, bound without
     one, the consuming fiber's, where a bound stream is built); an unbound `Query.paginate` under the

@@ -120,7 +120,7 @@ const compressedFromConfig = CursorSealing.layerConfig({
 
 The writer uses the compressed form only when it is strictly smaller. All readers with the key can open it, even in M1 or after you turn compression off. There is no extra rollout step. Check that every reader's runtime supports `DecompressionStream("deflate")`. With compression enabled, the layer tests both `CompressionStream("deflate")` and `DecompressionStream("deflate")` at startup.
 
-Readers authenticate the cursor before inflating it. More than 1 MiB of inflated output causes the usual `EDD-9094` refusal. A missing or broken compression stream causes the defect `EDD-9197`, including on a reader that first needs to inflate at run time.
+Readers authenticate the cursor before inflating it. More than 1 MiB of inflated output causes the usual `EDD-9094` refusal. A missing or broken compression stream causes the defect `EDD-9197`, including on a reader that first needs to inflate at run time. The runtime defect keeps the stream error as its `cause`, so a runtime or polyfill whose errors quote their input could put cursor contents in your logs.
 
 ## Rotating keys
 
