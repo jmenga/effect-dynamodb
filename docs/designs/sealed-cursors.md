@@ -434,8 +434,8 @@ includes a reader without `compress` whose runtime can't inflate. It returns no 
 `cause`, exactly as thrown.
 
 On Node 26.13.1, corrupt, trailing and truncated input to inflate each produced a `TypeError`
-whose only extra field was a `code` (`Z_DATA_ERROR`, `ERR_TRAILING_JUNK_AFTER_STREAM_END` and
-`Z_BUF_ERROR`, respectively). A missing stream gives a `TypeError` naming the constructor.
+carrying a `code` (`Z_DATA_ERROR`, `ERR_TRAILING_JUNK_AFTER_STREAM_END` and `Z_BUF_ERROR`,
+respectively), plus a fixed message or a nested zlib error (`errno`, `code` and a fixed message). A missing stream gives a `TypeError` naming the constructor.
 Neither error includes input. The guarantee above for Web Crypto errors doesn't extend to
 other runtimes or stream polyfills. If a stream error quotes its input, the defect's `cause`
 could put cursor plaintext in application logs. The client never receives the defect and can't
@@ -989,7 +989,7 @@ Recorded 2026-12-21.
 16. **Web Crypto or compression failing at run time is a defect.** A failed seal, key derivation,
     deflate or inflate dies with `[EDD-9197]`. This includes an open-only reader that can't inflate.
     No page or unsealed cursor is returned (§9.3). A stream failure retains the original error
-    as `cause`. On Node 26, inflate failures gave a `TypeError` with only a `code` field and a
+    as `cause`. On Node 26, inflate failures gave a `TypeError` with a `code`, plus a fixed message or a nested zlib error, and a
     missing stream gave a `TypeError` naming the constructor. Neither included input. Other
     runtimes or polyfills could quote input in `cause`, exposing cursor plaintext in application
     logs. The client never receives this error and can't trigger it with input. Only authenticated
