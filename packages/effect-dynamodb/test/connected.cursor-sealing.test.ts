@@ -7,7 +7,7 @@ import { collectReports } from "./helpers/CapacityMock.js"
 import { bind, devices, MainTable, pages, populate } from "./helpers/CursorPages.js"
 
 const endpoint = Effect.runSync(
-  Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8310")),
+  Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8000")),
 )
 const name = `cursor-sealing-${Date.now()}`
 const layer = Layer.merge(

@@ -32,7 +32,7 @@ const tableName = `guide-cursor-sealing-${Date.now()}`
 const clientOptions = {
   region: "us-east-1",
   endpoint: Effect.runSync(
-    Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8310")),
+    Config.String("DYNAMODB_ENDPOINT").pipe(Config.withDefault("http://localhost:8000")),
   ),
   credentials: { accessKeyId: "local", secretAccessKey: "local" },
 }
