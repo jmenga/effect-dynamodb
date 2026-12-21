@@ -2,7 +2,7 @@
 
 **Issue:** [#309](https://github.com/jmenga/effect-dynamodb/issues/309). Its constraints are the owner's
 and are restated in §2. Its open questions ("Decisions for the design") are answered in §17 as
-scoping decisions D1 to D28, each with a recommendation, the alternatives and why.
+scoping decisions D1 to D30, each with a recommendation, the alternatives and why.
 **Status:** Design, commit 1 of the feature branch (single-PR workflow). Every decision in §17 is a
 scoping call made here, for the owner to confirm or overturn in §18.
 **On top of:** `main` at `3be3a777` (1.52.0).
@@ -70,10 +70,11 @@ const Sealing = CursorSealing.layer({
   acceptUnsealed: true,
 })
 
-// The same from configuration
+// The same from configuration: M2 while CURSOR_ACCEPT_UNSEALED is true, M3 once it is false
 const FromConfig = CursorSealing.layerConfig({
   keys: { "2026-12": Config.Redacted("CURSOR_KEY_2026_12") },
   seal: Config.String("CURSOR_SEAL_KEY"),
+  acceptUnsealed: Config.Boolean("CURSOR_ACCEPT_UNSEALED"),
 })
 
 const AppLayer = Layer.mergeAll(
@@ -85,8 +86,8 @@ const AppLayer = Layer.mergeAll(
 
 | Export | Type | Meaning |
 |---|---|---|
-| `CursorSealing.layer(options)` | `Layer<never>` | Imports the keys (async, Web Crypto) and provides the setting. A configuration it can't use is the defect `EDD-9197` when the layer is built (§9.2) |
-| `CursorSealing.layerConfig(options)` | `Layer<never, ConfigError>` | The same, each field a `Config`: `keys` either a record of `Config<Redacted<string>>` or one `Config` of the whole record (`Config.Record` in effect 4.2), so adding or dropping a rotation key can be a configuration change, not a code change; `seal` and `acceptUnsealed` optional configs. A missing value is the `ConfigError`; a value it can't use is `EDD-9197` |
+| `CursorSealing.layer(options)` | `Layer<never>` | Imports the keys (async, Web Crypto), seals and opens one test cursor with each, and provides the setting. A configuration or runtime it can't use is the defect `EDD-9197` when the layer is built (§9.2) |
+| `CursorSealing.layerConfig(options)` | `Layer<never, ConfigError>` | The same, each field a `Config`: `keys` either a record of `Config<Redacted<string>>` or one `Config` of the whole record (`Config.Record` in effect 4.2), so adding or dropping a rotation key can be a configuration change, not a code change; `seal` and `acceptUnsealed` optional configs (an absent `acceptUnsealed` takes `layer`'s default). A missing value is the `ConfigError`; a value it can't use is `EDD-9197` |
 | `CursorSealing.disabled` | `Layer<never>` | Pins "no sealing" where it is provided: a client bound under it neither seals nor opens, whatever is ambient when it runs (§4) |
 | `CursorSealing.status` | `Effect<CursorSealing.Status>` | The setting in force in the current fiber, without key material: `{ sealsWith: Option<string>, opens: ReadonlyArray<string>, acceptsUnsealed: boolean }` (§4.3) |
 | `CursorSealing.Options`, `ConfigOptions`, `KeyInput`, `Status` | types | `KeyInput = Redacted<string> \| Redacted<Uint8Array>` |
@@ -108,7 +109,8 @@ query, no change to `Page`, `ListResult` or any error type.
 ### 4.1 One reference, captured at bind
 
 The setting is a `Context.Reference` (`effect-dynamodb/CursorSealing/Setting`) whose default is
-"off". This is exactly how `ConsumedCapacity.Reporting` travels:
+"off". It travels the way `ConsumedCapacity.Reporting` does: captured at bind, read from the fiber
+otherwise, and carried into a stream from where the stream is built.
 
 - `DynamoClient.make` already captures its context at bind (`Capacity.detachContext(yield*
   Effect.context())`) and runs every bound operation under it. A setting provided where the client
@@ -116,6 +118,20 @@ The setting is a `Context.Reference` (`effect-dynamodb/CursorSealing/Setting`) w
 - A client bound with no setting in context reads the setting from the fiber each operation runs
   in, so an application can provide the layer around its handlers instead.
 - Unbound paths (`Query.execute` on an `Entity.query`, `Aggregate` used directly) read the fiber.
+- **A stream reads the setting where it is built.** `paginate` is the one terminal whose
+  `prepared` (where a cursor is opened, §7 A1) runs later than the bound `provide`: `paginateInternal`
+  returns `Stream.unwrap(prepared(...))`, which runs when the stream is consumed, in the consumer's
+  fiber, outside the captured context. Of the four `prepared` calls in `Query.ts`, it is the only
+  deferred one. Capacity already handles this for `Reporting` (`Capacity.operationStream` reads it
+  where the stream is built and `Stream.provideService`s it to every pull), and an arbitrary reference
+  is not carried by that. So `paginateInternal` reads the setting where its own effect runs and
+  provides it to the deferred `prepared` the same way. Checked on effect 4.2.0 with a reference and a
+  captured context: without this, `fetch()` reads the bound value and the stream reads the consumer's
+  (a client bound with keys can fail to resume its own cursor through `paginate`); with it, a client
+  bound with the setting (`disabled` included) keeps it, and one bound without it reads the
+  consumer's, because a bound stream is built when it starts, in the consumer's fiber, under the
+  bound `provide`. No "was it set" test is needed. An unbound `Query.paginate` pins the setting of
+  the fiber that ran its effect, as it does for `Reporting` (named limit 17).
 
 `detachContext` strips per-call state only (the current operation, the upload ledger, the parent
 span), so it keeps the setting. No bind site changes, and none is added.
@@ -172,8 +188,12 @@ Bun, Deno, Cloudflare Workers and current browsers document it; this design meas
 and CI runs Node, so the guide states the requirement (HKDF and AES-GCM in `crypto.subtle`) rather
 than a list of runtimes. `SecureRandom`'s default already needs `globalThis.crypto`; sealing also
 needs `crypto.subtle`, which some contexts lack (an insecure browser context has `getRandomValues`
-but no `subtle`). A runtime without it fails when the layer is built (`EDD-9197`), never when a
-cursor is sealed, and without the layer nothing needs it.
+but no `subtle`). The layer checks exactly what sealing uses: when it is built it imports each key
+and then seals and opens one fixed test text with each (`deriveKey`, `encrypt`, `decrypt`; about
+40 µs a key, once), so a runtime without `crypto.subtle`, without HKDF or without AES-GCM fails at
+start-up (`EDD-9197`). A Web Crypto rejection after that, which those checks make an environment
+fault rather than a configuration one, is the run-time defect of §9.3. Without the layer nothing
+needs `crypto.subtle`.
 
 ## 6. Envelope and size
 
@@ -222,9 +242,9 @@ opened, at two choke points in `Query.ts` and two places in `Aggregate.ts`.
 | E3 | `executePlanned` (`plannedCursor`, the planner's position cursor) | emits | Same wrapper |
 | E4 | `executeFanOut` (`fanOutCursor`, `z` and `c`) | emits | Same wrapper |
 | E5 | `Aggregate.list`, plain path (`encodeKeyCursor(nextKey)`) | emits | Sealed where it is encoded |
-| A1 | `Query.startFrom` text, read by `prepared` (every terminal: `execute` / `fetch`, `collect`, `paginate`, `count`) → `resume` / `resumeFanOut` / planner `start` | accepts | Opened at the top of `prepared`, before `preparedNow`; the state carries the opened text |
-| A2 | `Aggregate.list({ cursor })`, plain path (`decodeKeyCursor`) | accepts | Opened before decoding |
-| A3 | `Aggregate.list({ cursor })` on a sharded list | refuses every cursor, `EDD-9051` | Unchanged: a sealed cursor is refused the same way, unopened |
+| A1 | `Query.startFrom` text, read by `prepared` (every terminal: `execute` / `fetch`, `collect`, `paginate`, `count`) → `resume` / `resumeFanOut` / planner `start` | accepts | Opened at the top of `prepared`, before `preparedNow`, so before any read a `prepare` step sends (`versions`' legacy-history probe) and before `resume`; the state carries the opened text. For `paginate`, under the setting captured where the stream was built (§4.1) |
+| A2 | `list(key, { cursor })`, plain path (`decodeKeyCursor`) | accepts | Opened before decoding |
+| A3 | `list(key, { cursor })` on a sharded list | refuses every cursor, `EDD-9051` | Unchanged: a sealed cursor is refused the same way, unopened |
 | A4 | #305 (unmerged): `ListPlan.plannedCursorRefusal` | decodes raw text before the query exists | Opens first (§12.1) |
 
 E1 to E4 cover every path that returns a page: `BoundQuery.fetch()` on entity index accessors,
@@ -232,6 +252,17 @@ E1 to E4 cover every path that returns a page: `BoundQuery.fetch()` on entity in
 `fetch` runs the same `Query.execute` under `collectionProvide`, and `groupCollected` passes the
 cursor through); `Entity.fetch` / `scanFetch`; an unbound `Query.execute`; #305's planned list.
 A1 covers every terminal, so a sealed cursor resumes `collect`, `paginate` and `count` too.
+`count` under `filterBy` prepares twice today (`countCore` calls `prepared`, then `collectCore`,
+which calls it again), so it opens a sealed cursor twice: about 20 µs of local work on a rare path,
+no request added or changed. Left as it is (named limit 15).
+
+**The empty string keeps 1.52.0's outcome in every mode.** It is checked before anything is opened.
+`Query.startFrom("")` returns the query as it is (no cursor on a fresh query; an earlier
+`startFrom`'s cursor stays), so `""` never reaches `prepared` and is neither opened nor refused, M3
+included. `list(key, { cursor: "" })` is refused with its existing `EDD-9094` sentence ("the cursor
+is not one a list returned"), in M3 too, never with M3's "isn't sealed". The `startFrom` doc comment,
+which says an empty string starts from the beginning, is corrected to say it leaves the query as it
+is (D29).
 
 Not emitters: `collect`, `paginate` and `count` (no cursor out); a sharded aggregate list (cursor
 always `None`); vector search (`collect` only); `GeoIndex` searches; `EventStore` reads; `Batch`
@@ -243,12 +274,16 @@ that provides the "off" setting innermost, so they pay nothing (D4). `Query` is 
 so nothing new is exported from it: both internal helpers of this design (`withoutSealing`, and
 `acceptingOpened` of §12.1) live in `internal/CursorSeal.ts`, which the barrel doesn't export.
 
-**Structural coverage.** A guard test in the style of `capacity-guard.test.ts` fails on any call of
-`Cursor.decode`, `Cursor.encodeV2`, `Cursor.encodeKeyCursor` or `Cursor.decodeKeyCursor` outside an
-allow-list (today seven sites in `Query.ts` and `Aggregate.ts`, each behind the seal or the open), and
-on any call of `CursorSeal.withoutSealing` or `CursorSeal.acceptingOpened` outside its own allow-list
-(the two `EventStore` reads; the planned list of #305), so a new emitter, acceptor or bypass can't
-skip sealing unnoticed.
+**Structural coverage.** A guard test in the style of `capacity-guard.test.ts` resolves every import
+of `internal/Cursor.js` in `src`, in any form: a namespace (`Query.ts`'s `Cursor.decode`), named
+(`Aggregate.ts`'s `decodeKeyCursor`, `encodeKeyCursor`), aliased (#305's `decode as decodeCursor` in
+`ListPlan.ts`) or a re-export. It fails on a file importing the module outside a file allow-list
+(`Query.ts`, `Aggregate.ts`, and `internal/ListPlan.ts` once #305 merges), and on a call of
+`decode`, `encodeV2`, `encodeKeyCursor` or `decodeKeyCursor`, under whatever local name it was
+imported, outside the allow-listed functions (today seven sites, each behind the seal or the open). It
+does the same for `CursorSeal.withoutSealing` and `CursorSeal.acceptingOpened` (the two `EventStore`
+reads; the planned list of #305). So a new emitter, acceptor or bypass can't skip sealing unnoticed,
+whatever its import looks like.
 
 ## 8. Rollout and rotation
 
@@ -267,10 +302,14 @@ Opening needs the keys, so "read side first" is a sequence of settings, not of r
 | sealed, listed key | `EDD-9094` (sealed, no keys); 1.52.0: `EDD-9094` (not a cursor) | resumes | resumes | resumes |
 | sealed, key not listed | `EDD-9094` | `EDD-9094` (key not held) | same | same |
 | sealed, altered, truncated or other key bytes | `EDD-9094` | `EDD-9094` (doesn't open) | same | same |
+| empty string, `startFrom("")` | no cursor (starts from the beginning) | same | same | same |
+| empty string, `list(key, { cursor: "" })` | `EDD-9094` (not one a list returned) | same | same | same |
 
-Every refusal is before any request. A 1.52.0 instance given `s1.…` refuses it through its own
-decode (`atob` throws on `.`): `EDD-9094`, nothing sent. That is the failure the sequence avoids,
-and the worst a deploy that skips a step can do: those clients restart their paging. Nothing leaks.
+The empty string is checked before anything is opened, so it keeps 1.52.0's outcome and sentence in
+every mode (§7). Every refusal is before any request. A 1.52.0 instance given `s1.…` refuses it
+through its own decode (`atob` throws on `.`): `EDD-9094`, nothing sent. That is the failure the
+sequence avoids, and the worst a deploy that skips a step can do: those clients restart their paging.
+Nothing leaks.
 
 **Adoption.** Upgrade the library (M0, nothing changes). Deploy M1 to every instance. Then M2 (cursors
 issued before sealing still resume). After the longest time a client may hold a cursor, M3.
@@ -302,7 +341,9 @@ The `ValidationError` every resume refusal already is: `EDD-9094`, operation `qu
 | Unsealed refused | `[EDD-9094] The cursor can't be opened: it isn't sealed, and this client accepts only sealed cursors.` |
 
 - Nothing from the cursor is echoed: not its text, its kid, its length or any opened byte. The
-  WebCrypto rejection (`OperationError`) is discarded, never kept as `cause`.
+  rejection of `decrypt` (`OperationError`, the tag didn't verify) is discarded, never kept as
+  `cause`. Only `decrypt` can fail because of the cursor: `deriveKey` takes any 16-byte salt, so its
+  rejection is the environment's (§9.3), never a "doesn't open".
 - A cursor that opens and then doesn't belong to the query is refused by the existing checks with
   their existing texts. Those interpolate no key value. One of them names the plan mode the cursor
   recorded (`its plan (skip-scan) can't continue as jump`): opened content, but one of seven fixed
@@ -316,8 +357,22 @@ A defect when `CursorSealing.layer` or `layerConfig` is built, naming the proble
 (never key bytes): no `crypto.subtle`; no keys; an id outside `[A-Za-z0-9_-]{1,32}`; a key that
 isn't exactly 32 bytes (text that isn't base64 or base64url of 32 bytes, or a `Uint8Array` of
 another length); `seal` naming an id not in `keys`; `acceptUnsealed: false` without `seal` (a
-client that would refuse its own cursors); `importKey` failing. A defect, as `EDD-9182`'s
-`ShardLayouts` misuse is: a deploy with a bad key fails on start, not on the first page.
+client that would refuse its own cursors); `importKey` failing; the test seal and open of a fixed
+text with each key (§5) failing or not giving the text back. A defect, as `EDD-9182`'s
+`ShardLayouts` misuse is: a deploy with a bad key, or a runtime without HKDF or AES-GCM, fails on
+start, not on the first page.
+
+### 9.3 Web Crypto failing at run time: the defect `EDD-9197`
+
+After a layer is built, a rejection of `getRandomValues`, `deriveKey` or `encrypt` while sealing, or of
+`deriveKey` while opening, is a defect (`Effect.die`) whose message is the fixed sentence
+`[EDD-9197] Web Crypto rejected a cursor seal (or open) after the layer's start-up check passed.`, the
+Web Crypto error kept as its `cause` (it holds no key bytes, no cursor and no plaintext). Never a
+fallback: a page whose cursor can't be sealed is not returned with an unsealed one, since that would
+fail open exactly where sealing was asked for. Not a typed failure either: no error union widens, and
+nothing the caller sent caused it. The start-up check (§9.2) runs the same operations, so this is
+an environment fault (a runtime that withdrew Web Crypto, a broken polyfill), not a case to handle
+(named limit 16). The registry row of `EDD-9197` covers both raise sites.
 
 ## 10. Unsealed behaviour unchanged
 
@@ -337,33 +392,58 @@ client that would refuse its own cursors); `importKey` failing. A defect, as `ED
   `Aggregate.list`'s operation), before its first request; sealing after its last. No new span, no
   new attribute. No cursor text, opened text or key reaches a span, a log or an error.
 - The server side still sees the key it resumes from, as it must: the DynamoDB request's
-  `ExclusiveStartKey` and `onRequest` observers' `request`. Sealing protects what leaves the server.
+  `ExclusiveStartKey`, and so anything that logs requests (SDK middleware, a decorated
+  `DynamoClient`). An `onRequest` observer doesn't: its event carries the display form of the key
+  condition (`lower`, `upper`) and `request`, a 1-based ordinal within the terminal call, never the
+  start key. Sealing protects what leaves the server.
 - The setting survives `Capacity.detachContext` (§4.1); no bind site is added.
 
 ## 12. Integration
 
 ### 12.1 #305 (aggregate list ranges, unmerged)
 
-#305's `ListPlan.plannedCursorRefusal` runs `Cursor.decode` on the caller's raw text before a query
-exists, so it would refuse every sealed cursor. Whichever branch merges second:
+Read on `feat/305-aggregate-list-ranges` at `f5be109f` (1.52.0 base). #305's
+`ListPlan.plannedCursorRefusal` runs `decode` (imported as `decodeCursor`) on the caller's raw text
+before a query exists, so it would refuse every sealed cursor. Whichever branch merges second:
 
-- opens the cursor (operation `list`) before `plannedCursorRefusal`, hands the opened text to
-  `Query.startFrom`, and runs that one query under `CursorSeal.acceptingOpened`, an internal helper
-  that provides, innermost, the same setting with unsealed text accepted, so `prepared` doesn't refuse
-  the opened text under M3 while the page it returns is still sealed;
-- leaves emission alone: the planned list emits through `Query.execute`, so it is sealed (E1 to E4);
-- puts A2 / E5 in `plainListCall` (#305's refactor of the plain path).
+- **Planned path** (`plannedListQuery`, then `list`'s `route._tag === "planned"` branch). Open the
+  cursor (operation `list`) under the client's setting, before `plannedCursorRefusal`: that open
+  enforces the whole mode matrix of §8 (M3 refuses an unsealed cursor there, a key not held is
+  refused there) and passes `""` through unopened to `plannedCursorRefusal`'s existing refusal. Hand
+  the opened text to `Query.startFrom` and run the query under `CursorSeal.acceptingOpened`, an
+  internal helper that provides, innermost, the same setting with unsealed text accepted, so
+  `prepared` doesn't refuse the opened text under M3. Both terminals of that branch run under it:
+  `Query.execute` (with a `limit`; its page is sealed on the way out, E1 to E4) and `Query.collect`
+  (without one; no cursor out). Nothing else in the planned path emits.
+- **Plain path.** The decode and the encode stay in `list` itself, not in `plainListCall` (which
+  prepares the key and filter and is shared with `explainList`): A2 opens before `decodeKeyCursor`
+  (`options?.cursor === undefined ? undefined : decodeKeyCursor(options.cursor)`), E5 seals
+  `encodeKeyCursor(nextKey)`. The same two lines as on 1.52.0, in their #305 positions.
+- **`explainList`** drops `cursor` from the options it describes, so it stays cursor-blind.
+- **Tests** on the merged branch: a planned list resumed from a sealed cursor with a `limit`
+  (`Query.execute`) and without one (`Query.collect`), in M2 and M3; an unsealed planned cursor
+  refused in M3 by the list's own open, before `plannedCursorRefusal`; `""` refused with the planned
+  list's existing sentence in every mode; the plain path's A2 / E5 cases of §14.
 
 `asListErrors` rebuilds the error from `entityType`, `operation` and `cause`, which is all a
 sealing refusal holds (§9.1): nothing is lost.
 
 ### 12.2 The workflow package
 
-The workflow store pages its own rows and keeps the cursors in them (`Delivery`'s ticket `cursor`,
-`Driver`'s sweep `position` / `pageEnd`, `QueueStorage`'s positions). They never reach a client.
-Three guards detect a page that didn't advance by text equality (`next === ticket.cursor`,
-`pageEnd === position`, `next === position`); a sealed cursor differs on every seal, so they would
-stop firing. `bindStorage` binds its one client under `CursorSealing.disabled`, so the workflow's
+The workflow store pages its own rows and holds the cursors itself. They never reach a client. Four
+places detect a page that didn't advance by text equality, and a sealed cursor differs on every seal,
+so each would stop firing:
+
+| Path | Check | Where the position lives |
+|---|---|---|
+| `Delivery` (`internal/Delivery.ts`, `page`) | `next === ticket.cursor` → reset | persisted on the ticket row |
+| `Driver` sweep (`internal/Driver.ts`) | `pageEnd === position` → reset | persisted (`putCursor`) |
+| `QueueStorage` traversal (the order walk) | `next === position` → `badWire` | in memory, the walk's loop variable |
+| `QueueStorage` cleanup | `next === position` → `badWire`, and the slot's continuation dropped | in memory, the backend's `cleanupTurns` map |
+
+All four read through the entities of the one client `bindStorage` binds (`DynamoClient.make`
+appears once in the package's `src`; `QueueStorage` takes `storage.entities`), so one change covers
+them: `bindStorage` binds its one client under `CursorSealing.disabled`, so the workflow's
 cursors stay 1.52.0's text whatever the application provides. Its `invalidCursor` (operation
 `query.startFrom`, cause starting `[EDD-9094]`) keeps matching, since refusals keep that shape.
 
@@ -397,7 +477,11 @@ Unit (`test/CursorSealing.test.ts` unless named; `it.effect`, recording table or
 2. **Round trip** of every form: legacy, v2, the `0x01` fallback; the opened text equals the input.
 3. **Tamper:** flip a byte in the kid, salt, ciphertext and tag; truncate; extend; `s1` → `s2`; swap
    the kid to another listed key; bad base64url. Each is `EDD-9094` "doesn't open" (or "key not
-   held"), with zero requests recorded.
+   held"), with zero requests recorded by the client itself (`mockDynamoClientLayer` counting every
+   operation, or a capacity report's request count), never by `onRequest`, which neither carries the
+   start key nor sees the reads a `prepare` step sends. One case is a `versions()` query on a
+   partition holding legacy history (its `prepare` probes before the first observed request): zero
+   calls.
 4. **Wrong key:** same kid, other bytes: refused.
 5. **Rotation:** M1 → M2 → M3 sequences over two keys; a cursor sealed with A opens after `seal` moves
    to B while A is listed, and is refused once A is dropped.
@@ -405,40 +489,71 @@ Unit (`test/CursorSealing.test.ts` unless named; `it.effect`, recording table or
 7. **No leak:** a refused terminal under a capturing `Logger` and `Tracer`; neither the cursor, the
    opened text nor the key (base64, base64url, hex) appears in any log line, span attribute, span
    event or `JSON.stringify` of the error; each cause equals one of the four sentences exactly.
-8. **Construction:** each `EDD-9197` condition, `crypto.subtle` removed included.
+8. **Construction:** each `EDD-9197` condition, `crypto.subtle` removed included, and a
+   `crypto.subtle` stub whose `deriveKey`, `encrypt` or `decrypt` rejects (or whose `decrypt`
+   returns other bytes) failing the build through the test seal and open.
 9. **Filtered `maxPages(1)` empty page:** the issue's query returns no items and a sealed cursor that
    opens, and resuming reads on from the right key (the cursor is all the progress the client has);
    the over-read path (`cursorFromItem`) too.
-10. **Every terminal:** `collect`, `paginate` and `count` resume from a sealed cursor.
+10. **Every terminal:** `collect`, `paginate` and `count` (with and without `filterBy`) resume from
+    a sealed cursor.
 11. **Every emitter:** entity index, `scan()`, `history()`, a collection, `.within()` skip-scan,
     `.zorder()` jump, a sharded fan-out (`z` and `c` intact after opening), `Aggregate.list`
     legacy and v2; a sharded list refuses a sealed cursor with `EDD-9051`.
 12. **Travel:** bound under `disabled` with sealing ambient → unsealed; bound with nothing, run under
-    the layer → sealed; bound under the layer, run without → sealed; `status` reports each.
+    the layer → sealed; bound under the layer, run without → sealed; `status` reports each. The same
+    for `paginate` streams consumed outside their binding context (§4.1): a bound entity accessor, a
+    collection and the bound `Entity.paginate` helper, each bound under the layer and consumed in a
+    fiber with no setting (resumes its own sealed cursor), bound under `disabled` and consumed under
+    the layer (no opening: a sealed cursor is refused "sealed, no keys"), and bound with nothing and
+    consumed under the layer (opens); an unbound `Query.paginate` takes the setting where its effect
+    ran.
 13. **Internal callers:** `EventStore` `currentVersion` / `headAbove` under sealing call
     `subtle.encrypt` zero times (a spy on `globalThis.crypto.subtle`).
-14. **Workflow:** the store's client stays unsealed under an ambient sealing layer, and its reset
-    tests pass under it (in the workflow package).
+14. **Workflow:** the store's client stays unsealed under an ambient sealing layer, and the tests of
+    all four progress checks of §12.2 pass under it (in the workflow package): delivery's reset, the
+    sweep's reset, the queue traversal's and the queue cleanup's `badWire` on a page that didn't
+    advance, and cleanup resuming its in-memory continuation.
 15. **Pinned bytes** (`test/CursorBytes152.test.ts`, `test/fixtures/cursors-1.52.0.json` from the
     published 1.52.0): every emitter's cursor and every resume's requests, with no setting, with
     `disabled` and in M1.
 16. **Same requests:** a resume from a sealed cursor sends the requests of its unsealed text.
 17. **Capacity:** reports identical on and off (`ConsumedCapacity.coverage` cases unchanged).
 18. **Guards:** `test/web-crypto-guard.test.ts`: no `src` file of any package imports `node:crypto`
-    or `crypto`, and the main entry's import graph reaches neither. `test/cursor-sealing-guard.test.ts`:
-    the codec calls of §7 only in the allow-listed functions.
+    or `crypto`, and the repository's own import graph from each package entry (relative specifiers
+    only, as `compression-subpath-guard.test.ts` walks it) reaches neither. Dependencies' own imports
+    are outside it: the AWS SDK's are its own, and the sealing code reaches only
+    `globalThis.crypto.subtle`. `test/cursor-sealing-guard.test.ts`: every import form of
+    `internal/Cursor.js` and `internal/CursorSeal.js` resolved (namespace, named, aliased, re-export),
+    the importing files and the codec calls of §7 only where allow-listed, with a fixture case for each
+    import form.
+19. **Run-time crypto failure (§9.3):** after a successful build, a `crypto.subtle` stub that rejects
+    `encrypt` (or `deriveKey`) makes `fetch()` and `list` die with `[EDD-9197]`, no cursor
+    returned and no unsealed cursor in any page; one that rejects `deriveKey` while opening dies the
+    same way; one whose `decrypt` rejects is the "doesn't open" refusal. That error unions stay as
+    they are is test 20's.
+20. **Types** (`test/CursorSealing.types.test.ts`): `seal` naming a listed id compiles and a
+    misspelt one is a `@ts-expect-error` (the `NoInfer` form); `layer` is `Layer<never>`,
+    `layerConfig` `Layer<never, ConfigError>`, `disabled` `Layer<never>`, `status`
+    `Effect<Status>`; every bound terminal (`fetch`, `collect`, `paginate`, `count`, an aggregate's
+    `list`) keeps `R = never` and its 1.52.0 error union with the layer merged in, beside the existing
+    `PageCursor.types.test.ts`.
+21. **Empty string:** `startFrom("")` starts from the beginning in M0 to M3 with no refusal, and
+    leaves an earlier `startFrom`'s cursor in place; `list(key, { cursor: "" })` is refused with its
+    1.52.0 sentence in M0 to M3.
 
 Connected (`test/connected.cursor-sealing.test.ts`, DynamoDB Local): sealed pagination through an
 entity index, a scan, a collection, `.within()`, `.zorder()`, a sharded index and `Aggregate.list`;
 the filtered empty page; two clients with different settings over one table (rotation, M0 refusing a
-sealed cursor); a tampered cursor refused with no request (`onRequest` sees none). The example runs.
+sealed cursor); a tampered cursor refused with no request (the recording client or capacity report
+sees none). The example runs.
 
 ## 15. Codes
 
 | Code | Raised | Condition |
 |---|---|---|
 | `EDD-9094` (existing) | terminals (`query.startFrom`), `Aggregate.list` (`list`) | gains the four sealing reasons of §9.1 |
-| `EDD-9197` (new) | `CursorSealing.layer` / `layerConfig`, when the layer is built (a defect) | a configuration it can't use (§9.2) |
+| `EDD-9197` (new) | `CursorSealing.layer` / `layerConfig`, when the layer is built; a terminal sealing or opening a cursor (both defects) | a configuration or runtime the layer can't use, its start-up seal and open included (§9.2); Web Crypto rejecting a seal, or an open's key derivation, after that check passed (§9.3) |
 
 `EDD-9196` is taken by #308 on a branch in flight; `EDD-9197` is allocated in the registry by this
 commit.
@@ -469,13 +584,18 @@ unchanged.
 `prepared`, so one place covers them.
 
 ### D3. Two choke points, plus a guard (in)
-**Recommendation:** open at the top of `prepared`, seal in one wrapper in the public `Query.execute`,
-plus the two lines in `Aggregate.list`; a guard test fails on a cursor codec call outside the
-allow-list.
+**Recommendation:** open at the top of `prepared` (for `paginate`, under the setting captured where
+the stream is built, D7), seal in one wrapper in the public `Query.execute`, plus the two lines in
+`Aggregate.list`; a guard test resolves every import form of the cursor codec and fails on a file
+importing it, or a call of it, outside the allow-list. `count` under `filterBy` prepares, and so
+opens, twice, as it prepares twice today (named limit 15).
 **Alternatives:** seal at each encoder (`encodeCursor`, `cursorFromItem`, `plannedCursor`,
 `fanOutCursor`) and open at each decoder, as the planners would then need to be async.
 **Why:** the planners and `resume` stay synchronous and unchanged because they see the opened text;
 four encoders and three decoders become two points, and the guard makes "none left out" structural.
+A guard matching only `Cursor.x` calls would miss `Aggregate.ts`'s named imports and #305's alias.
+Reusing `count`'s prepared state for its `filterBy` path would save about 20 µs on a rare path and
+restructure a terminal this change doesn't otherwise touch.
 
 ### D4. Internal callers that drop the cursor don't seal (in)
 **Recommendation:** `EventStore`'s `currentVersion` and `headAbove` run under the internal
@@ -503,13 +623,18 @@ that major.
 ### D7. The setting is a `Context.Reference` captured at bind (changed from the issue)
 **Recommendation:** §4: a reference with an "off" default, captured by `DynamoClient.make`'s existing
 context capture, read from the fiber otherwise, `CursorSealing.disabled` to pin off. No
-`DynamoClient.make` option.
+`DynamoClient.make` option. A stream takes the setting where it is built: `paginateInternal` reads
+it where its effect runs and `Stream.provideService`s it to the deferred `prepared`, as
+`Capacity.operationStream` does for `Reporting` (§4.1).
 **Alternatives:** the issue's "read from context as `BlobStore` and `Compression` are" (a service with
 `serviceOption`); a `DynamoClient.make({ cursorSealing })` option.
 **Why:** a service read with `serviceOption` can't express "off" for a client bound without it (the
-workflow needs that pin, §12.2). The reference is how `ConsumedCapacity.Reporting` already travels,
+workflow needs that pin, §12.2). The reference travels as `ConsumedCapacity.Reporting` already does,
 needs no bind-site change, and keeps `R = never`. A make option would touch every overload of a file
-#305 rewrites heavily.
+#305 rewrites heavily. Without the stream capture, `paginate`'s `prepared` runs in the consumer's
+fiber, outside the bound `provide`, so a client bound with keys couldn't resume its own cursor through
+`paginate` (checked on effect 4.2.0); with it, a client bound without a setting still reads the
+consumer's, since a bound stream is built where it starts.
 
 ### D8. An explicit `seal` key id; every listed key opens (changed from the issue)
 **Recommendation:** `keys` lists every opener; `seal` names the sealer; no `seal` is open only.
@@ -528,9 +653,11 @@ question).
 
 ### D10. The workflow package's client is pinned unsealed (in)
 **Recommendation:** `bindStorage` binds under `CursorSealing.disabled` (§12.2).
-**Alternatives:** let it seal and replace its three text-equality guards by comparisons of opened text.
-**Why:** its cursors never leave the server, so sealing protects nothing there, and its guards rely on
-equal text. One line, and its stored rows stay 1.52.0's.
+**Alternatives:** let it seal and replace its four text-equality checks (delivery, sweep, queue
+traversal, queue cleanup) by comparisons of opened text.
+**Why:** its cursors never leave the server, so sealing protects nothing there, and its checks rely on
+equal text. All four read through the one client `bindStorage` binds, so one line covers them, and its
+stored rows stay 1.52.0's.
 
 ### D11. AES-256-GCM through Web Crypto only (in)
 **Recommendation:** §5.
@@ -560,10 +687,14 @@ problem; 256-bit is the conservative default at no cost. The id is in the clear,
 not to put anything meaningful in it.
 
 ### D15. A bad configuration is the defect `EDD-9197` when the layer is built (in)
-**Recommendation:** §9.2.
-**Alternatives:** a typed error from the layer; checking lazily at the first seal.
+**Recommendation:** §9.2, the build including a seal and open of a fixed text with each key.
+**Alternatives:** a typed error from the layer; checking lazily at the first seal; checking only that
+`crypto.subtle` exists and the keys import.
 **Why:** a key that can't be used is a deploy mistake, best found at start-up, as `EDD-9182` is for
-`ShardLayouts`. `ConfigError` stays for a missing config value.
+`ShardLayouts`. `ConfigError` stays for a missing config value. A successful `importKey` doesn't show
+that `deriveKey` to AES-GCM and `encrypt` / `decrypt` work (each can reject on its own), so the build
+runs them once per key (about 40 µs a key), and the start-up guarantee is exactly the operations
+sealing uses.
 
 ### D16. Async stays in the terminals (in)
 **Recommendation:** the layer imports keys in `Layer.effect`; sealing and opening are Effects inside
@@ -605,10 +736,15 @@ client nothing.
 could leak.
 
 ### D22. The #305 merge plan (in)
-**Recommendation:** §12.1, done by whichever branch merges second.
+**Recommendation:** §12.1 (read at `f5be109f`), done by whichever branch merges second: the planned
+path opens before `plannedCursorRefusal` under the full mode matrix and runs both its terminals
+(`Query.execute` with a `limit`, `Query.collect` without) under `acceptingOpened`; the plain path's
+open and seal stay in `list` itself, around `decodeKeyCursor` and `encodeKeyCursor`, not in
+`plainListCall`.
 **Alternatives:** make `plannedCursorRefusal` async and open there itself; a state flag set through a
 new `Query.startFromOpened` (a new member of the public `Query` namespace).
-**Why:** one opening per call, at the list's entry, and no new public export.
+**Why:** one opening per call, at the list's entry, and no new public export. `plainListCall` is shared
+with `explainList`, which drops the cursor, so neither codec call belongs there.
 
 ### D23. No binding to the query, partition or caller (out)
 **Recommendation:** out, per constraint 3.
@@ -638,9 +774,35 @@ compaction is its own change.
 **Why:** rollout and rotation are operational steps that need their own page and a runnable example.
 
 ### D28. Test plan (in)
-**Recommendation:** §14, unit and connected.
+**Recommendation:** §14, unit, type and connected: zero requests asserted on the client itself (a
+recording client or capacity report, never `onRequest`), `paginate` consumed outside its binding,
+the four workflow progress checks, the run-time crypto failure and every import form in the guard.
 **Alternatives:** none.
-**Why:** each owner constraint gets a test that fails if it is broken.
+**Why:** each owner constraint gets a test that fails if it is broken, and each API promise (the
+typed `seal`, `R = never`, unchanged error unions) a type test.
+
+### D29. The empty string keeps its 1.52.0 outcome in every mode (in)
+**Recommendation:** checked before anything is opened: `Query.startFrom("")` leaves the query as it is
+(no cursor on a fresh query; an earlier cursor stays), never opened or refused, M3 included;
+`list(key, { cursor: "" })` keeps its `EDD-9094` sentence in every mode, M3's "isn't sealed"
+included. The `startFrom` doc comment is corrected to say an empty string leaves the query as it is.
+**Alternatives:** treat `""` as an unsealed cursor (refused in M3 with "isn't sealed" on both paths);
+make `startFrom("")` clear an earlier cursor.
+**Why:** `""` holds no key, so sealing has nothing to protect in it, and an application that passes
+`""` for "first page" (the doc comment's advice) must not break when it moves to M3. Changing what
+`startFrom("")` does to an earlier cursor is a behaviour change outside this issue; the doc comment
+promising "from the beginning" is the inaccuracy, and the fix is the comment.
+
+### D30. Web Crypto failing after start-up is a defect, never an unsealed fallback (in)
+**Recommendation:** §9.3: a rejection of `getRandomValues`, `deriveKey` or `encrypt` while sealing, or
+of `deriveKey` while opening, is the defect `[EDD-9197]` with the Web Crypto error as `cause`; only
+`decrypt`'s rejection is the "doesn't open" refusal.
+**Alternatives:** return the page with its unsealed cursor; a typed failure (a new error-union member,
+or a `DynamoError`); map every rejection to "doesn't open".
+**Why:** a fallback fails open exactly where sealing was asked for; a typed failure widens every
+terminal's union for a fault the start-up check (D15) already rules out in practice; and only
+`decrypt` can fail because of the cursor, so calling a `deriveKey` fault "doesn't open" would blame
+the client for the server's environment.
 
 ## 18. Owner decisions
 
@@ -650,7 +812,8 @@ compaction is its own change.
    can hand any cursor it was given to any query. The existing checks apply after opening, as they do
    to an unsealed cursor.
 2. **Sealed text differs on every seal.** The same position seals to different text each time; never
-   compare cursors by text (why the workflow is pinned unsealed).
+   compare cursors by text (why the workflow, whose four progress checks compare text, is pinned
+   unsealed).
 3. **No expiry.** A sealed cursor opens for as long as its key is listed; key rotation is the only
    lifetime.
 4. **The key id and the length are visible.** The kid is in the clear, and the length reveals the
@@ -661,17 +824,30 @@ compaction is its own change.
    expose only the two cursors sharing it.
 7. **Key material in memory.** A `Redacted` string can't be wiped; the imported `CryptoKey` is
    non-extractable, but the caller's text stays until collected.
-8. **The server still sees the key.** DynamoDB requests and `onRequest` observers carry
-   `ExclusiveStartKey` as before; an application that logs those logs the key.
+8. **The server still sees the key.** DynamoDB requests carry `ExclusiveStartKey` as before; an
+   application that logs requests (SDK middleware, a decorated `DynamoClient`) logs the key. An
+   `onRequest` observer's event doesn't carry it (§11).
 9. **The window keeps today's forgery surface.** In M1 and M2 an unsealed cursor a client crafts is
    accepted, as on 1.52.0, within what the query reads.
 10. **A skipped rollout step restarts paging.** An instance in M0, or on 1.52.0, refuses a sealed
     cursor; its clients restart their paging. Nothing leaks.
 11. **No length cap.** An incoming cursor of any length is base64-decoded and decrypted (about 20 µs
     for a typical cursor), as an unsealed one is parsed today; the application's HTTP limits bound it.
-12. **Web Crypto required to seal.** A runtime without `crypto.subtle` (Node 18 without its flag, an
-    insecure browser context) can't build the layer (`EDD-9197`); without the layer it runs as today.
+12. **Web Crypto required to seal.** A runtime without `crypto.subtle`, or whose `crypto.subtle`
+    lacks HKDF or AES-GCM (Node 18 without its flag, an insecure browser context), can't build the
+    layer (`EDD-9197`, found by the start-up seal and open); without the layer it runs as today.
 13. **Operator tokens stay readable:** `rekey`'s resume token and `BlobGc.sweepStore`'s `startAfter`
     (D5).
 14. **One refusal names a recorded plan mode.** After opening, the existing refusal for a cursor whose
     plan can't continue names the plan mode the cursor recorded, one of seven fixed names (§9.1).
+15. **`count` under `filterBy` opens twice.** It prepares twice today (`countCore`, then
+    `collectCore`), so a sealed cursor is opened twice there: about 20 µs more local work, no request
+    added or changed (§7).
+16. **Web Crypto failing after start-up is a defect.** A rejection the start-up check didn't foresee
+    (a runtime that withdrew Web Crypto, a broken polyfill) fails the terminal as `[EDD-9197]`: the
+    page read is not returned, and no unsealed cursor is (§9.3).
+17. **A stream keeps the setting where it was built.** A `paginate` stream opens its cursor under the
+    setting in force where the stream was built: a bound one under its binding's (or, bound without
+    one, the consuming fiber's, where a bound stream is built); an unbound `Query.paginate` under the
+    setting of the fiber that ran its effect, even if another fiber consumes it, as for `Reporting`
+    (§4.1).
