@@ -114,6 +114,7 @@ import {
 } from "effect"
 import { type BlobRef, BlobStore } from "./BlobStore.js"
 import type { DynamoClient, DynamoClientError, DynamoClientService } from "./DynamoClient.js"
+import { refuseLifecycleOps } from "./Entity.js"
 import { attributeValueEquals } from "./internal/AttributeValueEquals.js"
 import { STREAM_FAMILY_SK } from "./internal/BlobKeys.js"
 import * as BlobLedger from "./internal/BlobLedger.js"
@@ -5186,6 +5187,9 @@ export const makeStream = <
       const headProof = options?.headProof
       const proofOp = yield* headProofOp(headProof, additionalOps)
 
+      // The outer stream can upload its own events before the additional items are built.
+      if (additionalOps.length > 0)
+        yield* refuseLifecycleOps(additionalOps, "EventStore.append.additionalItems")
       const parts = yield* buildAppend(streamId, events, expectedVersion, options)
       if (parts === undefined) return { version: expectedVersion, events: [] }
 

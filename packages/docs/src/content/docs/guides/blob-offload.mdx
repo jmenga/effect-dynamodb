@@ -638,11 +638,32 @@ const next =
 ### Purge
 
 ```typescript region="purge" example="guide-blob-offload.ts"
-// purge deletes every row of the item, then its object versions
+// purge deletes the item's rows, then its own object versions
 yield* db.entities.Documents.purge({ docId: "d-3" })
 ```
 
-An entity's `purge` needs the `BlobStore` up front (without one it fails with `NotProvided` before any row is deleted). After every row delete succeeds, it re-reads the family with the confirm-read's bracket and deletes the versions the purged rows named, and any other version old enough not to be in flight. A younger unnamed version (the upload of a write racing the purge) is left for the sweep. Purge doesn't wait for a grace: it is an explicit "delete this item's data".
+If the entity offloads any fields, `purge` needs the `BlobStore` up front. Without one it fails with `NotProvided` before deleting any row. Once every row delete succeeds, it re-reads the family and deletes its own unreferenced versions that the rows named or that are too old to be in flight. It leaves younger unnamed versions for the sweep. There's no grace period.
+
+A **foreign version** is an object version outside this item's family, such as a source table's version that a copied or restored row still names. Entity purge never deletes it. Before the first delete, `purge(key)` logs the distinct foreign refs it found in the fields the entity offloads, up to 100 per warning. The annotations include `table`, `pk`, `sk` and `refs`. A retry after a lost race can log again.
+
+`purge(key)` returns nothing. Pass `{}` or `{ onForeign: "report" }` to log the same warnings and get the refs in `report.foreign`. A purge that fails partway through returns no report. The warnings remain.
+
+Use `onForeign: "fail"` if you need to record the refs while the rows still name them. If purge finds any, it fails with a `ValidationError` (`EDD-9200`) before deleting any row, unique sentinel or object. The `ForeignVersionsFound` cause lists the whole item's refs, including its history. Import it from `effect-dynamodb`. Here `copiedDoc` names a document copied from another table.
+
+```typescript region="purge-foreign" example="guide-blob-offload.ts"
+const documents = db.entities.Documents
+const itemReport = yield* documents.purge(copiedDoc, { onForeign: "fail" }).pipe(
+  Effect.catchTag("ValidationError", (error) => {
+    if (!(error.cause instanceof ForeignVersionsFound)) return Effect.fail(error)
+    // The rows still exist. Record their refs before removing them.
+    return Effect.logInfo("Keeping these versions", error.cause.refs).pipe(
+      Effect.andThen(documents.purge(copiedDoc, { onForeign: "report" })),
+    )
+  }),
+)
+```
+
+Once no other table needs these versions, you can pass `error.cause.refs` or `itemReport.foreign` to the store's `delete`. Entity purge never does this for you.
 
 ### Purging a stream
 
@@ -803,6 +824,9 @@ S3 throttles a key with too many versions (AWS's guidance is to stay well below 
 | `EDD-9119` | a stream record lacks the images reaping or change detection needs (`NEW_AND_OLD_IMAGES`) |
 | `EDD-9120` | an offloaded field's write input is unusable, or a `Stream` is used twice |
 | `EDD-9146` | a member with an offloaded field is bound, written unbound or purged as an unbound stream, on a table whose schema doesn't set `escapeKeys: true`; or `rekey` would move a row that holds a pointer |
+| `EDD-9200` | an entity purge with `onForeign: "fail"` found foreign versions. `ForeignVersionsFound.refs` lists them. Nothing was deleted |
+| `EDD-9201` | entity purge options aren't an object or `onForeign` isn't `"report"` or `"fail"` |
+| `EDD-9202` | a multi-item operation was given `purge`, `restore`, `getVersion` or `deleted.get`. Run it on its own |
 
 ## What's next?
 

@@ -35,6 +35,7 @@ export {
   DynamoError,
   DynamoValidationError,
   EmbeddingError,
+  ForeignVersionsFound,
   InternalServerError,
   ItemAlreadyExists,
   ItemDeleted,

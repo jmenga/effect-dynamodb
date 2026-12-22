@@ -8,7 +8,9 @@
  *   member computes from its own physical table name and the row's partition
  *   and family, whatever leading prefix stands in front of them (an earlier
  *   `offload.prefix` or store prefix keeps a version own). Any other pointer a
- *   row holds is **foreign**. GC and entity purge leave it alone. Stream
+ *   row holds is **foreign**. GC and entity purge leave it alone. Entity
+ *   purge logs and reports the foreign versions its offloaded attributes
+ *   name, or refuses before its first delete (`onForeign: "fail"`). Stream
  *   purge can delete a pinned foreign version only when its key hashes
  *   match that row and attribute under a named source table. No foreign
  *   prefix joins the listing here.

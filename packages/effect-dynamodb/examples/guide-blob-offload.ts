@@ -58,7 +58,7 @@ import { Base64 } from "effect/encoding"
 // Import from source (use "effect-dynamodb" and "effect-dynamodb/blob/s3" when published)
 import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
-import { UncoveredForeignVersions } from "@effect-dynamodb/schema/Errors.js"
+import { ForeignVersionsFound, UncoveredForeignVersions } from "@effect-dynamodb/schema/Errors.js"
 import * as BlobGc from "../src/BlobGc.js"
 import { type BlobRef, BlobStore } from "../src/BlobStore.js"
 import * as S3BlobStore from "../src/blob/s3.js"
@@ -650,7 +650,7 @@ const program = Effect.gen(function* () {
   )
 
   // #region purge
-  // purge deletes every row of the item, then its object versions
+  // purge deletes the item's rows, then its own object versions
   yield* db.entities.Documents.purge({ docId: "d-3" })
   // #endregion
   const purged = yield* later(Duration.sum(Duration.minutes(79), Duration.days(1)))(
@@ -691,9 +691,10 @@ const program = Effect.gen(function* () {
   assertEq([after.referenced, after.listed], [0, 0], "stream purge left no versions")
   yield* Console.log(`Purged the ledger and ${deleted} object versions`)
 
-  // Restore a second ledger from a table we can retire. Its three rows
-  // fit on one page. Copy the pointers unchanged, then drop the source.
+  // Restore a document and a second ledger from a table we can retire.
+  // All four rows fit on one page. Copy the pointers unchanged, then drop the source.
   const source = `${TABLE_NAME}-source`
+  const copiedDoc = { docId: "d-5" }
   const restoredId = { ledgerId: "l-2" }
   yield* Effect.acquireUseRelease(
     client.createTable({
@@ -703,6 +704,15 @@ const program = Effect.gen(function* () {
     }),
     () =>
       Effect.gen(function* () {
+        yield* Documents.put({
+          ...copiedDoc,
+          owner: "ada",
+          title: "Receipt",
+          body: new Body({ text: "paid", words: 1 }),
+          scan: pdfBytes(1_000),
+        })
+          .asEffect()
+          .pipe(Effect.provide(MainTable.layer({ name: source }), { local: true }))
         const entry = textOf(140_000, 9)
         const events = [new Recorded({ entry }), new Voided({ reason: "withdrawn" })]
         yield* Ledger.append(restoredId, events, 0, { seal: true, snapshot: { entries: [entry] } }).pipe(
@@ -713,6 +723,23 @@ const program = Effect.gen(function* () {
       }),
     () => client.deleteTable({ TableName: source }).pipe(Effect.orDie),
   )
+
+  // #region purge-foreign
+  const documents = db.entities.Documents
+  const itemReport = yield* documents.purge(copiedDoc, { onForeign: "fail" }).pipe(
+    Effect.catchTag("ValidationError", (error) => {
+      if (!(error.cause instanceof ForeignVersionsFound)) return Effect.fail(error)
+      // The rows still exist. Record their refs before removing them.
+      return Effect.logInfo("Keeping these versions", error.cause.refs).pipe(
+        Effect.andThen(documents.purge(copiedDoc, { onForeign: "report" })),
+      )
+    }),
+  )
+  // #endregion
+  assertEq(itemReport.foreign.length, 1, "the source's scan")
+  // Only because the source is gone and no other copy needs the scan.
+  const store = yield* BlobStore
+  yield* store.delete(itemReport.foreign)
 
   // #region purge-stream-foreign
   const outcome = yield* ledger.purge(restoredId, { onForeign: "fail" }).pipe(

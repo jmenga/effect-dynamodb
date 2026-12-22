@@ -29,6 +29,7 @@ import {
   DynamoValidationError,
   Entity,
   EventStore,
+  Expression,
   Offload,
   ShardLayouts,
   Table,
@@ -595,6 +596,71 @@ describe("a hook that fails or is refused defers the ticket and claims nothing",
     expect(result.ticket.kept).toBe(true)
     expect(result.ticket.delay).toBeGreaterThanOrEqual(delay)
     expect(result.ticket.delay).toBeLessThan(delay + 5000)
+  }
+
+  const key = { id: "a" }
+  for (const [name, op] of [
+    ["purge", Versioned.purge(key)],
+    ["restore", Versioned.restore(key)],
+    ["getVersion", Retained.getVersion(key, 1)],
+    ["deleted.get", Versioned.deleted.get(key)],
+    [
+      "checked getVersion",
+      Transaction.check(
+        Retained.getVersion(key, 1),
+        Expression.condition({ attributeNotExists: "pk" }),
+      ),
+    ],
+  ] as const) {
+    it.effect(`refuses ${name} in a hook's writes before sending them`, () => {
+      const tracing = recordingTracer()
+      const logs: ReturnType<typeof Logger.formatStructured.log>[] = []
+      const requests: string[] = []
+      return deferredBy(
+        () => Effect.succeed(ActivationHook.Continue({ writes: [op as never] })),
+        {},
+        () =>
+          Versioned.put({ ...key, note: "live" })
+            .asEffect()
+            .pipe(Effect.asVoid),
+        (env) => {
+          env.table.hooks.onRequest = ({ command, input }) => {
+            if (
+              input.TableName === "app" ||
+              input.TransactItems?.some((item: Record<string, { TableName: string }>) =>
+                Object.values(item).some((part) => part.TableName === "app"),
+              )
+            )
+              requests.push(command)
+          }
+        },
+      ).pipe(
+        verify((result) => {
+          expectDeferred(result)
+          expect(result.calls).toBe(1)
+          expect(requests).toEqual([])
+          expect(result.rows("Versioned")).toHaveLength(1)
+          const { status } = tracing.latest("Workflow.ActivationHook")
+          const exit = status._tag === "Ended" ? status.exit : undefined
+          const error =
+            exit?._tag === "Failure" && Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+          expect(error).toMatchObject({ _tag: "WorkflowActivationRefused", problem: "write" })
+          expect(logs.map((line) => line.annotations)).toEqual([
+            {
+              "workflow.target": expect.stringMatching(/^[a-f0-9]{64}$/),
+              "workflow.error": "WorkflowActivationRefused",
+              "workflow.code": "EDD-9193",
+              "workflow.problem": "write",
+            },
+          ])
+        }),
+        Effect.withTracer(tracing.tracer),
+        Effect.provide(
+          Logger.layer([Logger.make((options) => logs.push(Logger.formatStructured.log(options)))]),
+          { local: true },
+        ),
+      )
+    })
   }
 
   for (const [problem, decision] of [

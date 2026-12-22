@@ -611,6 +611,39 @@ export class CompressorNotRegistered extends Data.TaggedError(
   }
 }
 
+/** The fields of a {@link ForeignVersionsFound}. */
+export type ForeignVersionsFoundFields = {
+  readonly entityType: string
+  /** The distinct foreign versions named by all the item's rows. */
+  readonly refs: ReadonlyArray<BlobRef>
+}
+
+/**
+ * An entity purge with `onForeign: "fail"` found object versions under
+ * another table's keys. No row, sentinel or object was deleted.
+ *
+ * Never in an error channel. This is the `cause` of the purge's
+ * `ValidationError` (`[EDD-9200]`).
+ *
+ * ```ts
+ * Effect.catchTag("ValidationError", (e) =>
+ *   e.cause instanceof ForeignVersionsFound ? record(e.cause.refs) : Effect.fail(e))
+ * ```
+ *
+ * Delete a version only once no other table needs it. The purge never does.
+ */
+export class ForeignVersionsFound extends Data.TaggedError(
+  "ForeignVersionsFound",
+)<ForeignVersionsFoundFields> {
+  constructor(fields: ForeignVersionsFoundFields) {
+    super(fields)
+    this.message =
+      `[EDD-9200] This "${fields.entityType}" item names ${fields.refs.length} foreign ` +
+      `version${fields.refs.length === 1 ? "" : "s"}. Nothing was deleted. ` +
+      'Delete or record these versions, then purge with onForeign: "report".'
+  }
+}
+
 /** The fields of an {@link UncoveredForeignVersions}. */
 export type UncoveredForeignVersionsFields = {
   readonly streamName: string

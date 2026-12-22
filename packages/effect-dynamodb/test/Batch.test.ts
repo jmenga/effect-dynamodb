@@ -197,6 +197,34 @@ beforeEach(() => {
 })
 
 describe("Batch", () => {
+  const key = { userId: "u-1" }
+  for (const [name, op] of [
+    ["purge", UserEntity.purge(key)],
+    ["restore", UserEntity.restore(key)],
+    ["getVersion", UserEntity.getVersion(key, 2)],
+    ["deleted.get", UserEntity.deleted.get(key)],
+  ] as const) {
+    for (const [path, run] of [
+      ["get", () => Batch.get([op as never])],
+      ["write", () => Batch.write([op as never])],
+    ] as const) {
+      it.effect(`${path} refuses ${name} by name before sending (EDD-9202)`, () =>
+        Effect.gen(function* () {
+          mockBatchGetItem.mockResolvedValueOnce({ Responses: { "test-table": [] } })
+          mockBatchWriteItem.mockResolvedValueOnce({})
+          const error = yield* run().pipe(Effect.flip)
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: expect.stringContaining("[EDD-9202]"),
+          })
+          expect(String(error.cause)).toContain(name)
+          expect(mockBatchGetItem).not.toHaveBeenCalled()
+          expect(mockBatchWriteItem).not.toHaveBeenCalled()
+        }).pipe(Effect.provide(TestLayer, { local: true })),
+      )
+    }
+  }
+
   describe("get", () => {
     it.effect("batch gets multiple items across entities with typed tuple", () =>
       Effect.gen(function* () {

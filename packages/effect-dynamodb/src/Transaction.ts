@@ -27,7 +27,7 @@ import {
 import { Effect, Function as Fn } from "effect"
 import type { DynamoClient, DynamoClientError } from "./DynamoClient.js"
 import type { TransactableInfo } from "./Entity.js"
-import { extractTransactable } from "./Entity.js"
+import { extractTransactable, lifecycleRefusal, refuseLifecycleOps } from "./Entity.js"
 import type { ExpressionResult } from "./Expression.js"
 import * as BlobLedger from "./internal/BlobLedger.js"
 import type { AnyGet, GetBlobErrors, GetSuccess, WriteOpBlobErrors } from "./internal/BoundCrud.js"
@@ -96,6 +96,9 @@ export {
  * produce, and a condition check on a row you are not writing is the standard
  * way to assert a cross-entity invariant inside one transaction (#108).
  *
+ * A lifecycle descriptor such as `getVersion` cannot check the live row.
+ * The enclosing write fails with `ValidationError` (`[EDD-9202]`).
+ *
  * Works in pipe: `Users.get(key).pipe(Transaction.check(expr))`
  * Or data-first: `Transaction.check(db.entities.Users.get(key), expr)`
  */
@@ -104,6 +107,18 @@ export const check: {
   (self: AnyGet, condition: ExpressionResult): ConditionCheckOp
 } = Fn.dual(2, (self: AnyGet, condition: ExpressionResult): ConditionCheckOp => {
   const info = extractTransactable(self)
+  const refusal = lifecycleRefusal([self], "Transaction.check")
+  if (info && refusal) {
+    // This is a synchronous descriptor. Fail on the enclosing write's error
+    // channel, even when an untyped caller supplied a delete-shaped purge.
+    return {
+      [ConditionCheckTypeId]: ConditionCheckTypeId,
+      _entity: info.entity,
+      _key: info.key!,
+      _condition: condition,
+      _lifecycleRefusal: refusal,
+    }
+  }
   if (!info || info.opType !== "get") {
     // Sync API — there is no error channel to fail into, so this stays a throw.
     throw new Error(getRejectReason("Transaction.check"))
@@ -248,6 +263,7 @@ const transactGetCore = <const T extends ReadonlyArray<AnyGet>>(
     // Unwrap each position to its get descriptor. A rejection belongs on the
     // error channel, not as a defect — the caller can neither catch nor
     // discriminate a thrown Error.
+    yield* refuseLifecycleOps(items, "transactGet")
     const infos: Array<TransactableInfo> = []
     for (const item of items) {
       const info = extractTransactable(item)

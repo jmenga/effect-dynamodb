@@ -19,7 +19,7 @@ import {
 import { Effect } from "effect"
 import type { DynamoClient, DynamoClientError } from "./DynamoClient.js"
 import type { EntityDelete, EntityPut, TransactableInfo } from "./Entity.js"
-import { extractTransactable } from "./Entity.js"
+import { extractTransactable, refuseLifecycleOps } from "./Entity.js"
 import { expiredWithCommitted } from "./internal/BlobCalls.js"
 import * as BlobLedger from "./internal/BlobLedger.js"
 import type {
@@ -140,6 +140,7 @@ const getCore = <const T extends ReadonlyArray<AnyGet>>(
     // error channel, not as a defect — a thrown Error is neither catchable nor
     // discriminable by the caller (the same judgement `Batch.write` made in
     // #100).
+    yield* refuseLifecycleOps(items, "batchGet")
     const infos: Array<TransactableInfo> = []
     for (const item of items) {
       const info = extractTransactable(item)
@@ -382,6 +383,7 @@ const writeCore = (
 
     // 1. Build every op — local work only, so a refused op (the checks below,
     //    an invalid input) leaves nothing uploaded.
+    yield* refuseLifecycleOps(operations, "batchWrite")
     const built: Array<BuiltWrite> = []
     for (const op of operations) {
       const info = extractTransactable(op)
