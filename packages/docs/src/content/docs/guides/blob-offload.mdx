@@ -686,11 +686,11 @@ If a fresh call repeatedly reports `complete: true, recreated: true` without del
 
 **Objects before rows.** Each piece, including the closing, reads its pointers and selects the versions to delete. Before deleting any, the purge confirms the same fence token, or checks that event 1 is still absent when there are no events. It deletes even a version just uploaded. Only then does it send the row transaction. If the call stops partway, the next call can read the pointers again without fetching the objects. Deleting an absent version succeeds.
 
-A piece that keeps all its foreign refs and has no own versions to delete skips the extra read and store call. Its row transaction still checks the fence. If the stream stopped offloading, it needs a store only for selected deletes. A supplied store can still list the stream's own family at the end. Streams configured to offload always require a store.
+With `onForeign: "report"`, a piece with no versions to delete skips the extra read and store call. Its row transaction still checks the fence. If the stream stopped offloading, it needs a store only for selected deletes. A supplied store can still list the stream's own family at the end. Streams configured to offload always require a store.
 
 On a store with `list`, the finishing call takes the time, reads every reference in the partition, then lists the stream's own family under the current prefix and any earlier prefixes its own pointers named. It frees unreferenced versions the deleted rows named or that are past the in-flight age (`maxUploadAge` plus 15 minutes). A young **unnamed** upload counts as `retainedYoung` and can remain after `complete: true`. A later purge or sweep can reclaim it. Use `sweepStore` for abandoned prefixes. Without `list` the purge frees only named versions and skips the partition read for references.
 
-**Copied and restored tables.** By default the purge keeps foreign versions and returns their `BlobRef`s in `report.foreign` for the rows deleted by that call. Collect them on every pass, as in the example.
+**Copied and restored tables.** With `onForeign: "report"` (the default), `report.foreign` lists the foreign versions kept from rows this call deleted. Collect these `BlobRef`s on every pass. If a call doesn't return, you lose its report. Once a row is gone, a later call can't recover its ref.
 
 :::danger[A live source can lose data]
 Only name a source table if it and every other copy can lose the pinned versions. The purge checks the object key locally. It never asks the source whether it still uses a version. Limit the [purge role's permissions](#iam) to the intended prefixes.
@@ -700,7 +700,26 @@ For a restore of the physical table `ledger-2025`, add `deleteForeign: { fromTab
 
 For each foreign pointer, purge recomputes the three object key hashes using the named table, the row's partition and sort keys, and the field holding the pointer (`data` for events or `state` for snapshots). All three hashes must match for one source. The leading prefix may differ. Each piece deletes only the exact, nonempty version id through the current `BlobStore` before deleting its rows. It never lists a foreign prefix.
 
-**Check `report.foreign` even when opting in.** A pointer for another table, stream, row or field stays in this list and adds nothing to `versions.deleted`. So does a foreign pointer with an empty version. On S3, omitting the version id would hide the current object behind a [delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html). A store that gives each write a unique immutable key can legitimately use an empty version. The purge still deletes its own objects on such a store.
+**If you need a record of every foreign version left behind**, pass `onForeign: "fail"` on every call, including retries and concurrent purges. A call that omits it can still delete the row. If a piece would leave a foreign version behind, purge stops before deleting any of that piece's rows or objects, even its own. The stream is already fenced and earlier pieces may be gone. For strays, purge checks that event 1 is still absent.
+
+The `ValidationError` (`[EDD-9199]`) has an `UncoveredForeignVersions` cause. Its `refs` list only this piece's uncovered versions. Import `UncoveredForeignVersions` from `effect-dynamodb`. Here `restoredId` names a ledger copied from a table with a different name.
+
+```typescript region="purge-stream-foreign" example="guide-blob-offload.ts"
+const outcome = yield* ledger.purge(restoredId, { onForeign: "fail" }).pipe(
+  Effect.catchTag("ValidationError", (error) =>
+    error.cause instanceof UncoveredForeignVersions
+      ? Effect.succeed({ uncovered: error.cause.refs })
+      : Effect.fail(error),
+  ),
+)
+// On refusal, outcome.uncovered holds just this piece's refs.
+```
+
+If the source can lose those versions, add its name to `deleteForeign.fromTables` and call again with `onForeign: "fail"`. You may find another missing source in the next piece.
+
+**No table covers a foreign ref with an empty version or a key that doesn't match its row and field.** Purge refuses it every time. Record it from `cause.refs`, then finish with `onForeign: "report"`. Check `report.foreign` even with `fromTables`. An uncovered ref adds nothing to `versions.deleted`.
+
+On S3, omitting the version id would hide the current object behind a [delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html). A store that gives each write a unique immutable key can legitimately use an empty version. The purge still deletes its own objects on such a store.
 
 **Give a copy a different table name or a different bucket**, even across accounts or regions. With the same name and bucket its objects look like the source's own. Backups, exports, point-in-time recovery and the change feed retain data for their own retention periods. See [Global Tables and replication](#global-tables-and-replication) for replicas.
 

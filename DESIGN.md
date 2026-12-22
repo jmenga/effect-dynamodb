@@ -7988,7 +7988,7 @@ Design: `docs/designs/stream-seal.md`.
 
 ### Purging a stream (#308)
 
-`stream.purge(streamId, { expectedVersion?, maxRows?, deleteForeign? })` on an `EventStream` or
+`stream.purge(streamId, { expectedVersion?, maxRows?, deleteForeign?, onForeign? })` on an `EventStream` or
 `BoundEventStream` removes the events, snapshot, command idempotency sentinels and own
 offloaded versions of one id. The options object is optional. Only rows of the stream's
 three types in their sort-key ranges at the current partition key are selected. As with
@@ -8006,8 +8006,9 @@ keys and a store.
 - **Start condition.** `expectedVersion` checks the head on each pass until the first
   committed table write or first store `delete` sent. A `VersionConflict` means this
   call wrote nothing. Skip the check without a head or on a purge in progress.
-  A seal alone still requires the check. Invalid bounds or an invalid
-  `deleteForeign.fromTables` list fail with `[EDD-9196]` before the first read.
+  A seal alone still requires the check. Invalid bounds, an invalid
+  `deleteForeign.fromTables` list or an `onForeign` other than `"report"` or `"fail"`
+  fail with `[EDD-9196]` before the first read.
 - **The fence retires the stream.** One transaction checks that the head's successor
   is absent and sets `__edd_sealed__` to `true` on the head and any snapshot and to
   `false` on a distinct oldest event, preserving a real seal there. The same transaction
@@ -8063,6 +8064,18 @@ keys and a store.
   list a foreign prefix. A named source may still use the pinned version. Scope the
   role's `s3:DeleteObjectVersion` to the prefixes it may clear. Use the same source
   list on every call, including retries.
+- **Uncovered foreign versions (#315).** With `onForeign: "report"` (the default),
+  delete the rows and list the refs in `foreign`. If the call doesn't return, the
+  list is lost. With `onForeign: "fail"`, stop before resolving the store or deleting
+  any object or row of a piece that would retain a foreign ref. Confirm the oldest
+  event's mark and token first, or event 1's absence for strays. A lost race takes
+  the usual retry path. The closing already checked every token. The stream is
+  fenced and earlier pieces may be gone. Fail with `ValidationError` (`[EDD-9199]`).
+  Its `UncoveredForeignVersions` cause names the stream and lists only this piece's
+  uncovered refs in `refs`. Use the same setting on every call. Add the missing
+  source to `fromTables` and retry. No table covers an empty version or a key that
+  doesn't match its row and attribute. Record those refs and finish with
+  `onForeign: "report"`.
 - **Outcome.** `PurgeReport` counts rows and object versions processed in this call.
   `versions.deleted` includes opted-in foreign versions and versions already gone.
   `versions.listed` and `versions.retainedYoung` cover only the stream's own family.
@@ -9606,7 +9619,7 @@ for unrelated errors and the collision was caught only at review.
 | 9181–9182 | Per-value shard layouts: tables supplied at run time (#287) |
 | 9183–9184 | EventStore `commandHandler` `checkStateUse`: the state contract checked (#290) |
 | 9187–9192 | DynamoDB workflow engine (#295): configuration, registration, wire compatibility, expiration, identity and payload limits |
-| 9196 | EventStore stream `purge`: options (#308) |
+| 9196, 9199 | EventStore stream `purge` options and uncovered foreign versions (#308, #315) |
 
 | Code | Raised in | Condition |
 |------|-----------|-----------|
@@ -9778,15 +9791,15 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9193` | Workflow activation hook decision (#302, #306) | The driver refuses an invalid decision, an unsupported write, an item on an undeclared table or the workflow store's table, or a park reason other than a string of at most 1,024 UTF-8 bytes. Table checks include bound and unbound stream appends. The warning names the `workflow.problem` (`decision`, `write`, `table`, `store` or `reason`). Nothing is claimed and the ticket is deferred by `activation.retryMs`. |
 | `EDD-9194` | Workflow activation hook failure (#302, #306) | The warning names the `workflow.cause` (`HookFailure`, `HookDefect`, `HookInterrupted`, `HookTimeout`, `CallerItemsRefused` or `CallerConditionsLost`). A missing blob store or compressor for a stream discovered during the call or on first use gives `HookDefect`. A leading library code goes in `workflow.defect`, with no error text. Binding at layer construction fails there instead. An offloaded entity put without a store gives `CallerItemsRefused`. Conditions that keep losing until retries or time run out give `CallerConditionsLost`. Nothing is claimed and the ticket is deferred by `activation.retryMs`. A timeout imposed by the invocation budget remains `WorkflowDeadline`. |
 | `EDD-9195` | `DynamoWorkflow.activationFence` (#306), a defect when the effect runs | The fence was asked for where no DynamoDB activation is running, such as a workflow body on Effect's in-memory engine. There is no header row to check, so no check is returned and nothing is sent. Look at `DynamoWorkflow.currentActivation` first in code that also runs without one. Design: `docs/designs/workflow-activation-fence.md`. |
-| `EDD-9196` | `EventStore.ts` (`purge`; #308, `docs/designs/stream-purge.md` §3.2), a `ValidationError` before anything is read or sent | `stream.purge(streamId, options)` given an option it can't run under: a `maxRows` that isn't a positive safe integer, an `expectedVersion` that isn't a non-negative safe integer, or a `deleteForeign` without a nonempty `fromTables` array of nonempty string names free of U+0000. The message names the option and the value given. |
+| `EDD-9196` | `EventStore.ts` (`purge`, #308, #315, `docs/designs/stream-purge.md` §3.2), a `ValidationError` before anything is read or sent | `stream.purge(streamId, options)` requires a positive safe integer for `maxRows`, a non-negative safe integer for `expectedVersion`, a nonempty `deleteForeign.fromTables` array of nonempty string names free of U+0000 and `"report"` or `"fail"` for `onForeign`, when supplied. The message names the option and the value given. |
 | `EDD-9197` | `CursorSealing.layer` / `CursorSealing.layerConfig` (#309, `docs/designs/sealed-cursors.md` §9.2) at layer build, or a terminal sealing or opening a cursor (§9.3). Both are defects. | The layer requires Web Crypto's `crypto.subtle`, at least one key, IDs matching `[A-Za-z0-9_-]{1,32}` and exactly 32 bytes per key (base64 or base64url text or a `Uint8Array`). A supplied `seal` must name a listed key. `acceptUnsealed` and `compress` must be booleans and `acceptUnsealed: false` requires `seal`. Each key must import and pass a start-up seal and open. With `compress: true`, deflate and inflate must also return the fixed test text unchanged, and a deflate must stop early at a limit. The message names the problem and any relevant key ID, never key bytes. A missing `layerConfig` value stays a `ConfigError`. At run time, failure of `getRandomValues`, `deriveKey`, `encrypt`, deflate or inflate dies with the error as `cause`, even when opening compressed input with compression off. No unsealed fallback. Failed authentication (`decrypt`) or inflation past 1 MiB is the `EDD-9094` refusal "doesn't open". |
 | `EDD-9198` | `DynamoClient.make({ requireSealedCursors: true })` (#309, `docs/designs/sealed-cursors.md` §18 OD1), at bind (a defect; nothing is bound) | The client was asked to require sealed cursors, but the cursor sealing setting in context where `DynamoClient.make` runs has no sealing key (`CursorSealing.status`'s `sealsWith` is `None`): no `CursorSealing` layer reached the bind, `CursorSealing.disabled` is in force, or the setting only opens (no `seal`). The usual cause is providing the layer into `DynamoClient.layer` instead of beside it (§4.3). The message names the cause, never key ids or bytes |
-| `EDD-9199` | `internal/StreamPurge.ts` (`purge`; #315, `docs/designs/stream-purge.md` D33), a `ValidationError` whose `cause` is an `UncoveredForeignVersions` | `stream.purge(streamId, { onForeign: "fail" })` met rows naming foreign versions that no `deleteForeign.fromTables` entry covers. `cause.refs` lists those of the piece at hand. None of the piece's objects or rows was deleted, but the stream is fenced and earlier pieces may be gone. Name the missing source table and call again. A ref with an empty version, or whose key matches no table for its row and attribute, is never covered: record it, then finish with `onForeign: "report"`. |
+| `EDD-9199` | `internal/StreamPurge.ts` (`remove`, #315, `docs/designs/stream-purge.md` D33), a `ValidationError` whose `cause` is an `UncoveredForeignVersions` | `stream.purge(streamId, { onForeign: "fail" })` met rows naming foreign versions that no `deleteForeign.fromTables` entry covers. `cause.refs` lists those of the piece at hand. None of the piece's objects or rows was deleted, but the stream is fenced and earlier pieces may be gone. Name the missing source table and call again. A ref with an empty version, or whose key matches no table for its row and attribute, is never covered: record it, then finish with `onForeign: "report"`. |
 
 `EDD-9076` and `EDD-9077` also cover `DynamoModel.External` binary fields from #179 (the same
 condition — an attribute DynamoDB sees as one opaque value — raised by the same walker).
 
-Next free code: `9199` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
+Next free code: `9200` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
 
 ## 16. Consumed Capacity
 

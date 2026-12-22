@@ -709,8 +709,8 @@ export type PurgeOptions = {
    * a nonempty array of nonempty strings without U+0000 (`EDD-9196`).
    * Only a nonempty version id and the exact key hashes for this row and
    * attribute under a named source qualify. The leading prefix may differ.
-   * Other foreign refs stay in {@link PurgeReport.foreign}. The purge never
-   * lists a foreign prefix.
+   * {@link PurgeOptions.onForeign} decides what happens to the other refs.
+   * The purge never lists a foreign prefix.
    *
    * **A live source may still need the pinned version.** Limit the
    * role's `s3:DeleteObjectVersion` grant to the intended prefixes. Use the
@@ -718,6 +718,20 @@ export type PurgeOptions = {
    * pointers with them.
    */
   readonly deleteForeign?: { readonly fromTables: ReadonlyArray<string> } | undefined
+  /**
+   * What to do when a row names a foreign version `deleteForeign` doesn't cover.
+   * `"report"` (default) deletes the row and lists the ref in {@link PurgeReport.foreign}.
+   * `"fail"` stops before deleting any row or object of this piece. The stream
+   * is already fenced and earlier pieces may be gone. The `ValidationError`
+   * (`[EDD-9199]`) has an `UncoveredForeignVersions` cause. Its `refs` list
+   * only the uncovered versions in this piece.
+   *
+   * Use the same setting on every call, including retries and concurrent purges.
+   * A foreign ref with an empty version or a key that doesn't match its row
+   * and attribute under any source table is never covered. Record it, then
+   * finish with `onForeign: "report"`.
+   */
+  readonly onForeign?: "report" | "fail" | undefined
 }
 
 /** Work processed by one call. Parallel or resumed calls can count the same deletes. */
@@ -739,7 +753,8 @@ export type PurgeReport = {
   /**
    * Foreign refs retained from rows this call deleted. Even with `fromTables`,
    * this includes empty versions and keys that match no named source for
-   * the row and attribute.
+   * the row and attribute. If the call doesn't return, the list is lost.
+   * Always empty with `onForeign: "fail"`.
    */
   readonly foreign: ReadonlyArray<BlobRef>
 }
@@ -2693,16 +2708,22 @@ export interface EventStream<
    * versions. Stop writers and drain change-feed consumers first. Once fenced,
    * the stream is retired. Each piece deletes the selected versions before its
    * rows, regardless of age. Closing deletes both ends and the snapshot together,
-   * checking for a late snapshot by type. A piece retaining all its
-   * pointers needs no store delete or extra fence read.
+   * checking for a late snapshot by type.
    *
    * Foreign versions are kept by default. {@link PurgeOptions.deleteForeign}
    * can delete a named source table's pinned version for the same row and
-   * attribute, even if still live. Check {@link PurgeReport.foreign} even
-   * when opting in.
-   * After a failure or while `complete` is false, call again with the same
-   * `deleteForeign` setting. Once a call sees or commits a fence, it leaves a
-   * re-created stream alone. A fresh call, or one still without a fence,
+   * attribute, even if still live. With `onForeign: "report"` (default),
+   * check {@link PurgeReport.foreign} on each call. A piece with no versions
+   * to delete skips the extra guard read and store lookup.
+   * With `onForeign: "fail"`, the purge checks the fence (event 1's absence
+   * for strays) before refusing a piece that would leave a foreign version
+   * behind.
+   *
+   * After a refusal, name the missing source in `deleteForeign.fromTables`
+   * or record the refs and finish with `onForeign: "report"`. Otherwise
+   * resume with the same settings after a failure or while `complete` is
+   * false. Once a call sees or commits a fence, it leaves a re-created
+   * stream alone. A fresh call, or one still without a fence,
    * targets the stream it finds. A stray snapshot or a head above a gap that
    * still carries an old token can block purges of a reused id (`recreated`).
    * See the offloaded storage guide's "Purging a stream".
@@ -6296,7 +6317,7 @@ export const makeStream = <
       const keysError = OffloadWrite.unescapedKeysError(operation, storeRequirements)
       if (keysError !== undefined)
         return yield* new ValidationError({ entityType, operation, cause: keysError })
-      const { maxRows, expectedVersion, deleteForeign: foreign } = options ?? {}
+      const { maxRows, expectedVersion, deleteForeign: foreign, onForeign } = options ?? {}
       const invalid = (
         name: keyof PurgeOptions | `deleteForeign.fromTables${string}`,
         value: unknown,
@@ -6315,6 +6336,9 @@ export const makeStream = <
         (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
       ) {
         return yield* invalid("expectedVersion", expectedVersion, "non-negative safe integer")
+      }
+      if (onForeign !== undefined && onForeign !== "report" && onForeign !== "fail") {
+        return yield* invalid("onForeign", onForeign, 'string equal to "report" or "fail"')
       }
       let deleteForeign: PurgeOptions["deleteForeign"]
       if (foreign !== undefined) {
@@ -6358,7 +6382,7 @@ export const makeStream = <
           makeToken: makeWriteToken,
           keys: streamKeyAttributes,
         },
-        { maxRows, expectedVersion, deleteForeign },
+        { maxRows, expectedVersion, deleteForeign, onForeign },
       )
     })
 

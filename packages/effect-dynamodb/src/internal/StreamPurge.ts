@@ -10,6 +10,7 @@ import {
   isAwsTransactionCancelled,
   TRANSACT_WRITE_ITEMS_LIMIT,
   TransactionCancelled,
+  UncoveredForeignVersions,
   ValidationError,
   VersionConflict,
 } from "@effect-dynamodb/schema/Errors.js"
@@ -514,8 +515,27 @@ export const purgeStream = (
           } else retained.push(ref)
         }
         const refs = copied.length > 0 ? own.concat(copied) : own
+        // D33. A stale call must neither delete nor report a replacement's refs.
+        const refuse = options.onForeign === "fail" && retained.length > 0
+        if (
+          (refuse || refs.length > 0) &&
+          binding.kind !== "closing" &&
+          !(yield* stillBound(binding))
+        )
+          return false
+        if (refuse) {
+          return yield* new ValidationError({
+            operation,
+            entityType: s.member.eventType,
+            cause: new UncoveredForeignVersions({
+              streamName: s.member.name,
+              streamId: s.streamId,
+              refs: retained,
+              committed: committed(),
+            }),
+          })
+        }
         if (refs.length > 0) {
-          if (binding.kind !== "closing" && !(yield* stillBound(binding))) return false
           const ctx = storeContext(state)
           const store = yield* Effect.serviceOption(BlobStore)
           if (Option.isNone(store))

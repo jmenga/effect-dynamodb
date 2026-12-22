@@ -679,6 +679,29 @@ export const suite = (onTable: OnTable, connected: boolean) => {
     ),
   )
 
+  it.effect("refuses invalid onForeign with EDD-9196 before any request", () =>
+    run(() =>
+      Effect.gen(function* () {
+        const requests: Array<string> = []
+        for (const onForeign of ["skip", "FAIL", "", true, false, 0, null]) {
+          // @ts-expect-error exercise invalid input from untyped callers
+          const purge = Inline.purge(id, { onForeign })
+          const error = yield* withGate(purge, (op, _, send) => {
+            requests.push(op)
+            return send
+          }).pipe(Effect.flip)
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: expect.stringContaining("[EDD-9196] onForeign"),
+          })
+          if (error._tag === "ValidationError")
+            expect(String(error.cause)).toContain(String(onForeign))
+        }
+        expect(requests).toEqual([])
+      }),
+    ),
+  )
+
   it.effect("checks expectedVersion before writing, skips empty streams and resumes progress", () =>
     run(() =>
       Effect.gen(function* () {

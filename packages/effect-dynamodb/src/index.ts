@@ -53,6 +53,7 @@ export {
   TRANSACT_WRITE_ITEMS_LIMIT,
   TransactionCancelled,
   TransactionOverflow,
+  UncoveredForeignVersions,
   UniqueConstraintViolation,
   UpdateAppliedButUnreadable,
   ValidationError,

@@ -611,6 +611,49 @@ export class CompressorNotRegistered extends Data.TaggedError(
   }
 }
 
+/** The fields of an {@link UncoveredForeignVersions}. */
+export type UncoveredForeignVersionsFields = {
+  readonly streamName: string
+  readonly streamId: string
+  /** Only the refs this piece would leave behind. */
+  readonly refs: ReadonlyArray<BlobRef>
+  /** What this call already wrote, if anything. */
+  readonly committed?: string | undefined
+}
+
+/**
+ * A stream purge with `onForeign: "fail"` found foreign versions that
+ * `deleteForeign.fromTables` doesn't cover. The stream is already fenced
+ * unless only strays remain. Earlier pieces may be gone. This piece keeps
+ * its rows and objects.
+ *
+ * Never in an error channel. This is the `cause` of the purge's
+ * `ValidationError` (`[EDD-9199]`).
+ *
+ * ```ts
+ * Effect.catchTag("ValidationError", (e) =>
+ *   e.cause instanceof UncoveredForeignVersions ? record(e.cause.refs) : Effect.fail(e))
+ * ```
+ *
+ * Name a source table only if it can lose these versions. No table covers
+ * an empty version or a key that doesn't match the row and attribute.
+ */
+export class UncoveredForeignVersions extends Data.TaggedError(
+  "UncoveredForeignVersions",
+)<UncoveredForeignVersionsFields> {
+  constructor(fields: UncoveredForeignVersionsFields) {
+    super(fields)
+    this.message =
+      `[EDD-9199] This piece of "${fields.streamName}" has ${fields.refs.length} uncovered ` +
+      `foreign ref${fields.refs.length === 1 ? "" : "s"}. ` +
+      "None of these rows or their objects was deleted" +
+      (fields.committed === undefined ? ". " : ` (${fields.committed}). `) +
+      "The stream is fenced unless only strays remain. " +
+      "If the source can lose these versions, name the source table in deleteForeign.fromTables and retry. " +
+      'For a ref no table covers, record it and finish with onForeign: "report".'
+  }
+}
+
 /**
  * `SearchVectors` was called against a vector index that is still backfilling.
  *
