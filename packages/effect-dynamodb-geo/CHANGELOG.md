@@ -1,5 +1,11 @@
 # @effect-dynamodb/geo
 
+## 1.56.0
+
+### Minor Changes
+
+- [`5dc2db2`](https://github.com/jmenga/effect-dynamodb/commit/5dc2db299ee9aafe8942e290c2571bee9c22f90e) Thanks [@mixja](https://github.com/mixja)! - Add `onForeign: "fail"` to `stream.purge` ([#315](https://github.com/jmenga/effect-dynamodb/issues/315)). If a piece names a foreign version that `deleteForeign.fromTables` doesn't cover, the purge stops before deleting any of that piece's rows or objects. The stream is already fenced. The `ValidationError` (`EDD-9199`) carries an `UncoveredForeignVersions` cause with that piece's uncovered refs. Use the option on every call. The default, `"report"`, still deletes the rows and returns the refs in `report.foreign`.
+
 ## 1.55.0
 
 ## 1.54.1
