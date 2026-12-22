@@ -412,7 +412,7 @@ class Payment extends Schema.Class<Payment>("Payment")({
 3. If the same `idempotencyKey` is sent again within the TTL window, the sentinel already exists and the write fails with `UniqueConstraintViolation`.
 4. After the TTL expires, DynamoDB deletes the sentinel, allowing the key to be reused.
 
-An update that changes the key gives its new sentinel the same TTL. Once a reservation has expired, another item can claim the value, and the item that first held it no longer owns the sentinel, so its later writes leave the new reservation alone (see [Transactional Enforcement](#transactional-enforcement)).
+An update that changes the key gives its new sentinel the same TTL. A successful restore starts the full TTL again, even when `preserveUnique` kept the sentinel. Once a reservation has expired, another item can claim the value, and the item that first held it no longer owns the sentinel, so its later writes leave the new reservation alone (see [Transactional Enforcement](#transactional-enforcement)).
 
 ```typescript region="idempotency-usage" example="guide-data-integrity.ts"
   // #region idempotency-usage

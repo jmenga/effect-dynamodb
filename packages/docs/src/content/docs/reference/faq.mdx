@@ -288,7 +288,7 @@ yield* users.restore({ userId: "u-1" })
 yield* users.purge({ userId: "u-1" })
 ```
 
-When an entity has both `softDelete` and `unique` constraints, the `preserveUnique` option controls whether unique sentinels are freed on delete (default: `false`, sentinels are freed) or preserved until purge.
+When an entity has both `softDelete` and `unique` constraints, the `preserveUnique` option controls whether unique sentinels are freed on delete (default: `false`, sentinels are freed) or kept with their existing expiry. Under either policy, restore restarts any constraint TTL.
 
 ---
 

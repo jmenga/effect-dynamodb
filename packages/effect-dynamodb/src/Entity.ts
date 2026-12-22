@@ -17537,13 +17537,16 @@ const makeImpl = <
               transactItems.push({
                 Put: {
                   TableName: tableName,
-                  Item: toAttributeMap({
-                    [primary.pk.field]: sentinel.key.pk,
-                    [primary.sk.field]: sentinel.key.sk,
-                    __edd_e__: `${entityType}._unique.${constraintName}`,
-                    _entity_pk: restoredKeys[primary.pk.field],
-                    _entity_sk: restoredKeys[primary.sk.field],
-                  }),
+                  Item: toAttributeMap(
+                    sentinelItemFor(
+                      constraintName,
+                      constraintDef,
+                      sentinel.key,
+                      { pk: restoredKeys[primary.pk.field], sk: restoredKeys[primary.sk.field] },
+                      now,
+                      ttlAttrName,
+                    ),
+                  ),
                   ConditionExpression: guard.ConditionExpression,
                   ExpressionAttributeNames: guard.ExpressionAttributeNames,
                   ...(guard.ExpressionAttributeValues

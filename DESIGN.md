@@ -613,7 +613,9 @@ unique: {
 
 When a unique constraint declares a `ttl`, the **sentinel item** carries the TTL
 attribute and auto-expires, releasing the uniqueness reservation (e.g. a
-time-bounded hold), whether a put or an update wrote it. Without a `ttl`,
+time-bounded hold). A successful restore starts the full constraint TTL
+at restore time, just as a put or update does for a new claim. This also
+applies when `preserveUnique` kept the reservation. Without a `ttl`,
 sentinels are permanent. A sentinel names the item that reserved it
 (`_entity_pk` / `_entity_sk`), and a write releases only sentinels its item
 owns, since an expired reservation may have been claimed by another item (see

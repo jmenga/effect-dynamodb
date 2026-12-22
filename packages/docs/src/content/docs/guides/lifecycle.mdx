@@ -131,11 +131,13 @@ When an entity has both `softDelete` and `unique` constraints, you choose what h
 | Policy | `preserveUnique` | On Delete | On Restore |
 |--------|-------------------|-----------|------------|
 | **Free** (default) | `false` | Release the sentinel items the item owns | Re-establish sentinels (can fail) |
-| **Reserve** | `true` | Keep sentinel items | No-op (sentinels still exist) |
+| **Reserve** | `true` | Keep sentinel items | Reclaim absent sentinels or those the item still owns |
 
 **Free policy** — The unique values (e.g., email) become available for other entities immediately after deletion. If someone claims the email before you restore, restore fails with `UniqueConstraintViolation`.
 
-**Reserve policy** — The unique values stay locked while the item is in the recycle bin. No one can claim the email until the item is purged. Restore always succeeds (for unique constraints).
+**Reserve policy** — Soft delete keeps the reservation and its existing expiry. If DynamoDB removes an expired sentinel and another item claims the value, restore fails with `UniqueConstraintViolation`.
+
+Under either policy, a successful restore starts the full constraint `ttl` again from restore time. A constraint without a `ttl` has no expiry.
 
 ```typescript
 // Free policy (default)
@@ -157,7 +159,7 @@ yield* Console.log(`Restored: ${restored.displayName} (v${v(restored)})`)
 
 1. Retrieves the soft-deleted item
 2. Recomposes all index keys from stored attribute values
-3. Re-establishes unique constraint sentinels (if `preserveUnique: false`)
+3. Re-establishes unique constraint sentinels
 4. Removes `deletedAt`, restores original sort key
 5. Item reappears in all secondary indexes and collections
 
