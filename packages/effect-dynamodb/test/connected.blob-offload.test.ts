@@ -1471,6 +1471,40 @@ describeConnected("Offloaded storage end to end over S3 (#179)", () => {
       },
     )
 
+    it.effect("purging a copied item refuses or reports the source table's version", () => {
+      const { store, probe } = probed(s3Store("copied-item/"))
+      return using(store)(
+        Effect.gen(function* () {
+          const db = yield* client
+          const copy = yield* copyClient
+          const raw = yield* DynamoClient
+          const key = { docId: "copied" }
+          const body = big(73)
+          yield* db.entities.Docs.put({ ...key, title: "t", body })
+          const source = yield* liveDoc("doc", key.docId)
+          const ref = yield* refOf(source.body)
+          yield* raw.putItem({ TableName: copyTable, Item: source })
+
+          const error = yield* copy.entities.CopyDocs.purge(key, { onForeign: "fail" }).pipe(
+            Effect.flip,
+          )
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: { _tag: "ForeignVersionsFound", entityType: "Doc", refs: [ref] },
+          })
+          expect(yield* liveDoc("doc", key.docId, copyTable)).toEqual(source)
+          expect(yield* exists(ref)).toBe(true)
+          expect(probe.calls.delete).toBe(0)
+
+          const report = yield* copy.entities.CopyDocs.purge(key, { onForeign: "report" })
+          expect(report).toEqual({ foreign: [ref] })
+          expect(yield* rowsOf(copyTable, source.pk!.S!)).toEqual([])
+          expect(probe.calls.delete).toBe(0)
+          expect((yield* db.entities.Docs.get(key)).body).toEqual(body)
+        }),
+      )
+    })
+
     it.effect("two tables sharing the bucket never delete each other's versions", () => {
       const { store } = probed(s3Store("copies/"))
       return using(store)(

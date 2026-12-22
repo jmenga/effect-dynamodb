@@ -27,6 +27,7 @@ import {
   ddbPayloadTooLarge,
   mockDynamoClientLayer,
 } from "./helpers/MockDynamoClient.js"
+import { makeRecordingTable } from "./helpers/RecordingTable.js"
 
 // --- Test Models ---
 
@@ -2173,6 +2174,90 @@ describe("Transaction", () => {
 
   describe("unsupported ops are rejected, not silently reinterpreted (#100)", () => {
     const upsertInput = { userId: "u-1", email: "a@x.io", name: "Alice", role: "admin" } as const
+
+    it.effect("refuses purge before it can delete just the live row and leave the event", () => {
+      const Reading = Schema.Struct({ id: Schema.String, seq: Schema.Number })
+      const Readings = Entity.make({
+        model: Reading,
+        entityType: "Reading",
+        primaryKey: { pk: { field: "pk", composite: ["id"] }, sk: { field: "sk", composite: [] } },
+        timeSeries: { orderBy: "seq", appendInput: Reading },
+      })
+      const table = Table.make({ schema: AppSchema, entities: { Readings } })
+      const recorded = makeRecordingTable()
+      return Effect.gen(function* () {
+        yield* Readings.append({ id: "a", seq: 1 })
+        const keys = [...recorded.items.keys()]
+        expect(keys).toHaveLength(2)
+        recorded.take()
+
+        const result = yield* Effect.result(
+          Transaction.transactWrite([Readings.purge({ id: "a" })]),
+        )
+        expect([...recorded.items.keys()]).toEqual(keys)
+        expect(recorded.take()).toEqual([])
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "ValidationError", cause: expect.stringMatching(/\[EDD-9202\].*purge/) },
+        })
+      }).pipe(
+        Effect.provide(Layer.merge(recorded.layer, table.layer({ name: "readings" })), {
+          local: true,
+        }),
+      )
+    })
+
+    // Exercise both directions, including descriptors an untyped caller can pass.
+    const key = { userId: "u-1" }
+    for (const [name, op] of [
+      ["purge", UserEntity.purge(key)],
+      ["restore", UserEntity.restore(key)],
+      ["getVersion", UserEntity.getVersion(key, 2).pipe(Entity.consistentRead())],
+      ["deleted.get", UserEntity.deleted.get(key)],
+    ] as const) {
+      for (const [path, run] of [
+        ["transactGet", () => Transaction.transactGet([op as never])],
+        ["transactWrite", () => Transaction.transactWrite([op as never])],
+        [
+          "check",
+          () =>
+            Transaction.transactWrite([
+              Transaction.check(op as never, Expression.condition({ attributeExists: "pk" })),
+            ]),
+        ],
+      ] as const) {
+        it.effect(`${path} refuses ${name} by name before sending (EDD-9202)`, () =>
+          Effect.gen(function* () {
+            mockTransactGetItems.mockResolvedValueOnce({ Responses: [{}] })
+            mockTransactWriteItems.mockResolvedValueOnce({})
+            const error = yield* run().pipe(Effect.flip)
+            expect(error).toMatchObject({
+              _tag: "ValidationError",
+              cause: expect.stringContaining("[EDD-9202]"),
+            })
+            expect(String(error.cause)).toContain(name)
+            expect(mockGetItem).not.toHaveBeenCalled()
+            expect(mockTransactGetItems).not.toHaveBeenCalled()
+            expect(mockTransactWriteItems).not.toHaveBeenCalled()
+          }).pipe(Effect.provide(TestLayer, { local: true })),
+        )
+      }
+    }
+
+    it.effect("a condition and returnValues keep purge's name (EDD-9202)", () =>
+      Effect.gen(function* () {
+        const op = UserEntity.purge(key).pipe(
+          UserEntity.condition({ role: "member" }),
+          Entity.returnValues("allOld"),
+        )
+        const error = yield* Transaction.transactWrite([op as never]).pipe(Effect.flip)
+        expect(error).toMatchObject({
+          _tag: "ValidationError",
+          cause: expect.stringMatching(/\[EDD-9202\].*purge/),
+        })
+        expect(mockTransactWriteItems).not.toHaveBeenCalled()
+      }).pipe(Effect.provide(TestLayer, { local: true })),
+    )
 
     it.effect("rejects upsert — it is an UpdateItem with if_not_exists, not a Put", () =>
       Effect.gen(function* () {

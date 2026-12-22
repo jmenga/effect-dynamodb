@@ -2185,7 +2185,8 @@ A purge op handed to `Transaction.transactWrite`, `Batch.write` or an append's `
 compile to a plain delete of the live row, since `purge` shares `delete`'s carrier. It would drop
 `onForeign` silently. `restore`, `getVersion` and `deleted.get` share `get`'s carrier the same way, so a
 multi-item read took them for a `get` of the live row. Every multi-item path now refuses all four with
-a `ValidationError` `[EDD-9202]` naming the operation, before it sends anything.
+a `ValidationError` `[EDD-9202]` naming the operation, before it sends anything. A workflow activation
+hook's writes refuse them as the unsupported write they are (`[EDD-9193]`).
 
 **EventStore streams.** [`stream.purge`](stream-purge.md) retires one stream id using
 the existing seal marker and a random purge token. Only a piece with versions to delete

@@ -5,33 +5,38 @@
  * untouched; a write racing the purge (a `create`, a time-series `append`)
  * keeps its new versions; young unnamed versions are left for the sweep; a
  * family whose live row never settles is left to the sweep whole; a store
- * without `list` deletes only what the purged rows named.
+ * without `list` deletes only what the purged rows named. Foreign versions
+ * survive. Each attempt reports or refuses them before its first delete.
  */
 
 import { describe, expect, it } from "@effect/vitest"
 import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import * as DynamoSchema from "@effect-dynamodb/schema/DynamoSchema.js"
-import { BlobStoreError, DynamoError } from "@effect-dynamodb/schema/Errors.js"
+import { BlobStoreError, DynamoError, ValidationError } from "@effect-dynamodb/schema/Errors.js"
 import type { BlobRef } from "@effect-dynamodb/schema/internal/BlobPointer.js"
 import { crc64nvme } from "@effect-dynamodb/schema/internal/Crc64Nvme.js"
-import { Effect, Layer, Logger, References, Schema } from "effect"
+import { Effect, Layer, Logger, Random, References, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { beforeEach } from "vitest"
 import { BlobStore, type BlobStoreService } from "../src/BlobStore.js"
 import { DynamoClient, type DynamoClientService } from "../src/DynamoClient.js"
 import * as Entity from "../src/Entity.js"
+import { ForeignVersionsFound } from "../src/index.js"
 import { familyPrefix } from "../src/internal/BlobKeys.js"
 import { pointerOf } from "../src/internal/GcSupport.js"
 import type { MemoryBlobStore } from "../src/internal/MemoryBlobStore.js"
 import * as Table from "../src/Table.js"
 import {
+  calls,
   hooks,
   InMemoryClient,
   type Item,
   keyOf,
+  resetCalls,
   resetStore,
   store as rows,
 } from "./helpers/InMemoryTables.js"
+import { makeRecordingTable } from "./helpers/RecordingTable.js"
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -39,6 +44,7 @@ import {
 
 const AppSchema = DynamoSchema.make({ name: "purge", version: 1, escapeKeys: true })
 const MAIN = "main"
+const SOURCE = "source"
 
 const Text = Schema.Struct({ text: Schema.String })
 const text = (jsonBytes: number, fill = "x") => ({ text: fill.repeat(jsonBytes - 11) })
@@ -64,6 +70,20 @@ const Kept = Entity.make({
   softDelete: true,
 })
 
+const Reserved = Entity.make({
+  model: DynamoModel.configure(
+    Schema.Struct({ ...Doc.fields, scan: Schema.optional(Schema.Uint8Array) }),
+    { body: { field: "payload", storedAs: overflow }, scan: { storedAs: DynamoModel.External() } },
+  ),
+  entityType: "Reserved",
+  primaryKey: docKey,
+  unique: { title: ["title"] },
+  versioned: { retain: true },
+  softDelete: { preserveUnique: true },
+})
+
+const Plain = Entity.make({ model: Doc, entityType: "Plain", primaryKey: docKey })
+
 class Reading extends Schema.Class<Reading>("Reading")({
   sensorId: Schema.String,
   at: Schema.Number,
@@ -86,7 +106,8 @@ const Readings = Entity.make({
   },
 })
 
-const MainTable = Table.make({ schema: AppSchema, entities: { Kept, Readings } })
+const entities = { Kept, Readings, Reserved, Plain }
+const MainTable = Table.make({ schema: AppSchema, entities })
 
 /** What runs right after a `BatchWriteItem` lands; whether the next one fails. */
 const afterBatch: Array<Effect.Effect<void>> = []
@@ -126,21 +147,51 @@ const freshStore = () =>
     },
   })
 
+const warnings: Array<{
+  readonly message: string
+  readonly annotations: Readonly<Record<string, unknown>>
+  readonly batches: number
+  readonly transactions: number
+}> = []
+const logger = Logger.make((options) => {
+  if (options.logLevel !== "Warn") return
+  const message = Array.isArray(options.message) ? options.message[0] : options.message
+  warnings.push({
+    message: String(message),
+    annotations: options.fiber.getRef(References.CurrentLogAnnotations),
+    batches: batchScript.seen,
+    transactions: calls.transactWriteItems,
+  })
+})
 const layers = (store: BlobStoreService) =>
-  Layer.mergeAll(HookedClient, MainTable.layer({ name: MAIN }), BlobStore.layer(store))
+  Layer.mergeAll(
+    HookedClient,
+    MainTable.layer({ name: MAIN }),
+    BlobStore.layer(store),
+    Logger.layer([logger]),
+  )
 const withStore = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.suspend(() => effect.pipe(Effect.provide(layers(blobs))))
+  Effect.suspend(() => effect.pipe(Effect.provide(layers(blobs), { local: true })))
 
 beforeEach(() => {
   resetStore()
   afterBatch.length = 0
   batchScript.failAt = 0
   batchScript.seen = 0
+  warnings.length = 0
   rowsAtFirstDelete = undefined
   blobs = freshStore()
 })
 
-const client = DynamoClient.make({ entities: { Kept, Readings }, tables: { MainTable } })
+const client = DynamoClient.make({ entities, tables: { MainTable } })
+const source = client.pipe(Effect.provide(MainTable.layer({ name: SOURCE }), { local: true }))
+const rowsIn = (table: string) =>
+  [...rows].filter(([key]) => key.startsWith(`${table}|`)).map(([, row]) => row)
+
+/** Import the rows unchanged, including any snapshots, tombstones and sentinels. */
+const copyRows = () => {
+  for (const row of rowsIn(SOURCE)) rows.set(keyOf(MAIN, row), structuredClone(row))
+}
 
 const exists = (ref: BlobRef) =>
   blobs.inspect().versions.some((v) => v.ref.key === ref.key && v.ref.version === ref.version)
@@ -287,15 +338,6 @@ describe("Entity.purge — offloaded versions", () => {
   )
 
   it.effect("a writer churning the live row leaves every version to the sweep, logged", () => {
-    const lines: Array<{ readonly message: string; readonly annotations: object }> = []
-    const logger = Logger.make((options) => {
-      if (options.logLevel !== "Warn") return
-      const message = Array.isArray(options.message) ? options.message[0] : options.message
-      lines.push({
-        message: String(message),
-        annotations: options.fiber.getRef(References.CurrentLogAnnotations),
-      })
-    })
     return withStore(
       Effect.gen(function* () {
         const { db } = yield* seedKept
@@ -321,10 +363,10 @@ describe("Entity.purge — offloaded versions", () => {
         for (const ref of refsOf("Kept", "body")) expect(exists(ref)).toBe(true)
         expect(blobs.inspect().calls.delete).toBe(0)
         expect(blobs.inspect().calls.list).toBe(0)
-        expect(lines).toHaveLength(1)
-        expect(lines[0]!.message).toContain("left its offloaded versions to the sweep")
-        expect(lines[0]!.annotations).toMatchObject({ table: MAIN })
-      }).pipe(Effect.provide(Logger.layer([logger]))),
+        expect(warnings).toHaveLength(1)
+        expect(warnings[0]!.message).toContain("left its offloaded versions to the sweep")
+        expect(warnings[0]!.annotations).toMatchObject({ table: MAIN })
+      }),
     )
   })
 
@@ -362,5 +404,435 @@ describe("Entity.purge — offloaded versions", () => {
       expect((error as BlobStoreError).reason).toBe("NotProvided")
       expect(rows.size).toBe(before)
     }).pipe(Effect.provide(Layer.mergeAll(HookedClient, MainTable.layer({ name: MAIN })))),
+  )
+})
+
+describe("Entity.purge — foreign versions", () => {
+  const key = { docId: "copy" }
+  const doc = { ...key, title: "t", body: text(100) }
+  const copied = Effect.gen(function* () {
+    const original = yield* source
+    yield* original.entities.Kept.put(doc)
+    const live = liveRow("Kept")
+    const ref = pointerOf(live.body)!.ref
+    copyRows()
+    resetCalls()
+    return { live, ref, original, db: yield* client }
+  })
+
+  it.effect(
+    "purge(key) logs the refs before the first batch, returns undefined and keeps the objects",
+    () =>
+      withStore(
+        Effect.gen(function* () {
+          const { live, ref, original, db } = yield* copied
+          expect(yield* db.entities.Kept.purge(key)).toBeUndefined()
+          expect(warnings).toEqual([
+            {
+              message: expect.stringMatching(/Kept.*foreign/),
+              annotations: expect.objectContaining({
+                table: MAIN,
+                pk: live.pk!.S,
+                sk: live.sk!.S,
+                refs: [ref],
+              }),
+              batches: 0,
+              transactions: 0,
+            },
+          ])
+          expect(rowsIn(MAIN)).toHaveLength(0)
+          expect(exists(ref)).toBe(true)
+          expect((yield* original.entities.Kept.get(key)).body).toEqual(doc.body)
+
+          // Explicit undefined from an untyped caller is the key-only form too.
+          copyRows()
+          expect(yield* Kept.purge(key, undefined as never)).toBeUndefined()
+          expect(warnings).toHaveLength(2)
+          expect(warnings[1]!.annotations.refs).toEqual([ref])
+        }),
+      ),
+  )
+
+  it.effect("an empty options object reports the live row and snapshot's shared ref once", () =>
+    withStore(
+      Effect.gen(function* () {
+        const { ref } = yield* copied
+        expect(rowsIn(MAIN).map((row) => pointerOf(row.body)!.ref)).toEqual([ref, ref])
+        expect(yield* Kept.purge(key, {})).toEqual({ foreign: [ref] })
+        expect(warnings.map((line) => line.annotations.refs)).toEqual([[ref]])
+        expect(exists(ref)).toBe(true)
+        expect(rowsIn(MAIN)).toHaveLength(0)
+      }),
+    ),
+  )
+
+  it.effect("a store without list deletes only the own ref and keeps the source version", () =>
+    withStore(
+      Effect.gen(function* () {
+        const { ref, db } = yield* copied
+        yield* db.entities.Kept.update(key).set({ body: text(100, "y") })
+        expect(blobs.inspect().versions).toHaveLength(2)
+        const { list: _, ...withoutList } = blobs
+        const report = yield* Kept.purge(key, {})
+          .asEffect()
+          .pipe(Effect.provideService(BlobStore, withoutList))
+        expect(report.foreign).toEqual([ref])
+        expect(blobs.inspect().calls.list).toBe(0)
+        expect(blobs.inspect().versions.map((v) => v.ref)).toEqual([ref])
+      }),
+    ),
+  )
+
+  it.effect("a copied scan and a new body on one item: only the new version is deleted", () =>
+    withStore(
+      Effect.gen(function* () {
+        const original = yield* source
+        const db = yield* client
+        yield* original.entities.Reserved.put({ ...key, title: "t", scan: bytes(8) })
+        const foreign = pointerOf(liveRow("Reserved").scan)!.ref
+        copyRows()
+        yield* db.entities.Reserved.update(key).set({ body: doc.body })
+        const live = rowsIn(MAIN).find((row) => row.payload && !row.sk!.S!.includes("#v#"))!
+        expect(pointerOf(live.scan)!.ref).toEqual(foreign)
+        const own = pointerOf(live.payload)!.ref
+        resetCalls()
+        const report = yield* db.entities.Reserved.purge(key, { onForeign: "report" })
+        expect(report).toEqual({ foreign: [foreign] })
+        expect(warnings).toMatchObject([
+          { transactions: 0, batches: 0, annotations: { refs: [foreign] } },
+        ])
+        expect(rowsIn(MAIN)).toHaveLength(0)
+        expect(exists(foreign)).toBe(true)
+        expect(exists(own)).toBe(false)
+      }),
+    ),
+  )
+
+  it.effect(
+    "fail lists all versions on a deleted item and leaves every row and object until report",
+    () =>
+      withStore(
+        Effect.gen(function* () {
+          const original = yield* source
+          yield* original.entities.Kept.put(doc)
+          yield* original.entities.Kept.update(key).set({ body: text(100, "y") })
+          yield* original.entities.Kept.delete(key)
+          const refs = blobs.inspect().versions.map((v) => v.ref)
+          expect(refs).toHaveLength(2)
+          expect(refs[0]!.key).toBe(refs[1]!.key)
+          copyRows()
+          const before = structuredClone(rowsIn(MAIN))
+          const storeBefore = blobs.inspect()
+          resetCalls()
+          const error = yield* Kept.purge(key, { onForeign: "fail" }).asEffect().pipe(Effect.flip)
+          expect(error).toBeInstanceOf(ValidationError)
+          const cause = (error as ValidationError).cause
+          expect(cause).toBeInstanceOf(ForeignVersionsFound)
+          expect(cause).toMatchObject({
+            _tag: "ForeignVersionsFound",
+            entityType: "Kept",
+            refs: expect.arrayContaining(refs),
+            message: expect.stringMatching(
+              /^\[EDD-9200\].*2 foreign.*Nothing was deleted.*Delete or record.*onForeign: "report"/,
+            ),
+          })
+          expect(cause).toHaveProperty("refs.length", 2)
+          expect(calls.query).toBe(1)
+          expect(batchScript.seen).toBe(0)
+          expect(rowsIn(MAIN)).toEqual(before)
+          expect(blobs.inspect()).toEqual(storeBefore)
+          expect(warnings).toEqual([])
+
+          const report = yield* Kept.purge(key, { onForeign: "report" })
+          expect(report.foreign).toEqual(expect.arrayContaining(refs))
+          expect(report.foreign).toHaveLength(2)
+          expect(rowsIn(MAIN)).toHaveLength(0)
+          expect(refs.every(exists)).toBe(true)
+        }),
+      ),
+  )
+
+  it.effect(
+    "fail on a unique item precedes its transaction and keeps its sentinel and own versions",
+    () =>
+      withStore(
+        Effect.gen(function* () {
+          const original = yield* source
+          const db = yield* client
+          yield* original.entities.Reserved.put({ ...doc, scan: bytes(8) })
+          const refs = blobs.inspect().versions.map((v) => v.ref)
+          expect(refs).toHaveLength(2)
+          copyRows()
+          // Now the source body is named only in history.
+          yield* db.entities.Reserved.update(key).set({ body: text(100, "y") })
+          const before = structuredClone(rowsIn(MAIN))
+          expect(before.some((row) => row._entity_pk !== undefined)).toBe(true)
+          const storeBefore = blobs.inspect()
+          resetCalls()
+          const error = yield* db.entities.Reserved.purge(key, { onForeign: "fail" }).pipe(
+            Effect.flip,
+          )
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: {
+              _tag: "ForeignVersionsFound",
+              entityType: "Reserved",
+              refs: expect.arrayContaining(refs),
+            },
+          })
+          expect(error).toHaveProperty("cause.refs.length", 2)
+          expect(calls).toMatchObject({
+            getItem: 1,
+            query: 1,
+            transactWriteItems: 0,
+            deleteItem: 0,
+          })
+          expect(batchScript.seen).toBe(0)
+          expect(rowsIn(MAIN)).toEqual(before)
+          expect(blobs.inspect()).toEqual(storeBefore)
+          expect(warnings).toEqual([])
+
+          const report = yield* db.entities.Reserved.purge(key, { onForeign: "report" })
+          expect(report.foreign).toEqual(expect.arrayContaining(refs))
+          expect(report.foreign).toHaveLength(2)
+          expect(warnings).toMatchObject([
+            { transactions: 0, annotations: { refs: report.foreign } },
+          ])
+          expect(rowsIn(MAIN)).toHaveLength(0)
+          expect(blobs.inspect().versions.map((v) => v.ref)).toEqual(refs)
+        }),
+      ),
+  )
+
+  it.effect("fail purges a unique item with only own versions normally", () =>
+    withStore(
+      Effect.gen(function* () {
+        const db = yield* client
+        yield* db.entities.Reserved.put(doc)
+        expect(blobs.inspect().versions).toHaveLength(1)
+        expect(yield* db.entities.Reserved.purge(key, { onForeign: "fail" })).toEqual({
+          foreign: [],
+        })
+        expect(rows.size).toBe(0)
+        expect(blobs.inspect().versions).toHaveLength(0)
+        expect(warnings).toEqual([])
+      }),
+    ),
+  )
+
+  it.effect("report has already logged the whole item when the second batch fails", () =>
+    withStore(
+      Effect.gen(function* () {
+        const original = yield* source
+        yield* original.entities.Kept.put(doc)
+        for (let i = 0; i < 25; i++) {
+          yield* original.entities.Kept.update(key).set({ body: text(100 + i) })
+        }
+        const refs = blobs.inspect().versions.map((v) => v.ref)
+        copyRows()
+        batchScript.failAt = 2
+        const error = yield* Kept.purge(key, { onForeign: "report" }).asEffect().pipe(Effect.flip)
+        expect(error).toBeInstanceOf(DynamoError)
+        expect(rowsIn(MAIN)).toHaveLength(1)
+        expect(warnings).toMatchObject([
+          { batches: 0, annotations: { refs: expect.arrayContaining(refs) } },
+        ])
+        expect(warnings[0]!.annotations.refs).toHaveLength(26)
+        expect(blobs.inspect().calls.delete).toBe(0)
+      }),
+    ),
+  )
+
+  for (const onForeign of ["report", "fail"] as const) {
+    it.effect(`a lost race on a unique item checks the new rows afresh in ${onForeign} mode`, () =>
+      withStore(
+        Effect.gen(function* () {
+          const original = yield* source
+          const db = yield* client
+          yield* original.entities.Reserved.put(doc)
+          const first = pointerOf(liveRow("Reserved").payload)!.ref
+          if (onForeign === "report") copyRows()
+          else yield* db.entities.Reserved.put(doc)
+
+          // The import of v2 beats the first transaction. Only the retry sees its new ref.
+          yield* original.entities.Reserved.update(key).set({ body: text(100, "z") })
+          const refs = rowsIn(SOURCE)
+            .filter((row) => row.payload !== undefined)
+            .map((row) => pointerOf(row.payload)!.ref)
+          expect(refs).toHaveLength(2)
+          resetCalls()
+          hooks.afterQueryEffect.push(() => Effect.sync(() => copyRows()))
+          const outcome = yield* Effect.result(db.entities.Reserved.purge(key, { onForeign }))
+          if (onForeign === "fail") {
+            expect(outcome).toMatchObject({
+              _tag: "Failure",
+              failure: {
+                _tag: "ValidationError",
+                cause: { _tag: "ForeignVersionsFound", refs: expect.arrayContaining(refs) },
+              },
+            })
+            expect(calls.transactWriteItems).toBe(1)
+            expect(rowsIn(MAIN)).toEqual(rowsIn(SOURCE))
+            expect(warnings).toEqual([])
+          } else {
+            expect(outcome).toMatchObject({
+              _tag: "Success",
+              success: { foreign: expect.arrayContaining(refs) },
+            })
+            expect(warnings).toMatchObject([
+              { transactions: 0, annotations: { refs: [first] } },
+              { transactions: 1, annotations: { refs: expect.arrayContaining(refs) } },
+            ])
+            expect(calls.transactWriteItems).toBe(2)
+            expect(rowsIn(MAIN)).toHaveLength(0)
+          }
+          expect(refs.every(exists)).toBe(true)
+        }),
+      ),
+    )
+  }
+
+  it.effect(
+    "101 distinct refs across query pages are logged in groups of 100 and returned together",
+    () =>
+      withStore(
+        Effect.gen(function* () {
+          const original = yield* source
+          const sensor = { sensorId: "s" }
+          for (let at = 1; at <= 101; at++) {
+            yield* original.entities.Readings.append({ ...sensor, at, raw: bytes(8, at) })
+          }
+          const refs = blobs.inspect().versions.map((v) => v.ref)
+          expect(refs).toHaveLength(101)
+          copyRows()
+          const inner = yield* DynamoClient
+          let pagesBeforeDelete = 0
+          const report = yield* Readings.purge(sensor, { onForeign: undefined })
+            .asEffect()
+            .pipe(
+              Effect.provideService(DynamoClient, {
+                ...inner,
+                query: (input) => {
+                  if (batchScript.seen === 0) pagesBeforeDelete++
+                  return inner.query({ ...input, Limit: 40 })
+                },
+              }),
+            )
+          expect(pagesBeforeDelete).toBe(3)
+          expect(report.foreign).toEqual(expect.arrayContaining(refs))
+          expect(report.foreign).toHaveLength(101)
+          expect(warnings.map((line) => line.batches)).toEqual([0, 0])
+          expect(warnings[0]!.annotations.refs).toHaveLength(100)
+          expect(warnings[1]!.annotations.refs).toHaveLength(1)
+          expect(warnings.flatMap((line) => line.annotations.refs)).toEqual(report.foreign)
+          expect(refs.every(exists)).toBe(true)
+        }),
+      ),
+  )
+
+  for (const foreign of [false, true]) {
+    it.effect(`report sends the key-only requests in order (foreign: ${foreign})`, () => {
+      const run = (report: boolean) => {
+        const table = makeRecordingTable()
+        const requests: Array<{ readonly command: string } | { readonly action: string }> = []
+        table.hooks.onRequest = (request) => requests.push(request)
+        const store = BlobStore.memory({
+          failures: (call) => {
+            requests.push(call)
+            return undefined
+          },
+        })
+        return Effect.gen(function* () {
+          const db = yield* client
+          const writer = foreign ? yield* source : db
+          yield* writer.entities.Reserved.put(doc)
+          // The seed below fixes the object version. The incarnation UUID is
+          // independent of it. Give both runs the same rows, guard included.
+          for (const item of [...table.items.values()]) {
+            const row = structuredClone(item)
+            if (row.__edd_i__) row.__edd_i__ = { S: "4b289b96-235a-4a84-9694-eb3498927981" }
+            table.seed(MAIN, row)
+          }
+          requests.length = 0
+          const result = report
+            ? yield* db.entities.Reserved.purge(key, { onForeign: "report" })
+            : yield* db.entities.Reserved.purge(key)
+          if (report) expect(result).toHaveProperty("foreign.length", foreign ? 1 : 0)
+          else expect(result).toBeUndefined()
+          expect(store.inspect().calls.delete).toBe(foreign ? 0 : 1)
+          return requests
+        }).pipe(
+          Random.withSeed("same object version"),
+          Effect.provide(
+            Layer.mergeAll(
+              table.layer,
+              MainTable.layer({ name: MAIN }),
+              BlobStore.layer(store),
+              Logger.layer([logger]),
+            ),
+            { local: true },
+          ),
+        )
+      }
+      return Effect.gen(function* () {
+        const before = yield* run(false)
+        expect(before.map((r) => ("command" in r ? r.command : r.action))).toEqual([
+          "GetItem",
+          "Query",
+          "GetItem",
+          "TransactWriteItems",
+          "Query",
+          "BatchWriteItem",
+          "GetItem",
+          "Query",
+          "GetItem",
+          "list",
+          ...(foreign ? [] : ["delete"]),
+        ])
+        expect(yield* run(true)).toEqual(before)
+      })
+    })
+  }
+
+  it.effect("malformed options fail with EDD-9201 before any read", () =>
+    withStore(
+      Effect.gen(function* () {
+        const db = yield* client
+        yield* db.entities.Reserved.put(doc)
+        resetCalls()
+        const before = blobs.inspect()
+        for (const invalid of [
+          null,
+          false,
+          1,
+          "report",
+          [],
+          { onForeign: null },
+          { onForeign: "delete" },
+        ]) {
+          const error = yield* db.entities.Reserved.purge(key, invalid as never).pipe(Effect.flip)
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: expect.stringContaining("[EDD-9201]"),
+          })
+        }
+        expect(Object.values(calls).every((count) => count === 0)).toBe(true)
+        expect(blobs.inspect()).toEqual(before)
+      }),
+    ),
+  )
+
+  it.effect("an entity that offloads nothing returns an empty report without a store", () =>
+    Effect.gen(function* () {
+      for (const onForeign of ["report", "fail"] as const) {
+        yield* Plain.put(doc)
+        expect(yield* Plain.purge(key, { onForeign })).toEqual({ foreign: [] })
+        expect(rows.size).toBe(0)
+      }
+    }).pipe(
+      Effect.provide(Layer.mergeAll(HookedClient, MainTable.layer({ name: MAIN })), {
+        local: true,
+      }),
+    ),
   )
 })
