@@ -371,6 +371,7 @@ describe("a new write path can't go unnoticed", () => {
     "Entity.deleted.list": "a read",
     "Entity.fetch": "a read",
     "Entity.get": "a read",
+    "Entity.getByUnique": "a read",
     "Entity.getVersion": "a read",
     "Entity.history": "a read",
     "Entity.paginate": "a read",
@@ -450,8 +451,8 @@ describe("a new write path can't go unnoticed", () => {
         "`refuseNotReadBack` reads",
     ],
     "Entity.ts": [
-      7,
-      "two probes that store nothing, a key (2), a ref's stored row, a history bound's key text, " +
+      8,
+      "a getByUnique field (read only), two probes that store nothing, a key (2), a ref's stored row, a history bound's key text, " +
         "a kept ref's id as its stored row holds it, compared in a condition (`storedRefKeyOf`)",
     ],
     "EventStore.ts": [2, "`encodeToWire`, which checks"],

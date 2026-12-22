@@ -449,6 +449,7 @@ import type {
   EntityRefUpdateType,
   EntityUpdateType,
   IndexPkInput,
+  KeyFields,
   ModelType,
   OffloadMode,
   PrimaryKeyComposites,
@@ -946,6 +947,17 @@ export interface Entity<
   readonly versioned: TVersioned
   readonly softDelete: TSoftDelete
   readonly unique: TUnique
+
+  /** @internal Bound lookup by reservation. */
+  readonly _getByUnique: (
+    name: string,
+    values: object,
+    consistentRead: boolean,
+  ) => Effect.Effect<
+    Option.Option<unknown>,
+    DynamoClientError | ValidationError | BlobStoreError,
+    DynamoClient | TableConfig
+  >
   readonly identifier: TIdentifier
   readonly timeSeries: TTimeSeries
   readonly generatedId: TGeneratedId
@@ -2294,6 +2306,14 @@ export type KeptRefIds<TRefs, TUpdate> = [TRefs] extends [undefined]
       >
     }
 
+/** The names of the unique constraints an entity declares: `never` for one without any. */
+export type UniqueNames<U> = U extends UniqueConfig ? keyof U & string : never
+/** What `getByUnique` takes for constraint `N`: every field of it, none optional or `null`. */
+export type UniqueValues<M extends Schema.Top, R, U, N extends UniqueNames<U>> =
+  U[N] extends UniqueConstraintDef<infer F>
+    ? { readonly [K in F & keyof KeyFields<M, R>]: NonNullable<KeyFields<M, R>[K]> }
+    : never
+
 export interface BoundEntity<
   TModel extends Schema.Top,
   TIndexes extends globalThis.Record<string, IndexDefinition>,
@@ -2307,8 +2327,19 @@ export interface BoundEntity<
   TPackedFields extends string = never,
   TUnremovable extends string = never,
   TOffload extends OffloadFields = NoOffload,
+  TUnique extends UniqueConfig | undefined = never,
 > {
   // --- CRUD Operations ---
+
+  /** Read the live holder of a current reservation. Both reads default to consistent. */
+  getByUnique<const N extends UniqueNames<TUnique>>(
+    name: N,
+    values: UniqueValues<TModel, TRefs, TUnique, N>,
+    options?: { readonly consistentRead?: boolean | undefined },
+  ): Effect.Effect<
+    Option.Option<View<ModelType<TModel>, TOffload>>,
+    DynamoClientError | ValidationError | ReadBlobErrors<TOffload, DefaultOffloadModes>
+  >
 
   /**
    * Fetch an item by primary key.
@@ -17099,6 +17130,101 @@ const makeImpl = <
       liveRows: liveRows(),
     })
 
+  const getByUnique = (name: string, values: object, consistentRead: boolean) =>
+    Capacity.operation(
+      "Entity.getByUnique",
+      { target: entityType },
+      Effect.gen(function* () {
+        const operation = "getByUnique"
+        const invalid = (message: string, cause?: unknown) =>
+          new ValidationError({
+            entityType,
+            operation,
+            cause: new Error(`Unique constraint "${name}" ${message}`, { cause }),
+          })
+        const def = ownValue(config.unique, name)
+        if (def === undefined) return yield* invalid("is not declared")
+        const fields = getSchemaFields(schemas.inputSchema as unknown as Schema.Top)
+        const encoded: globalThis.Record<string, unknown> = {}
+        for (const field of resolveUniqueFields(def)) {
+          const value = given(values ?? {}, field)
+          const codec =
+            uniqueRefs.find((ref) => ref.idFieldName === field)?.keySchema ??
+            ownValue(fields, field)
+          if (value == null || codec === undefined)
+            return yield* invalid(`requires field "${field}"`)
+          const stored = yield* Schema.encodeUnknownEffect(codec as Schema.Codec<unknown>)(
+            value,
+          ).pipe(Effect.mapError((cause) => invalid(`has an invalid field "${field}"`, cause)))
+          if (stored == null) return yield* invalid(`requires a stored value for "${field}"`)
+          // A write composes a ref's id from the referenced item, which holds the id as given.
+          setOwn(encoded, field, uniqueRefIds.has(field) ? value : stored)
+        }
+        const sentinel = yield* composeKeysOrFail(entityType, operation, () =>
+          composeUniqueSentinel(schema, entityType, name, def, encoded, storedSentinelValue),
+        ).pipe(
+          Effect.mapError((error) =>
+            invalid(`cannot compose fields ${resolveUniqueFields(def).join(", ")}`, error.cause),
+          ),
+        )
+        if (!sentinel) return yield* invalid("has no reservation key")
+
+        const client = yield* Capacity.client
+        const table = yield* tableTag
+        const ttl = resolveTtlAttributeName(table)
+        const { pk, sk } = config.indexes.primary
+        const read = (key: { pk: string; sk: string }) =>
+          client.getItem({
+            TableName: table.name,
+            Key: toAttributeMap({ [pk.field]: key.pk, [sk.field]: key.sk }),
+            ...(consistentRead ? { ConsistentRead: true } : {}),
+          })
+
+        // A release or rekey can move the pointer between reads. Follow one change.
+        let previous: { pk: string; sk: string } | undefined
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const reservation = (yield* read(sentinel.key)).Item
+          const ownerPk = reservation?._entity_pk?.S
+          const ownerSk = reservation?._entity_sk?.S
+          if (ownerPk === undefined || ownerSk === undefined) return Option.none()
+          const expires = reservation?.[ttl]?.N
+          if (
+            expires !== undefined &&
+            Number(expires) < Math.floor((yield* Clock.currentTimeMillis) / 1000)
+          )
+            return Option.none()
+          if (previous?.pk === ownerPk && previous.sk === ownerSk) return Option.none()
+          previous = { pk: ownerPk, sk: ownerSk }
+          const row = liveRow((yield* read(previous)).Item)
+          if (!row) continue
+          const raw = fromAttributeMap(row)
+          // Fields are compared one by one: unescaped key text joins values with "#", so other values
+          // can compose the same key.
+          const held = yield* composeKeysOrFail(entityType, operation, () =>
+            composeUniqueSentinel(
+              schema,
+              entityType,
+              name,
+              def,
+              toDomainView(raw),
+              readSentinelValue,
+            ),
+          )
+          const text = (record: globalThis.Record<string, string>, field: string) =>
+            KeyComposer.keyText(schema, record[field]!, schema.casing)
+          if (
+            held &&
+            resolveUniqueFields(def).every(
+              (field) => text(held.fieldsRecord, field) === text(sentinel.fieldsRecord, field),
+            )
+          ) {
+            return Option.some(yield* decodeRecord(raw, OffloadRead.DEFAULT_MODES, operation))
+          }
+        }
+        return Option.none()
+      }),
+    )
+
   // ---------------------------------------------------------------------------
   // getVersion operation
   // ---------------------------------------------------------------------------
@@ -22460,6 +22586,7 @@ const makeImpl = <
     versioned: config.versioned as TVersioned,
     softDelete: config.softDelete as TSoftDelete,
     unique: config.unique as TUnique,
+    _getByUnique: getByUnique,
     identifier: resolvedIdentifier as ExtractIdentifier<ConfiguredModel<TModel, TAttrs>>,
     timeSeries: config.timeSeries as TTimeSeries,
     generatedId: config.generatedId as TGeneratedId,
@@ -22800,7 +22927,8 @@ export const bind = <
     TVectorIndexes,
     TPackedFields,
     TUnremovable,
-    TOffload
+    TOffload,
+    TUnique
   >,
   never,
   DynamoClient | TableConfig
@@ -23108,6 +23236,11 @@ export const bind = <
       upsert: (input: Input) => makeBoundPut(entity.upsert(input), boundCrudConfig),
       patch: (key: Key) => makeBoundUpdate(entity.patch(key), boundCrudConfig),
       deleteIfExists: (key: Key) => makeBoundDelete(entity.deleteIfExists(key), boundCrudConfig),
+      getByUnique: (
+        name: string,
+        values: object,
+        options?: { readonly consistentRead?: boolean | undefined },
+      ) => provide(entity._getByUnique(name, values, options?.consistentRead ?? true)),
       // Lifecycle
       getVersion: (key: Key, version: number) =>
         provide((entity.getVersion(key, version) as any)._exec("record")),
@@ -23330,7 +23463,8 @@ export const bind = <
       TVectorIndexes,
       TPackedFields,
       TUnremovable,
-      TOffload
+      TOffload,
+      TUnique
     >
   })
 

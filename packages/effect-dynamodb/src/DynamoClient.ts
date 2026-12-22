@@ -2132,7 +2132,7 @@ export type TypedClient<
    * A member may be a runtime `Entity` (authored with `effect-dynamodb`'s
    * `Entity.make`) OR a pure `EntityDefinition` (authored with
    * `@effect-dynamodb/schema`'s `Entity.make` — the AWS-free contract surface).
-   * Both carry the same 14 type parameters, so both map to the same bound shape,
+   * Both carry the same 15 type parameters, so both map to the same bound shape,
    * and both branches forward the inferred refs `R` — the two packages now share
    * one structural `AnyRefValue` (`entity: RefEntity`), so ref-derived composite
    * types (e.g. `${field}Id`) survive into the bound client for either authoring
@@ -2147,7 +2147,7 @@ export type TypedClient<
       infer Ts,
       infer V,
       any,
-      any,
+      infer U,
       infer R,
       any,
       infer TS,
@@ -2158,7 +2158,7 @@ export type TypedClient<
       infer O
     >
       ? Resolve<
-          BoundEntity<M, I, R, ResolveKey<M, I, R>, TS, Ts, V, GenId, VI, P, Un, O> & {
+          BoundEntity<M, I, R, ResolveKey<M, I, R>, TS, Ts, V, GenId, VI, P, Un, O, U> & {
             /** Scan this entity. Returns a BoundQuery for building scan queries. */
             readonly scan: () => import("./internal/BoundQuery.js").BoundQuery<
               PathModel<Schema.Schema.Type<M>, P>,
@@ -2177,7 +2177,7 @@ export type TypedClient<
             infer Ts,
             infer V,
             any,
-            any,
+            infer U,
             infer R,
             any,
             infer TS,
@@ -2188,7 +2188,7 @@ export type TypedClient<
             infer O
           >
         ? Resolve<
-            BoundEntity<M, I, R, ResolveKey<M, I, R>, TS, Ts, V, GenId, VI, P, Un, O> & {
+            BoundEntity<M, I, R, ResolveKey<M, I, R>, TS, Ts, V, GenId, VI, P, Un, O, U> & {
               /** Scan this entity. Returns a BoundQuery for building scan queries. */
               readonly scan: () => import("./internal/BoundQuery.js").BoundQuery<
                 PathModel<Schema.Schema.Type<M>, P>,

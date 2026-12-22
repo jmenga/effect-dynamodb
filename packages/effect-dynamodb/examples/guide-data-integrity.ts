@@ -171,6 +171,14 @@ const program = Effect.gen(function* () {
   // #endregion
   yield* Console.log(`Duplicate email: ${duplicateResult}`)
 
+  // #region find-holder
+  const holder = yield* db.entities.Users.getByUnique("tenantEmail", {
+    tenantId: "t-acme",
+    email: "alice@example.com",
+  })
+  // #endregion
+  yield* Console.log(holder)
+
   // Compound constraint allows same email in different tenants
   yield* db.entities.Users.put({
     userId: "u-3",

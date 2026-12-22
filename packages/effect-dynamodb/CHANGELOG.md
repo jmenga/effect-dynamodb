@@ -1,5 +1,16 @@
 # effect-dynamodb
 
+## 1.55.0
+
+### Minor Changes
+
+- [`f4a0ab3`](https://github.com/jmenga/effect-dynamodb/commit/f4a0ab348506d44a05896d881b81afaa139b125f) Thanks [@mixja](https://github.com/mixja)! - Add `getByUnique` to bound entities: `db.entities.Users.getByUnique("email", { email })` returns the item holding a unique constraint value as an `Option`, with strongly consistent reads by default. `None` means no item holds a current reservation of the value, not that the value is free to claim.
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @effect-dynamodb/schema@1.55.0
+
 ## 1.54.1
 
 ### Patch Changes

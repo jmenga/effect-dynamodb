@@ -101,6 +101,40 @@ When a unique value is already taken, the write fails with `UniqueConstraintViol
 
 `insert` enforces constraints too, in a transaction of PartiQL `INSERT`s, for a role that isn't allowed to change anything. See [Add-only writes](/effect-dynamodb/guides/add-only-writes/).
 
+### Finding the holder of a value
+
+Use `getByUnique` on a bound entity when you know the unique value but lack
+the primary key. Pass the constraint name and all its fields, including any
+that are optional on the model. Use the same types as a write, including
+the id for a reference.
+
+```typescript region="find-holder" example="guide-data-integrity.ts"
+  const holder = yield* db.entities.Users.getByUnique("tenantEmail", {
+    tenantId: "t-acme",
+    email: "alice@example.com",
+  })
+```
+
+The result is an `Option<User>`. A match normally takes two strongly consistent
+`GetItem` calls, one for the reservation and one for its holder. The lookup
+compares each field as the reservation's key holds it, so under the default
+casing `Alice@example.com` finds `alice@example.com`.
+If the holder disappeared or changed values, it checks the reservation once
+more and follows a changed pointer, for at most four reads.
+
+`None` means the lookup found no live holder of a current reservation.
+An item written before the constraint existed or after its reservation was
+swept can still contain the value. A stale reservation, a soft delete with
+`preserveUnique`, or an expired reservation awaiting TTL cleanup can still
+block a write. So can a reservation for other compound values containing `#`
+when `escapeKeys` is off. To claim a value, write it and handle `UniqueConstraintViolation`.
+
+A missing or expired reservation costs one read. Only `dynamodb:GetItem` is
+needed on the table. Passing `{ consistentRead: false }` halves the read
+capacity cost for every request but can miss a recent write or return the
+previous holder. Offloaded overflow fields load eagerly and binary fields
+remain lazy.
+
 ### Compound Constraints
 
 Compound constraints combine multiple fields. The sentinel key includes all field values:
