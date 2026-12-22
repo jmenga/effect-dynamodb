@@ -1,5 +1,14 @@
 # effect-dynamodb
 
+## 1.54.1
+
+### Patch Changes
+
+- [`24318cc`](https://github.com/jmenga/effect-dynamodb/commit/24318cc9daf7a395580739a85f0fb6299fe26428) Thanks [@mixja](https://github.com/mixja)! - `restore` gives a unique constraint's reservation its `ttl` again. It wrote the reservation without one, so a time-bounded reservation became permanent once its item was soft-deleted and restored. The full `ttl` now counts from the restore, with or without `preserveUnique`. Reservations already restored without an expiry stay as they are until the item releases them.
+
+- Updated dependencies []:
+  - @effect-dynamodb/schema@1.54.1
+
 ## 1.54.0
 
 ### Minor Changes
