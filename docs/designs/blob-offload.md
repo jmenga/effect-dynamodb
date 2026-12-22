@@ -2175,7 +2175,8 @@ the rows, and with them the only record of where the objects are. Since 1.57 (sc
   sentinel nor object, and `refs` is the whole item's. The caller deletes or records the refs, then
   purges with `"report"`. A stream purge can't promise this, because it checks piece by piece behind
   its fence.
-- An option of the wrong shape is a `ValidationError` `[EDD-9201]` before anything is read.
+- An option of the wrong shape is a `ValidationError` `[EDD-9201]` before anything is read. A number is
+  not: `Effect.forEach(keys, purge)` and `keys.map(purge)` compile as the key-only form and pass the index.
 
 `X` covers the attributes the entity offloads now, as `N` does. A pointer left on a field that no
 longer offloads isn't seen (§4.7: such pointers have to be gone before the setting goes off). A writer
