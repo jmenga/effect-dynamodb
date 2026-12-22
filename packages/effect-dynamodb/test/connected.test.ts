@@ -6408,6 +6408,7 @@ const TtlUniqueItems = Entity.make({
     sk: { field: "sk", composite: [] },
   },
   timestamps: true,
+  softDelete: { preserveUnique: true },
   unique: { byCode: { fields: ["reservationCode"], ttl: "30 minutes" } },
 })
 
@@ -6569,6 +6570,32 @@ describeConnected("TableConfig.ttlAttributeName override (closes #51)", () => {
       // Clock-backed TTL is deterministic under TestClock: exactly frozen + 90 days.
       expect(ttlVal).toBe(FROZEN_SECONDS + 90 * 86400)
       expect(snapshot._ttl).toBeUndefined()
+    }).pipe(provideTtl),
+  )
+
+  it.effect("restore renews a preserved reservation for the full constraint TTL", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(FROZEN_MS)
+      const db = yield* DynamoClient.make({
+        entities: { TtlUniqueItems },
+        tables: { TtlTable },
+      })
+      const items = db.entities.TtlUniqueItems
+      const key = { itemId: "u-2" }
+      yield* items.put({ ...key, reservationCode: "RES-8" })
+      yield* items.delete(key)
+      yield* TestClock.adjust("10 minutes")
+      yield* items.restore(key)
+
+      const sentinel = yield* (yield* DynamoClient).getItem({
+        TableName: ttlTableName,
+        Key: toAttributeMap(
+          DynamoSchema.composeUniqueKey(ttlSchema, "TtlUniqueItem", "byCode", ["RES-8"]),
+        ),
+        ConsistentRead: true,
+      })
+      expect(sentinel.Item?.ttl).toEqual({ N: String(FROZEN_SECONDS + 40 * 60) })
+      expect(sentinel.Item?._ttl).toBeUndefined()
     }).pipe(provideTtl),
   )
 

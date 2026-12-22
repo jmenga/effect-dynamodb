@@ -5657,6 +5657,47 @@ describe("Entity", () => {
       }).pipe(Effect.provide(TestLayer)),
     )
 
+    for (const preserveUnique of [false, true]) {
+      it.effect(`restore renews the sentinel TTL with preserveUnique=${preserveUnique}`, () =>
+        Effect.gen(function* () {
+          const Users = withConfig(
+            Entity.make({
+              model: User,
+              entityType: "TimedUser",
+              primaryKey: {
+                pk: { field: "pk", composite: ["userId"] },
+                sk: { field: "sk", composite: [] },
+              },
+              softDelete: { preserveUnique },
+              unique: { email: { fields: ["email"], ttl: "1 hour" } },
+            }),
+          )
+          mockQuery.mockResolvedValueOnce({
+            Items: [
+              toAttributeMap({
+                userId: "u-1",
+                email: "alice@test.com",
+                displayName: "Alice",
+                role: "admin",
+                deletedAt: "2024-02-01T10:00:00Z",
+                pk: "$myapp#v1#timeduser#userid_u-1",
+                sk: "$myapp#v1#timeduser#deleted#2024-02-01T10:00:00Z",
+                __edd_e__: "TimedUser",
+              }),
+            ],
+          })
+          mockTransactWriteItems.mockResolvedValueOnce({})
+
+          yield* TestClock.setTime(FROZEN_MS)
+          yield* Users.restore({ userId: "u-1" }).asEffect()
+
+          const item = mockTransactWriteItems.mock.calls[0]![0].TransactItems[2].Put.Item
+          expect(item.ttl).toEqual({ N: String(FROZEN_SECONDS + 3600) })
+          expect(item).not.toHaveProperty("_ttl")
+        }).pipe(Effect.provide(TestLayerCustomTtl, { local: true })),
+      )
+    }
+
     it.effect("restore under preserveUnique re-claims the sentinel it still owns", () =>
       Effect.gen(function* () {
         // `preserveUnique` deliberately keeps the reservation across the delete,
@@ -5746,6 +5787,16 @@ describe("Entity", () => {
         yield* RestoreUniqEntity.restore({ userId: "u-1" }).asEffect()
 
         const sentinelPut = mockTransactWriteItems.mock.calls[0]![0].TransactItems[2].Put
+        expect(sentinelPut.Item).toEqual(
+          toAttributeMap({
+            ...DynamoSchema.composeUniqueKey(AppSchema, "PlainRestoreUniq", "email", [
+              "alice@test.com",
+            ]),
+            __edd_e__: "PlainRestoreUniq._unique.email",
+            _entity_pk: "$myapp#v1#plainrestoreuniq#userid_u-1",
+            _entity_sk: "$myapp#v1#plainrestoreuniq",
+          }),
+        )
         // The delete released the sentinel, so absence is exactly the right test
         // and no back-pointer values are sent.
         expect(sentinelPut.ConditionExpression).toBe("attribute_not_exists(#pk)")
