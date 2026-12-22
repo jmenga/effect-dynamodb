@@ -1,5 +1,7 @@
 # @effect-dynamodb/workflow
 
+## 1.55.0
+
 ## 1.54.1
 
 ## 1.54.0
