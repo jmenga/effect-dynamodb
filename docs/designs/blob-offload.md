@@ -2158,8 +2158,8 @@ A partial entity purge (a DynamoDB delete failed) leaves the store untouched. Pu
 before the purge reads `NotFound` for the purged versions (§11.8).
 
 **Foreign versions an entity purge leaves.** On a copied or restored table the purged rows can name
-foreign versions (§11.2). The purge never deletes them. Up to 1.56 it also said nothing: it deleted
-the rows, and with them the only record of where the objects are. Since 1.57 (scoping rows 75 to 78):
+foreign versions (§11.2). The purge never deletes them. Up to 1.55 it also said nothing: it deleted
+the rows, and with them the only record of where the objects are. Since 1.56 (scoping rows 75 to 78):
 
 - Each attempt takes the distinct foreign refs `X` of the rows it read, from the same query, before
   its first delete. For a `unique` entity that is before the transaction that deletes the live row.
@@ -4965,7 +4965,7 @@ its row names the alternative that was considered and rejected.
 | 72 | Key text of tables that offload | **Required: `escapeKeys: true`.** Refused at bind (`EDD-9146`) for every member that offloads, and at an unbound write's routing; `rekey` refuses to move a row holding a pointer (§11.10). *Rejected: keeping offloaded values inline on rows under 1.36 key text and moving pointer rows (the 1.37-based design, whose machinery main removed in 1.39).* | owner — 2026-11-14 |
 | 73 | PartiQL `insert()` (1.41.0) | **Offloads**: routes and uploads before the `INSERT`, decodes the written values, and the ledger settles `ExecuteStatement` / `ExecuteTransaction` (§6.2) | owner — 2026-11-14 |
 | 74 | Offloaded fields as GSI shard sources | **Refused**: an `External` field named by `shards.by` is `EDD-9142` (an overflow field, as a packed one, is refused as a composite), so the shard hash never reads a stored pointer | design (rebase onto 1.42.2) |
-| 75 | Foreign versions named by an entity purge's rows (§11.6) | **In** (1.57.0): logged by `purge(key)` before its first delete, with no change to its type or requests, and returned as `PurgeReport.foreign` when options are given. *Rejected: returning a report from `purge(key)` too, which breaks a service method declared `Effect<void>`.* | owner asked for the fix, 2026-12-21; shape: design |
+| 75 | Foreign versions named by an entity purge's rows (§11.6) | **In** (1.56.0): logged by `purge(key)` before its first delete, with no change to its type or requests, and returned as `PurgeReport.foreign` when options are given. *Rejected: returning a report from `purge(key)` too, which breaks a service method declared `Effect<void>`.* | owner asked for the fix, 2026-12-21; shape: design |
 | 76 | Refusing such a purge | **In**: `onForeign: "fail"` checks the whole item before the first delete (`EDD-9200`). The error is `ForeignVersionsFound`, not the stream's `UncoveredForeignVersions`, whose fields and advice (a fence, pieces, `fromTables`) don't hold here. *Rejected: failing by default, which would stop purges on restored tables that work today.* | design |
 | 77 | `deleteForeign` for entity purge | **Out**: a new way to delete another table's data, not part of the silent skip. The refs a caller gets are what `BlobStore.delete` takes. | design |
 | 78 | Lifecycle ops in multi-item paths | **In**: refused (`EDD-9202`) instead of compiled as a plain delete or get. | design (golden rule) |
