@@ -804,7 +804,6 @@ describe("Entity.purge — foreign versions", () => {
         for (const invalid of [
           null,
           false,
-          1,
           "report",
           [],
           { onForeign: null },
@@ -818,6 +817,35 @@ describe("Entity.purge — foreign versions", () => {
         }
         expect(Object.values(calls).every((count) => count === 0)).toBe(true)
         expect(blobs.inspect()).toEqual(before)
+      }),
+    ),
+  )
+
+  it.effect("purge passed as a callback purges every key, ignoring the index it is given", () =>
+    withStore(
+      Effect.gen(function* () {
+        const { Kept: bound } = (yield* client).entities
+        const keys = [{ docId: "a" }, { docId: "b" }]
+        const seeded = Effect.forEach(keys, (k) => bound.put({ ...k, title: "t" }).asEffect(), {
+          discard: true,
+        })
+        const runs: ReadonlyArray<Effect.Effect<ReadonlyArray<void>, unknown>> = [
+          Effect.forEach(keys, bound.purge),
+          Effect.all(keys.map(bound.purge)),
+          Effect.provide(
+            Effect.all(keys.map(Kept.purge).map((op) => op.asEffect())),
+            layers(blobs),
+            {
+              local: true,
+            },
+          ),
+        ]
+        for (const run of runs) {
+          yield* seeded
+          expect(rows.size).toBeGreaterThan(0)
+          expect(yield* run).toEqual([undefined, undefined])
+          expect(rows.size).toBe(0)
+        }
       }),
     ),
   )

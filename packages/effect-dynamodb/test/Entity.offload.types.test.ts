@@ -199,6 +199,11 @@ describe("the offload type parameter (#179)", () => {
         expectTypeOf<ReturnType<typeof purge>>().toEqualTypeOf<ReturnType<typeof service>>()
         expectTypeOf<SuccessOf<ReturnType<typeof Docs.purge>>>().toEqualTypeOf<void>()
         expectTypeOf(yield* Docs.purge(key)).toEqualTypeOf<void>()
+        expectTypeOf(yield* Effect.forEach([key], purge)).toEqualTypeOf<Array<void>>()
+        const wrapper = (k: typeof key, o?: Entity.PurgeOptions) => purge(k, o)
+        expectTypeOf(yield* wrapper(key)).toEqualTypeOf<Entity.PurgeReport | undefined>()
+        const op = (o?: Entity.PurgeOptions) => Docs.purge(key, o)
+        expectTypeOf(yield* op()).toEqualTypeOf<Entity.PurgeReport | undefined>()
         expectTypeOf<Entity.PurgeOptions>().toEqualTypeOf<{
           readonly onForeign?: "report" | "fail" | undefined
         }>()

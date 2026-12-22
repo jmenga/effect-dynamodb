@@ -1976,8 +1976,9 @@ export interface Entity<
    *
    * With `onForeign: "fail"`, finding any foreign version refuses the purge
    * before any delete (`[EDD-9200]`, {@link ForeignVersionsFound} cause).
-   * Invalid options fail before any read (`[EDD-9201]`). Passing `undefined`
-   * from JavaScript is the same as omitting the options.
+   * Invalid options fail before any read (`[EDD-9201]`). `undefined` is the
+   * same as omitting them, and so is a number, the index that
+   * `Effect.forEach(keys, purge)` passes.
    */
   readonly purge: {
     /** Return the foreign refs. Pass `{}` for the default policy, `"report"`. */
@@ -1985,6 +1986,11 @@ export interface Entity<
       key: EntityKeyType<TModel, TIndexes, TRefs>,
       options: PurgeOptions,
     ): EntityDelete<PurgeError<TOffload>, DynamoClient | TableConfig, PurgeReport>
+    /** For a wrapper whose own options are optional. */
+    (
+      key: EntityKeyType<TModel, TIndexes, TRefs>,
+      options: PurgeOptions | undefined,
+    ): EntityDelete<PurgeError<TOffload>, DynamoClient | TableConfig, PurgeReport | undefined>
     /** Log foreign versions and return nothing. */
     (
       key: EntityKeyType<TModel, TIndexes, TRefs>,
@@ -2728,12 +2734,18 @@ export interface BoundEntity<
    *
    * With `onForeign: "fail"`, finding any foreign version refuses the purge
    * before any delete (`[EDD-9200]`, {@link ForeignVersionsFound} cause).
-   * Invalid options fail before any read (`[EDD-9201]`). Passing `undefined`
-   * from JavaScript is the same as omitting the options.
+   * Invalid options fail before any read (`[EDD-9201]`). `undefined` is the
+   * same as omitting them, and so is a number, the index that
+   * `Effect.forEach(keys, purge)` passes.
    */
   readonly purge: {
     /** Return the foreign refs. Pass `{}` for the default policy, `"report"`. */
     (key: TKey, options: PurgeOptions): Effect.Effect<PurgeReport, PurgeError<TOffload>>
+    /** For a wrapper whose own options are optional. */
+    (
+      key: TKey,
+      options: PurgeOptions | undefined,
+    ): Effect.Effect<PurgeReport | undefined, PurgeError<TOffload>>
     /** Log foreign versions and return nothing. */
     (key: TKey): Effect.Effect<void, PurgeError<TOffload>>
   }
@@ -17817,8 +17829,11 @@ const makeImpl = <
   // purge operation
   // ---------------------------------------------------------------------------
 
-  const purge = (key: unknown, options?: PurgeOptions) =>
-    new EntityDeleteImpl(
+  const purge = (key: unknown, supplied?: PurgeOptions | number) => {
+    // `Effect.forEach(keys, X.purge)` and `keys.map(X.purge)` compile as the
+    // key-only form and pass each key's index here.
+    const options = typeof supplied === "number" ? undefined : supplied
+    return new EntityDeleteImpl(
       (opts: { readonly condition: Expr | ConditionInput | undefined }) =>
         Effect.gen(function* () {
           const onForeign = options?.onForeign
@@ -18298,6 +18313,7 @@ const makeImpl = <
       self,
       key as globalThis.Record<string, unknown>,
     )
+  }
 
   // ---------------------------------------------------------------------------
   // rekey: the entity's part in `db.tables.<Table>.rekey()`, the only migration of key text
@@ -23351,10 +23367,7 @@ export const bind = <
         provide((entity.getVersion(key, version) as any)._exec("record")),
       versions: (key: Key) => wrapAsBoundQuery(entity.versions(key), "Entity.versions"),
       restore: (key: Key) => provide((entity.restore(key) as any)._exec("record")),
-      purge: (key: Key, options?: PurgeOptions) =>
-        options === undefined
-          ? provide(entity.purge(key).asEffect())
-          : provide(entity.purge(key, options).asEffect()),
+      purge: (key: Key, options?: PurgeOptions) => provide(entity.purge(key, options).asEffect()),
       deleted: {
         get: (key: Key) => provide((entity.deleted.get(key) as any)._exec("record")),
         list: (key: Key) => wrapAsBoundQuery(entity.deleted.list(key), "Entity.deleted.list"),

@@ -825,7 +825,7 @@ S3 throttles a key with too many versions (AWS's guidance is to stay well below 
 | `EDD-9120` | an offloaded field's write input is unusable, or a `Stream` is used twice |
 | `EDD-9146` | a member with an offloaded field is bound, written unbound or purged as an unbound stream, on a table whose schema doesn't set `escapeKeys: true`; or `rekey` would move a row that holds a pointer |
 | `EDD-9200` | an entity purge with `onForeign: "fail"` found foreign versions. `ForeignVersionsFound.refs` lists them. Nothing was deleted |
-| `EDD-9201` | entity purge options aren't an object or `onForeign` isn't `"report"` or `"fail"` |
+| `EDD-9201` | entity purge options aren't an object or `onForeign` isn't `"report"` or `"fail"`. An index passed by `Effect.forEach(keys, purge)` is ignored |
 | `EDD-9202` | a multi-item operation was given `purge`, `restore`, `getVersion` or `deleted.get`. Run it on its own |
 
 ## What's next?
