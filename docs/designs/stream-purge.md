@@ -895,8 +895,9 @@ fence from a cooperative writer, and no version a row outside the fence names is
   committed, one that fails later, or one that returns after another purge finished. Pass
   `onForeign: "fail"` when the list matters (D33). It refuses after the fence, so the stream is
   already retired. It names one piece's refs at a time, and several missing tables can take
-  several calls. A ref that no table can cover (above) is refused on every call: record it from
-  the error, then finish with `onForeign: "report"`. A call without the option, or an earlier
+  several calls. A ref that no table can cover (above) is refused on every call. Finishing
+  with `onForeign: "report"` deletes the later pieces too, and the error names none of their refs.
+  First record every ref the stream still names with lazy reads (`data.ref`, `state.ref`). A call without the option, or an earlier
   release, still deletes such rows, so use it on every call.
 - **L12. A call purges the live stream it finds.** A stream re-created between two calls looks
   like any live stream: without `expectedVersion` the next call purges it, and with it,

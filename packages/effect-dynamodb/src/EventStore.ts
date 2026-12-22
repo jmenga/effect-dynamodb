@@ -728,8 +728,10 @@ export type PurgeOptions = {
    *
    * Use the same setting on every call, including retries and concurrent purges.
    * A foreign ref with an empty version or a key that doesn't match its row
-   * and attribute under any source table is never covered. Record it, then
-   * finish with `onForeign: "report"`.
+   * and attribute under any source table is never covered. To finish, record
+   * every ref the stream still names with lazy reads (`offloaded: "lazy"`,
+   * then `data.ref` and `state.ref`) and call with `onForeign: "report"`.
+   * The error's `refs` don't include later pieces.
    */
   readonly onForeign?: "report" | "fail" | undefined
 }
@@ -2720,7 +2722,8 @@ export interface EventStream<
    * behind.
    *
    * After a refusal, name the missing source in `deleteForeign.fromTables`
-   * or record the refs and finish with `onForeign: "report"`. Otherwise
+   * or record the refs still named (see {@link PurgeOptions.onForeign}) and
+   * finish with `onForeign: "report"`. Otherwise
    * resume with the same settings after a failure or while `complete` is
    * false. Once a call sees or commits a fence, it leaves a re-created
    * stream alone. A fresh call, or one still without a fence,

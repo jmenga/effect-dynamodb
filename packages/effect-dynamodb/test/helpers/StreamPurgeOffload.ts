@@ -4,7 +4,7 @@ import * as DynamoModel from "@effect-dynamodb/schema/DynamoModel.js"
 import { isAwsTransactionCancelled } from "@effect-dynamodb/schema/Errors.js"
 import * as BlobPointer from "@effect-dynamodb/schema/internal/BlobPointer.js"
 import { crc64nvme } from "@effect-dynamodb/schema/internal/Crc64Nvme.js"
-import { Cause, Context, Effect, Exit, Layer, Stream } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import * as BlobGc from "../../src/BlobGc.js"
 import {
@@ -166,10 +166,10 @@ const refusal = (error: unknown, refs: ReadonlyArray<BlobRef>) => {
   expect(cause.refs).toEqual(refs)
   expect(cause.message).toMatch(/^\[EDD-9199\]/)
   expect(cause.message).toContain(`${refs.length} uncovered foreign ref`)
-  expect(cause.message).toContain("None of these rows or their objects was deleted")
+  expect(cause.message).toContain("This call deleted none of these rows or their objects")
   expect(cause.message).toContain("stream is fenced")
   expect(cause.message).toContain("deleteForeign.fromTables")
-  expect(cause.message).toContain('record it and finish with onForeign: "report"')
+  expect(cause.message).toContain('with lazy reads, then finish with onForeign: "report"')
   return cause.message
 }
 
@@ -807,6 +807,32 @@ export const offloadSuite = (
         expect((yield* list(store, store.prefix)).map(refKey).sort()).toEqual(
           [...refsOfRows(rows).keys()].sort(),
         )
+      }),
+    ),
+  )
+
+  it.effect("after a refusal, lazy reads list every ref still named without a fetch", () =>
+    onCopy(({ store, foreign }) =>
+      Effect.gen(function* () {
+        const error = yield* Files.purge(id, { onForeign: "fail" }).pipe(Effect.flip)
+        // The error names the middle piece only, not the closing's refs.
+        refusal(error, foreign.slice(1, 3))
+        const lazy = { offloaded: "lazy", consistentRead: true } as const
+        const [events, latest] = yield* Effect.all([
+          Files.read(id, lazy),
+          Files.readSnapshot(id, lazy),
+        ]).pipe(
+          Effect.provideService(BlobStore, {
+            ...store,
+            get: () => Stream.die("a lazy read fetched an object"),
+          }),
+        )
+        const refs = [
+          ...events.map((read) => read.data.ref),
+          Option.flatMap(latest, (read) => read.state.ref),
+        ]
+        const named = refs.flatMap((ref) => Option.toArray(ref))
+        for (const ref of foreign) expect(named).toContainEqual(ref)
       }),
     ),
   )

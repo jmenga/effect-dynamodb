@@ -646,11 +646,12 @@ export class UncoveredForeignVersions extends Data.TaggedError(
     this.message =
       `[EDD-9199] This piece of "${fields.streamName}" has ${fields.refs.length} uncovered ` +
       `foreign ref${fields.refs.length === 1 ? "" : "s"}. ` +
-      "None of these rows or their objects was deleted" +
+      "This call deleted none of these rows or their objects" +
       (fields.committed === undefined ? ". " : ` (${fields.committed}). `) +
       "The stream is fenced unless only strays remain. " +
       "If the source can lose these versions, name the source table in deleteForeign.fromTables and retry. " +
-      'For a ref no table covers, record it and finish with onForeign: "report".'
+      "These refs are one piece's. If no table covers them, first record every ref the stream still names " +
+      'with lazy reads, then finish with onForeign: "report".'
   }
 }
 

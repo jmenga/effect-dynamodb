@@ -700,7 +700,7 @@ For a restore of the physical table `ledger-2025`, add `deleteForeign: { fromTab
 
 For each foreign pointer, purge recomputes the three object key hashes using the named table, the row's partition and sort keys, and the field holding the pointer (`data` for events or `state` for snapshots). All three hashes must match for one source. The leading prefix may differ. Each piece deletes only the exact, nonempty version id through the current `BlobStore` before deleting its rows. It never lists a foreign prefix.
 
-**If you need a record of every foreign version left behind**, pass `onForeign: "fail"` on every call, including retries and concurrent purges. A call that omits it can still delete the row. If a piece would leave a foreign version behind, purge stops before deleting any of that piece's rows or objects, even its own. The stream is already fenced and earlier pieces may be gone. For strays, purge checks that event 1 is still absent.
+**To stop a purge from deleting the row that names a version it would leave behind**, pass `onForeign: "fail"` on every call, including retries and concurrent purges. A call that omits it can still delete the row. If a piece would leave a foreign version behind, purge stops before deleting any of that piece's rows or objects, even its own. The stream is already fenced and earlier pieces may be gone. For strays, purge checks that event 1 is still absent.
 
 The `ValidationError` (`[EDD-9199]`) has an `UncoveredForeignVersions` cause. Its `refs` list only this piece's uncovered versions. Import `UncoveredForeignVersions` from `effect-dynamodb`. Here `restoredId` names a ledger copied from a table with a different name.
 
@@ -717,7 +717,11 @@ const outcome = yield* ledger.purge(restoredId, { onForeign: "fail" }).pipe(
 
 If the source can lose those versions, add its name to `deleteForeign.fromTables` and call again with `onForeign: "fail"`. You may find another missing source in the next piece.
 
-**No table covers a foreign ref with an empty version or a key that doesn't match its row and field.** Purge refuses it every time. Record it from `cause.refs`, then finish with `onForeign: "report"`. Check `report.foreign` even with `fromTables`. An uncovered ref adds nothing to `versions.deleted`.
+**No table covers a foreign ref with an empty version or a key that doesn't match its row and field.** Purge refuses it every time, and you have to finish with `onForeign: "report"`. The same goes for a source you can't name because it still needs its versions.
+
+**Record the refs before you switch to `"report"`.** `cause.refs` holds one piece's refs. The `"report"` call goes on to delete the later pieces, and their refs are only in its `report.foreign`. To list every ref the refused stream still names, read it with `read(id, { offloaded: "lazy", consistentRead: true })` and `readSnapshot(id, { offloaded: "lazy", consistentRead: true })`. Each event's `data.ref` and the snapshot's `state.ref` is the `BlobRef`, or `None` for an inline value. Neither read fetches an object. The list includes the stream's own versions, which the purge deletes.
+
+Check `report.foreign` even with `fromTables`. An uncovered ref adds nothing to `versions.deleted`.
 
 On S3, omitting the version id would hide the current object behind a [delete marker](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeleteMarker.html). A store that gives each write a unique immutable key can legitimately use an empty version. The purge still deletes its own objects on such a store.
 
