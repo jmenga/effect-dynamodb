@@ -41,6 +41,7 @@ import {
   DynamoError,
   DynamoValidationError,
   EmbeddingError,
+  ForeignVersionsFound,
   ItemAlreadyExists,
   ItemNotDeleted,
   ItemNotFound,
@@ -148,7 +149,7 @@ import { BlobStore } from "./BlobStore.js"
 import type { DynamoClient, DynamoClientError, DynamoClientService } from "./DynamoClient.js"
 import type { ConditionInput } from "./Expression.js"
 import { attributeValueEquals } from "./internal/AttributeValueEquals.js"
-import { blobError } from "./internal/BlobCalls.js"
+import { blobError, refKey } from "./internal/BlobCalls.js"
 import * as BlobLedger from "./internal/BlobLedger.js"
 import type { BlobStoreService } from "./internal/BlobStoreContract.js"
 import {
@@ -902,6 +903,35 @@ const encodeOrDecodeEncode = (
 // ---------------------------------------------------------------------------
 // Entity interface — the return type of Entity.make()
 // ---------------------------------------------------------------------------
+
+/** Options for {@link Entity.purge} and {@link BoundEntity.purge}. */
+export type PurgeOptions = {
+  /**
+   * A copied or restored table can name object versions under another table's
+   * keys. Purge never deletes these foreign versions. `"report"` (the default)
+   * logs them before the first delete and returns them on success. `"fail"`
+   * refuses before deleting any row, sentinel or object. The `ValidationError`
+   * (`[EDD-9200]`) has a {@link ForeignVersionsFound} cause listing the refs.
+   */
+  readonly onForeign?: "report" | "fail" | undefined
+}
+
+/** What a successful `purge(key, options)` left in the store. */
+export type PurgeReport = {
+  /**
+   * Distinct foreign refs in the offloaded attributes of the rows read.
+   * Empty for an entity that offloads nothing. Pass them to `BlobStore.delete`
+   * only once no other table needs these versions.
+   */
+  readonly foreign: ReadonlyArray<BlobRef>
+}
+
+type PurgeError<T extends OffloadFields> =
+  | DynamoClientError
+  | ValidationError
+  | OptimisticLockError
+  | ConcurrentModification
+  | WriteBlobErrors<T>
 
 /**
  * An Entity binds a domain model to a DynamoDB Table with index definitions,
@@ -1937,17 +1967,35 @@ export interface Entity<
    * sends it); a race with a concurrent write is retried from a fresh read, and
    * once every attempt has lost it fails `OptimisticLockError` (versioned) or
    * `ConcurrentModification`, having deleted nothing (#132).
+   *
+   * A copy or restore can leave rows pointing at versions under another
+   * table's keys. Purge never deletes these foreign versions. Each attempt
+   * logs their distinct refs before its first delete, up to 100 per warning.
+   * With options it also returns a {@link PurgeReport}. A call that fails
+   * after deleting rows returns no report, but the warnings remain.
+   *
+   * With `onForeign: "fail"`, finding any foreign version refuses the purge
+   * before any delete (`[EDD-9200]`, {@link ForeignVersionsFound} cause).
+   * Invalid options fail before any read (`[EDD-9201]`). `undefined` is the
+   * same as omitting them, and so is a number, the index that
+   * `Effect.forEach(keys, purge)` passes.
    */
-  readonly purge: (
-    key: EntityKeyType<TModel, TIndexes, TRefs>,
-  ) => EntityDelete<
-    | DynamoClientError
-    | ValidationError
-    | OptimisticLockError
-    | ConcurrentModification
-    | WriteBlobErrors<TOffload>,
-    DynamoClient | TableConfig
-  >
+  readonly purge: {
+    /** Return the foreign refs. Pass `{}` for the default policy, `"report"`. */
+    (
+      key: EntityKeyType<TModel, TIndexes, TRefs>,
+      options: PurgeOptions,
+    ): EntityDelete<PurgeError<TOffload>, DynamoClient | TableConfig, PurgeReport>
+    /** For a wrapper whose own options are optional. */
+    (
+      key: EntityKeyType<TModel, TIndexes, TRefs>,
+      options: PurgeOptions | undefined,
+    ): EntityDelete<PurgeError<TOffload>, DynamoClient | TableConfig, PurgeReport | undefined>
+    /** Log foreign versions and return nothing. */
+    (
+      key: EntityKeyType<TModel, TIndexes, TRefs>,
+    ): EntityDelete<PurgeError<TOffload>, DynamoClient | TableConfig>
+  }
 
   /** Soft-deleted item accessors. */
   readonly deleted: {
@@ -2677,18 +2725,30 @@ export interface BoundEntity<
    * sends it); a race with a concurrent write is retried from a fresh read, and
    * once every attempt has lost it fails `OptimisticLockError` (versioned) or
    * `ConcurrentModification`, having deleted nothing (#132).
+   *
+   * A copy or restore can leave rows pointing at versions under another
+   * table's keys. Purge never deletes these foreign versions. Each attempt
+   * logs their distinct refs before its first delete, up to 100 per warning.
+   * With options it also returns a {@link PurgeReport}. A call that fails
+   * after deleting rows returns no report, but the warnings remain.
+   *
+   * With `onForeign: "fail"`, finding any foreign version refuses the purge
+   * before any delete (`[EDD-9200]`, {@link ForeignVersionsFound} cause).
+   * Invalid options fail before any read (`[EDD-9201]`). `undefined` is the
+   * same as omitting them, and so is a number, the index that
+   * `Effect.forEach(keys, purge)` passes.
    */
-  readonly purge: (
-    key: TKey,
-  ) => Effect.Effect<
-    void,
-    | DynamoClientError
-    | ValidationError
-    | OptimisticLockError
-    | ConcurrentModification
-    | WriteBlobErrors<TOffload>,
-    never
-  >
+  readonly purge: {
+    /** Return the foreign refs. Pass `{}` for the default policy, `"report"`. */
+    (key: TKey, options: PurgeOptions): Effect.Effect<PurgeReport, PurgeError<TOffload>>
+    /** For a wrapper whose own options are optional. */
+    (
+      key: TKey,
+      options: PurgeOptions | undefined,
+    ): Effect.Effect<PurgeReport | undefined, PurgeError<TOffload>>
+    /** Log foreign versions and return nothing. */
+    (key: TKey): Effect.Effect<void, PurgeError<TOffload>>
+  }
 
   /** Soft-deleted item accessors. */
   readonly deleted: {
@@ -2906,7 +2966,7 @@ const compileCondition = (
   return compileExpr(operandsAsStored(expr, storedFormAt), resolveDbNameFn, below)
 }
 
-/** Name a get- or delete-shaped op for consumed-capacity reports (its builder carries it). */
+/** The builder keeps this name through every combinator, for capacity and multi-item refusals. */
 const namedOp = <Op extends { readonly _builder: object }>(op: Op, name: string): Op => {
   Capacity.nameBuilder(op._builder, name)
   return op
@@ -9440,6 +9500,34 @@ const makeImpl = <
     readFamily: gcReadFamily,
   }
 
+  /** Split the pointers once per attempt, while the rows still name every version (§11.6). */
+  const purgeRefs = (
+    rows: ReadonlyArray<globalThis.Record<string, AttributeValue>>,
+    table: string,
+    owner: { readonly pk: string; readonly sk: string },
+    prefix: string,
+  ) => {
+    const segment = GcSupport.familySegment(table, { S: owner.pk }, { S: owner.sk })
+    const prefixes = new Set([`${prefix}${segment}`])
+    const named: Array<BlobRef> = []
+    const foreign = new Map<string, BlobRef>()
+    for (const row of rows) {
+      for (const attribute of offloadedAttributeNames) {
+        const pointer = GcSupport.pointerOf(row[attribute])
+        if (pointer === undefined) continue
+        const { ref } = pointer
+        const leading = GcSupport.leadingPrefix(ref.key, segment, GcSupport.FAMILY_REST)
+        if (leading === undefined) {
+          foreign.set(refKey(ref), ref)
+        } else {
+          named.push(ref)
+          prefixes.add(`${leading}${segment}`)
+        }
+      }
+    }
+    return { named, prefixes, foreign: [...foreign.values()] }
+  }
+
   /**
    * Purge's store step (#179, design §11.6), once every DynamoDB delete of
    * the item's rows succeeded: re-read the family (bracketed, every range),
@@ -9447,32 +9535,20 @@ const makeImpl = <
    * named or that is too old to be in flight — a younger unnamed one may be
    * the upload of a write racing the purge, left for the sweep. A family
    * whose live row kept changing meanwhile is left to the sweep whole.
-   * Foreign pointers (another table's versions, §11.2) are never touched.
+   * Only own refs and prefixes reach this step. The attempt has already
+   * logged or refused the foreign versions (§11.2) before its first delete.
    */
   const purgeOffloaded = (args: {
     readonly client: DynamoClientService
     readonly store: BlobStoreService
-    readonly info: OffloadWrite.OffloadInfo
     readonly tableName: string
     readonly family: GcSupport.EntityFamily
-    readonly purged: ReadonlyArray<globalThis.Record<string, AttributeValue>>
+    readonly named: ReadonlyArray<BlobRef>
+    readonly prefixes: ReadonlySet<string>
   }): Effect.Effect<void, DynamoClientError | BlobStoreError> =>
     Effect.gen(function* () {
-      const { client, store, info, tableName, family } = args
+      const { client, store, tableName, family, named, prefixes } = args
       const primary = config.indexes.primary
-      const segment = GcSupport.familySegment(tableName, { S: family.pk }, { S: family.liveSk })
-      const prefixes = new Set([`${info.prefix ?? store.prefix}${segment}`])
-      const named: Array<BlobRef> = []
-      for (const row of args.purged) {
-        for (const attribute of offloadedAttributeNames) {
-          const pointer = GcSupport.pointerOf(row[attribute])
-          if (pointer === undefined) continue
-          const leading = GcSupport.leadingPrefix(pointer.ref.key, segment, GcSupport.FAMILY_REST)
-          if (leading === undefined) continue
-          named.push(pointer.ref)
-          prefixes.add(`${leading}${segment}`)
-        }
-      }
       const referenced = yield* GcSupport.confirmRead({
         client,
         table: tableName,
@@ -17753,10 +17829,26 @@ const makeImpl = <
   // purge operation
   // ---------------------------------------------------------------------------
 
-  const purge = (key: unknown) =>
-    new EntityDeleteImpl(
+  const purge = (key: unknown, supplied?: PurgeOptions | number) => {
+    // `Effect.forEach(keys, X.purge)` and `keys.map(X.purge)` compile as the
+    // key-only form and pass each key's index here.
+    const options = typeof supplied === "number" ? undefined : supplied
+    return new EntityDeleteImpl(
       (opts: { readonly condition: Expr | ConditionInput | undefined }) =>
         Effect.gen(function* () {
+          const onForeign = options?.onForeign
+          if (
+            (options !== undefined &&
+              (typeof options !== "object" || options === null || Array.isArray(options))) ||
+            (onForeign !== undefined && onForeign !== "report" && onForeign !== "fail")
+          ) {
+            return yield* new ValidationError({
+              entityType,
+              operation: "purge",
+              cause:
+                '[EDD-9201] purge options must be an object with onForeign omitted, "report" or "fail".',
+            })
+          }
           // `purge` queries the partition — every row of it, or with sort key
           // composites this item's rows in it (#133) — and batch-deletes them
           // in chunks, so there is no single item for a
@@ -17860,8 +17952,8 @@ const makeImpl = <
           // Query ALL items in this partition (current + versions + deleted).
           // Keys and entity type only — plus, with sort key composites, the
           // composites that attribute an unsegmented history row to its item,
-          // and the offloaded attributes, whose pointers name the versions the
-          // store step deletes (#179).
+          // and the offloaded attributes, whose pointers name the versions to
+          // delete or report (#179).
           const projected: globalThis.Record<string, string> = { "#ent": "__edd_e__" }
           if (history !== undefined) {
             primary.sk.composite.forEach((attr, i) => {
@@ -17887,8 +17979,8 @@ const makeImpl = <
            * sends (#132). A batch delete carries no condition, so a concurrent update moving a
            * unique value after the read would otherwise leave the new value's sentinel reserving
            * for a row the batch then deletes. A lost race fails the attempt, and the purge starts
-           * again from the query. Returns every row read, and whether the transaction deleted the
-           * live row.
+           * again from the query. Returns every row read, its refs, and whether the transaction
+           * deleted the live row.
            *
            * The live row is read before the partition query: on a versioned entity its guard then
            * covers every row the query can see, since a write landing after the read moves the
@@ -17924,6 +18016,33 @@ const makeImpl = <
                 | globalThis.Record<string, AttributeValue>
                 | undefined
             } while (exclusiveStartKey)
+
+            // A partial purge returns no report and can remove the only pointers
+            // to these versions. Name them before even the unique transaction.
+            const refs =
+              offloadInfo !== undefined && store !== undefined
+                ? purgeRefs(allItems, tableName, owner, offloadInfo.prefix ?? store.prefix)
+                : undefined
+            if (refs !== undefined && refs.foreign.length > 0) {
+              if (onForeign === "fail") {
+                return yield* new ValidationError({
+                  entityType,
+                  operation: "purge",
+                  cause: new ForeignVersionsFound({ entityType, refs: refs.foreign }),
+                })
+              }
+              for (let i = 0; i < refs.foreign.length; i += 100) {
+                yield* Effect.logWarning(
+                  `effect-dynamodb: purge of a ${entityType} item leaves these foreign versions in the store.`,
+                ).pipe(
+                  Effect.annotateLogs({
+                    table: tableName,
+                    ...owner,
+                    refs: refs.foreign.slice(i, i + 100),
+                  }),
+                )
+              }
+            }
 
             // The unique sentinels the item holds — live, or soft-deleted with
             // `preserveUnique` — and owns (#133): a sentinel of a value the item
@@ -18050,13 +18169,13 @@ const makeImpl = <
                 )
               }
             }
-            return { allItems, liveDeleted }
+            return { allItems, liveDeleted, refs }
           })
 
           // A lost race on the live row is retried from the query, as a read-first delete is;
           // purge refuses a `.condition()`, so it always is. Once every attempt has lost, it is
           // what such a delete reports — a row deleted concurrently each time, a change.
-          const { allItems, liveDeleted } = yield* attempt.pipe(
+          const { allItems, liveDeleted, refs } = yield* attempt.pipe(
             Effect.retry({
               times: GUARDED_PUT_ATTEMPTS - 1,
               while: (e) =>
@@ -18179,20 +18298,22 @@ const makeImpl = <
           // purging again. The family is the item's key text: offloading
           // requires `escapeKeys`, so every row holding a pointer was written
           // there (design §11.10).
-          if (offloadInfo !== undefined && store !== undefined) {
+          if (refs !== undefined && store !== undefined) {
             yield* purgeOffloaded({
               client,
               store,
-              info: offloadInfo,
               tableName,
               family: { pk: pkValue, liveSk },
-              purged: allItems,
+              named: refs.named,
+              prefixes: refs.prefixes,
             })
           }
+          if (options !== undefined) return { foreign: refs?.foreign ?? [] }
         }),
       self,
       key as globalThis.Record<string, unknown>,
     )
+  }
 
   // ---------------------------------------------------------------------------
   // rekey: the entity's part in `db.tables.<Table>.rekey()`, the only migration of key text
@@ -22766,7 +22887,7 @@ const makeImpl = <
       namedOp(getVersion(key, versionNumber), "Entity.getVersion"),
     versions: (key: unknown) => refusingQuery("Entity.versions", () => versionsQuery(key)),
     restore: (key: unknown) => namedOp(restore(key), "Entity.restore"),
-    purge: (key: unknown) => namedOp(purge(key), "Entity.purge"),
+    purge: (key: unknown, options?: PurgeOptions) => namedOp(purge(key, options), "Entity.purge"),
     deleted: {
       get: (key: unknown) => namedOp(deletedGet(key), "Entity.deleted.get"),
       list: (key: unknown) => refusingQuery("Entity.deleted.list", () => deletedListQuery(key)),
@@ -23246,7 +23367,7 @@ export const bind = <
         provide((entity.getVersion(key, version) as any)._exec("record")),
       versions: (key: Key) => wrapAsBoundQuery(entity.versions(key), "Entity.versions"),
       restore: (key: Key) => provide((entity.restore(key) as any)._exec("record")),
-      purge: (key: Key) => provide(entity.purge(key).asEffect()),
+      purge: (key: Key, options?: PurgeOptions) => provide(entity.purge(key, options).asEffect()),
       deleted: {
         get: (key: Key) => provide((entity.deleted.get(key) as any)._exec("record")),
         list: (key: Key) => wrapAsBoundQuery(entity.deleted.list(key), "Entity.deleted.list"),
@@ -23592,6 +23713,7 @@ export interface TransactableInfo {
 /** @internal */
 interface InternalEntityOp {
   readonly [EntityOpTypeId]: EntityOpTypeId
+  readonly _builder?: object
   readonly _opType: string
   readonly _entity: Entity
   readonly _key?: globalThis.Record<string, unknown>
@@ -23605,6 +23727,7 @@ interface InternalEntityOp {
 /** @internal */
 interface InternalEntityDelete {
   readonly [EntityDeleteTypeId]: EntityDeleteTypeId
+  readonly _builder?: object
   readonly _entity: Entity
   readonly _key: globalThis.Record<string, unknown>
   readonly _condition?: Expr | ConditionInput | undefined
@@ -23615,6 +23738,52 @@ interface InternalEntityDelete {
 const isEntityOp = (op: object): op is InternalEntityOp => EntityOpTypeId in op
 
 const isEntityDelete = (op: object): op is InternalEntityDelete => EntityDeleteTypeId in op
+
+/** A bound builder's combinators are applied to the intermediate it wraps. */
+const transactableTarget = (op: object) => (isBoundOp(op) ? op._op : op)
+
+/**
+ * @internal A lifecycle op shares a get or delete carrier, but never means a
+ * get or delete of the live row. Check the whole list before any op can read
+ * or upload. A synchronous `Transaction.check` carries its refusal into the
+ * list so it reaches the enclosing operation's error channel.
+ */
+export const lifecycleRefusal = (
+  operations: ReadonlyArray<unknown>,
+  operation: string,
+): ValidationError | undefined => {
+  for (const op of operations) {
+    if (op === null || typeof op !== "object") continue
+    const target = transactableTarget(op)
+    if (target === null || typeof target !== "object") continue
+    if ("_lifecycleRefusal" in target && target._lifecycleRefusal instanceof ValidationError)
+      return target._lifecycleRefusal
+    if (!isEntityDelete(target) && !(isEntityOp(target) && target._opType === "get")) continue
+    if (target._builder == null) continue
+    const name = Capacity.builderName(target._builder)
+    if (
+      name === "Entity.purge" ||
+      name === "Entity.restore" ||
+      name === "Entity.getVersion" ||
+      name === "Entity.deleted.get"
+    ) {
+      return new ValidationError({
+        entityType: target._entity.entityType,
+        operation,
+        cause: `[EDD-9202] ${operation} cannot run ${name}. Run it on its own. Nothing was sent.`,
+      })
+    }
+  }
+}
+
+/** @internal Refuse lifecycle descriptors before preparing any of the operations. */
+export const refuseLifecycleOps = (
+  operations: ReadonlyArray<unknown>,
+  operation: string,
+): Effect.Effect<void, ValidationError> => {
+  const refusal = lifecycleRefusal(operations, operation)
+  return refusal === undefined ? Effect.void : Effect.fail(refusal)
+}
 
 /**
  * @internal `create`'s guard: the item must not exist. (Over a projection
@@ -23635,6 +23804,8 @@ export const createGuard = (entity: {
 /**
  * Extract transactable metadata from an Entity operation intermediate.
  * Returns undefined if the value is not a recognized entity operation.
+ * Check the full list with {@link lifecycleRefusal} before preparing any op.
+ * A lifecycle op uses the same carrier as a get or delete of the live row.
  *
  * Bound ops (`db.entities.X.put(...)`, `.create(...)`, `.delete(...)`,
  * `.get(...)`, …) are unwrapped to the `EntityOp` / `EntityDelete` they wrap.
@@ -23655,10 +23826,9 @@ export const extractTransactable = (op: unknown): TransactableInfo | undefined =
   // Unwrap a bound-CRUD builder to the intermediate it wraps. Combinators on the
   // builder (`.condition()`, `.set()`, …) are applied to that inner op, so the
   // unwrapped value carries the full request.
-  const bound = isBoundOp(op)
-  const target = bound ? (op._op as unknown) : op
+  const target = transactableTarget(op)
   if (target == null || typeof target !== "object") return undefined
-  const captured = bound ? op._config?.captured : undefined
+  const captured = isBoundOp(op) ? op._config?.captured : undefined
 
   // Check for EntityOp intermediates (get, put, update)
   if (isEntityOp(target)) {

@@ -1867,6 +1867,31 @@ describe("EventStore", () => {
       }).pipe(Effect.provide(TestLayer)),
     )
 
+    const key = { writerId: "w-1" }
+    for (const [name, op] of [
+      ["purge", Watermarks.purge(key)],
+      ["restore", Watermarks.restore(key)],
+      ["getVersion", Watermarks.getVersion(key, 2)],
+      ["deleted.get", Watermarks.deleted.get(key)],
+    ] as const) {
+      it.effect(`refuses ${name} as an additional item before reading or sending (EDD-9202)`, () =>
+        Effect.gen(function* () {
+          mockTransactWriteItems.mockResolvedValueOnce({})
+          const error = yield* MatchEvents.append({ matchId: "m-1" }, [startMatch()], 0, {
+            additionalItems: [Registrations.put({ regId: "r-1", code: "C1" }), op as never],
+          }).pipe(Effect.flip)
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: expect.stringContaining("[EDD-9202]"),
+          })
+          expect(String((error as ValidationError).cause)).toContain(name)
+          expect(mockGetItem).not.toHaveBeenCalled()
+          expect(mockQuery).not.toHaveBeenCalled()
+          expectNoAppendSent()
+        }).pipe(Effect.provide(TestLayer, { local: true })),
+      )
+    }
+
     it.effect("rejects an upsert additional item instead of compiling it as a Put", () =>
       Effect.gen(function* () {
         const db = yield* DynamoClient.make({

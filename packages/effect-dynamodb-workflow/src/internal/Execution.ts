@@ -679,6 +679,8 @@ export function execution(storage: Storage, hook?: HookInternals) {
       (typeof reason !== "string" || utf8.encode(reason).byteLength > maxReasonBytes)
     )
       return "reason"
+    // A purge, restore or history read has a delete's or get's descriptor (EDD-9202 elsewhere).
+    if (Entity.lifecycleRefusal(writes, "ActivationHook") !== undefined) return "write"
     for (const write of writes) {
       const owner = entityOf(write)
       if (owner === undefined) return "write"

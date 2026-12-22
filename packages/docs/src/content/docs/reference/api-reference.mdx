@@ -357,7 +357,7 @@ const users = db.entities.UserEntity
 | `bound.getVersion(key, version)` | `versioned: { retain: true }` | `Effect` | Get a specific version snapshot |
 | `bound.versions(key)` | `versioned: { retain: true }` | `BoundQuery` | List all version snapshots as a fluent BoundQuery — supports `.collect()`, `.fetch()`, `.paginate()`, `.count()`, `.limit()`, `.reverse()`, `.startFrom()`, `.filter()`, `.select()` |
 | `bound.restore(key)` | `softDelete` | `Effect` | Restore a soft-deleted item |
-| `bound.purge(key)` | Any | `Effect` | Permanently remove item + all versions and soft-deleted copies, and release the unique sentinels they own. With sort key composites, only the named item's rows; without, every row of this entity in the partition. Never another entity's rows. Reads the item's rows consistently. On a `unique` entity it deletes the live row and the sentinels it owns in one transaction guarded on the row as read, retried from a fresh read when the row changes in between (up to three attempts, then `OptimisticLockError` / `ConcurrentModification` with nothing deleted). Deletes the other rows in `BatchWriteItem` chunks of 25, resending unprocessed deletes with `Batch.write`'s backoff; not atomic, so when retries run out the `DynamoError` says exactly how many rows it had deleted, the live row its transaction deleted included |
+| `bound.purge(key)`, `bound.purge(key, options)` | Any | `Effect<void>` or `Effect<Entity.PurgeReport>` with options | Remove the item, its history and soft-deleted copies and release the unique sentinels they own. Keeps foreign versions and logs their refs before deleting. With sort key composites, removes only the named item's rows. Without them, removes every row of this entity in the partition. Never another entity's rows. Reads the item's rows consistently. On a `unique` entity it deletes the live row and the sentinels it owns in one transaction guarded on the row as read, retried from a fresh read when the row changes in between (up to three attempts, then `OptimisticLockError` / `ConcurrentModification` with nothing deleted). Deletes the other rows in `BatchWriteItem` chunks of 25, resending unprocessed deletes with `Batch.write`'s backoff. If retries run out, the `DynamoError` counts the rows already deleted, including the live row its transaction deleted |
 | `bound.deleted.get(key)` | `softDelete` | `Effect` | Get a specific soft-deleted item |
 | `bound.deleted.list(key)` | `softDelete` | `BoundQuery` | List all soft-deleted tombstones in the partition as a fluent BoundQuery |
 
@@ -368,7 +368,18 @@ const users = db.entities.UserEntity
 | `entity.getVersion(key, version)` | `versioned: { retain: true }` | Get a specific version snapshot (descriptor) |
 | `entity.deleted.get(key)` | `softDelete` | Get a soft-deleted item (descriptor) |
 | `entity.restore(key)` | `softDelete` | Restore a soft-deleted item (descriptor) |
-| `entity.purge(key)` | Any | Delete the item, its versions and its soft-deleted copies (descriptor): every row of this entity in the partition without sort key composites, the named item's rows with them; never another entity's rows |
+| `entity.purge(key)`, `entity.purge(key, options)` | Any | Same purge as `bound.purge`, as a descriptor. Yields `void` with just the key and `Entity.PurgeReport` with options |
+
+### Entity purge
+
+| Type | Description |
+|------|-------------|
+| `Entity.PurgeOptions` | `readonly onForeign?: "report" \| "fail" \| undefined`. The default is `"report"`. With `"fail"`, finding any foreign version fails with `ValidationError` (`EDD-9200`) before any delete. Invalid options fail with `ValidationError` (`EDD-9201`) before any read |
+| `Entity.PurgeReport` | `readonly foreign: ReadonlyArray<BlobRef>`. The distinct foreign versions named by the rows read, including history. Empty for an entity that offloads nothing |
+
+[Entity purge](/effect-dynamodb/guides/blob-offload/#purge) never deletes versions under another table's keys. With just the key or with `onForeign: "report"`, each attempt logs the foreign refs before the first delete, up to 100 per warning. A call that fails after deleting rows returns no report. The warnings remain. With `onForeign: "fail"`, the refusal lists the refs in `error.cause.refs`.
+
+Run `purge`, `restore`, `getVersion` and `deleted.get` on their own. Transactions, batches and an append's `additionalItems` refuse these descriptors with `ValidationError` (`EDD-9202`). A workflow activation hook's writes refuse them as an unsupported write (`EDD-9193`).
 
 ### Operation Combinators
 
@@ -1476,10 +1487,12 @@ A `Decider<State, Command, Event, E = never>` encodes one aggregate's command-ev
 
 | Type | Fields |
 |------|--------|
-| `EventStore.PurgeOptions` | `maxRows?` is a positive safe integer limiting middle events, sentinels and strays per call, unbounded by default. `expectedVersion?` is a non-negative safe integer. A mismatch before the first committed table write or store delete sent is a `VersionConflict`. It is ignored without a head or on a purge already in progress. `deleteForeign?: { readonly fromTables: ReadonlyArray<string> }` names physical source tables. The array must contain at least one name. Each name must be a nonempty string without U+0000. Invalid options fail with `ValidationError` (`EDD-9196`) before any read. |
-| `EventStore.PurgeReport` | `complete` and `recreated` are booleans. `rows` counts `events`, `snapshots` and `commands`. `versions.deleted` includes opted-in foreign versions and versions already gone. `versions.listed` and `versions.retainedYoung` cover the stream's own family. `foreign` is a `ReadonlyArray<BlobRef>` of retained foreign refs, including empty versions and mismatched keys. All counts are per call. |
+| `EventStore.PurgeOptions` | `maxRows?` is a positive safe integer limiting middle events, sentinels and strays per call, unbounded by default. `expectedVersion?` is a non-negative safe integer. A mismatch before the first committed table write or store delete sent is a `VersionConflict`. It is ignored without a head or on a purge already in progress. `deleteForeign?: { readonly fromTables: ReadonlyArray<string> }` names physical source tables. The array must contain at least one name. Each name must be a nonempty string without U+0000. `onForeign?: "report" \| "fail"` defaults to `"report"`. Invalid options fail with `ValidationError` (`EDD-9196`) before any read. |
+| `EventStore.PurgeReport` | `complete` and `recreated` are booleans. `rows` counts `events`, `snapshots` and `commands`. `versions.deleted` includes opted-in foreign versions and versions already gone. `versions.listed` and `versions.retainedYoung` cover the stream's own family. `foreign` is a `ReadonlyArray<BlobRef>` of retained foreign refs from rows this call deleted. It is empty with `onForeign: "fail"`. All counts are per call. |
 
 Omit `deleteForeign` to keep all foreign versions. With `fromTables`, purge deletes only the exact nonempty version pinned by a foreign pointer whose three key hashes match this row and attribute under one named source. The leading prefix may differ. Purge never lists a foreign prefix. **The source may still use that version.**
+
+With `onForeign: "report"`, purge deletes rows naming uncovered versions and lists the refs in `report.foreign`. A call that doesn't return loses that list. Pass `onForeign: "fail"` on every call to refuse the piece before deleting any of its objects or rows. The stream is already fenced. Only this piece's uncovered refs appear in `ValidationError.cause.refs` (`UncoveredForeignVersions`, `EDD-9199`). Add the missing source and retry. No table covers a foreign ref with an empty version or a key that doesn't match its row and attribute. To finish, record the refs the stream still names with lazy reads (`data.ref`, `state.ref`), then use `onForeign: "report"`. `cause.refs` alone misses the later pieces.
 
 Stop writers and drain consumers before starting. The fence retires the stream. Each piece frees the selected versions before deleting its rows. Closing checks for a late snapshot by type and leaves unrelated rows at that key alone. The closing transaction and final store work are outside `maxRows`. Repeat while `!complete`, keeping the same `deleteForeign` setting on every call. Stop on `complete: true, recreated: true` and leave the replacement stream alone. A call keeps the first purge token it reads or commits and leaves a replacement stream intact. A call that has yet to see or commit a fence and a redelivered request can still purge the new stream. Wait for these calls to finish before reusing the id. `BlobStoreError` is in the error channel only for offloading streams. After offloading is disabled, only a selected object delete requires a store. A missing required store or a store failure causes a `ValidationError` with the `BlobStoreError` as its `cause`.
 
@@ -1856,7 +1869,7 @@ import {
   AggregateDecompositionError, AggregateTransactionOverflow,
   CascadePartialFailure, VersionConflict, AppendTooLarge,
   AdditionalItemConditionFailed, DuplicateCommand, StreamSealed,
-  CompressorNotRegistered, BlobStoreError,
+  CompressorNotRegistered, BlobStoreError, ForeignVersionsFound, UncoveredForeignVersions,
 } from "effect-dynamodb"
 ```
 
@@ -1897,6 +1910,8 @@ import {
 | `StreamSealed` | `"StreamSealed"` | A sealing append or a purge in progress sealed this stream (`streamName`, `streamId`, `sealedVersion`). An append, nested `appendOp` or command load observed the seal. A marked snapshot can report its own version during purge. After completion the id is free. Terminal, never retried. Precedence is per stream: within one stream's items it ranks after `DuplicateCommand` and ahead of that stream's `VersionConflict`; across streams the appending stream's own verdict comes first, then nested `appendOp`s in op order (the first failing op wins), then the other additional items |
 | `BlobStoreError` | `"BlobStoreError"` | A blob store operation for an [offloaded field](/effect-dynamodb/guides/blob-offload/#errors) failed (`entityType`, `attribute`, `operation`, `action`, `reason`, `ref?`, `committed`, `cause`). `reason` is `NotProvided`, `Unversioned`, `NotFound`, `AccessDenied`, `Throttled`, `ChecksumMismatch`, `TooLarge`, `SourceFailed`, `Expired`, `Unsupported`, `Unavailable` or `Rejected`. `committed: true` means the DynamoDB write was applied and only reading its result failed: don't retry a non-idempotent write. Only in the error channels of members with offloaded fields |
 | `CompressorNotRegistered` | `"CompressorNotRegistered"` | Never in an error channel — the `cause` of the `ValidationError` a [packed](/effect-dynamodb/guides/packed-storage/) value fails with when it needs a compression codec that is not registered: writing a value over its threshold, or reading a `B` value whose header names the codec (`codec`, `direction: "compress" \| "decompress"`, `entityType`, `attribute`, `operation`) |
+| `ForeignVersionsFound` | `"ForeignVersionsFound"` | Never in an error channel. The `cause` of an [entity purge](#entity-purge) `ValidationError` (`EDD-9200`) with `onForeign: "fail"`. `entityType` names the entity and `refs: ReadonlyArray<BlobRef>` lists the whole item's foreign versions. Nothing was deleted |
+| `UncoveredForeignVersions` | `"UncoveredForeignVersions"` | Never in an error channel. The `cause` of a [stream purge](#stream-purge) `ValidationError` (`EDD-9199`) with `onForeign: "fail"`. `streamName` and `streamId` identify the stream. `refs: ReadonlyArray<BlobRef>` lists this piece's uncovered foreign versions. `committed?` describes what this call already wrote. |
 
 ### Credential refusals
 

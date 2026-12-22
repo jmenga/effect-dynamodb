@@ -34,7 +34,7 @@ import type {
   TransactableInfo,
   WriteCancellationReason,
 } from "../Entity.js"
-import { extractTransactable } from "../Entity.js"
+import { extractTransactable, refuseLifecycleOps } from "../Entity.js"
 import type { ConditionInput, ExpressionResult } from "../Expression.js"
 import { toAttributeMap } from "../Marshaller.js"
 import { resolveTtlAttributeName, type TableConfig } from "../Table.js"
@@ -86,6 +86,8 @@ export interface ConditionCheckOp {
   readonly _entity: Entity
   readonly _key: Record<string, unknown>
   readonly _condition: ExpressionResult
+  /** @internal A lifecycle descriptor passed to the synchronous `Transaction.check`. */
+  readonly _lifecycleRefusal?: ValidationError
 }
 
 /** A single marshalled entry of a `TransactWriteItems` call. */
@@ -428,6 +430,8 @@ export const prepareTransactWriteOps = (
   TableConfig | DynamoClient
 > =>
   Effect.gen(function* () {
+    // A preceding nested append can already upload an event while building.
+    yield* refuseLifecycleOps(operations, operation)
     const ops: Array<PreparedOp> = []
     const streamOps = new Map<number, BuiltStreamAppend>()
 

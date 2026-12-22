@@ -29,12 +29,14 @@ import { runChangeFeed } from "../src/change-feed/ChangeFeed.js"
 import { DynamoClient, type DynamoClientService } from "../src/DynamoClient.js"
 import * as Entity from "../src/Entity.js"
 import * as EventStore from "../src/EventStore.js"
+import * as Expression from "../src/Expression.js"
 import { objectKey, STREAM_FAMILY_SK } from "../src/internal/BlobKeys.js"
 import { itemBytes } from "../src/internal/ItemSize.js"
 import type { MemoryBlobStore } from "../src/internal/MemoryBlobStore.js"
 import { isOffloadedValue, type OffloadedValue } from "../src/Offload.js"
 import * as Query from "../src/Query.js"
 import * as Table from "../src/Table.js"
+import * as Transaction from "../src/Transaction.js"
 import {
   InMemoryClient,
   type Item,
@@ -316,6 +318,62 @@ const recordsOf = (items: ReadonlyArray<Item>) =>
 // ---------------------------------------------------------------------------
 
 describe("EventStore offload — append", () => {
+  it.effect("refuses a purge before uploading even the first event (EDD-9202)", () =>
+    withStore(
+      Effect.gen(function* () {
+        const error = yield* Cases.append(id, [filed(LONG)], 0, {
+          additionalItems: [Attachments.purge(id)],
+        }).pipe(Effect.flip)
+        expect(error).toMatchObject({
+          _tag: "ValidationError",
+          cause: expect.stringMatching(/\[EDD-9202\].*purge/),
+        })
+        expect(calls().put).toBe(0)
+        expect(rows.size).toBe(0)
+      }),
+    ),
+  )
+
+  it.effect(
+    "a purge with options refuses the whole transaction before a nested append uploads (EDD-9202)",
+    () =>
+      withStore(
+        Effect.gen(function* () {
+          const bound = yield* EventStore.bind(Cases)
+          const purge = Attachments.purge(id, { onForeign: "fail" }).pipe(Entity.offloaded("lazy"))
+          const error = yield* Transaction.transactWriteAppends([
+            bound.appendOp(id, [filed(LONG)], 0),
+            purge as never,
+          ]).pipe(Effect.flip)
+          expect(error).toMatchObject({
+            _tag: "ValidationError",
+            cause: expect.stringMatching(/\[EDD-9202\].*purge/),
+          })
+          expect(calls().put).toBe(0)
+          expect(rows.size).toBe(0)
+        }),
+      ),
+  )
+
+  it.effect("measureAppend also refuses a check of a historical row (EDD-9202)", () =>
+    withStore(
+      Effect.gen(function* () {
+        const check = Transaction.check(
+          Attachments.getVersion(id, 1),
+          Expression.condition({ attributeExists: "pk" }),
+        )
+        const error = yield* Cases.measureAppend(id, [filed(LONG)], 0, {
+          additionalItems: [check],
+        }).pipe(Effect.flip)
+        expect(error).toMatchObject({
+          _tag: "ValidationError",
+          cause: expect.stringMatching(/\[EDD-9202\].*getVersion/),
+        })
+        expect(calls().put).toBe(0)
+      }),
+    ),
+  )
+
   it.effect("offloads event data at or over its threshold, keyed per event item", () =>
     withStore(
       Effect.gen(function* () {

@@ -1,5 +1,22 @@
 # effect-dynamodb
 
+## 1.56.0
+
+### Minor Changes
+
+- [#316](https://github.com/jmenga/effect-dynamodb/pull/316) [`81a7f07`](https://github.com/jmenga/effect-dynamodb/commit/81a7f07b38899e6ab8a6e83819166c31760864aa) Thanks [@jmenga](https://github.com/jmenga)! - On a copied or restored table, `Entity.purge(key)` now logs the foreign object versions it leaves before deleting any rows. Pass `{}` to also get the refs in `report.foreign`. With `onForeign: "fail"`, purge refuses before any delete and lists the refs in the `ValidationError`'s `ForeignVersionsFound` cause (`EDD-9200`).
+
+  A test fake typed as `purge`'s own type (`vi.fn<Docs["purge"]>()`, `Pick<Docs, "purge">`) no longer compiles with `() => Effect.void`, because `purge` is now overloaded. Cast the fake, or type it as the key-only function your code calls.
+
+  Multi-item operations now refuse `purge`, `restore`, `getVersion` and `deleted.get` (`EDD-9202`). Previously a purge could delete just the live row, and a read could return the live item.
+
+- [#316](https://github.com/jmenga/effect-dynamodb/pull/316) [`5dc2db2`](https://github.com/jmenga/effect-dynamodb/commit/5dc2db299ee9aafe8942e290c2571bee9c22f90e) Thanks [@jmenga](https://github.com/jmenga)! - Add `onForeign: "fail"` to `stream.purge` ([#315](https://github.com/jmenga/effect-dynamodb/issues/315)). If a piece names a foreign version that `deleteForeign.fromTables` doesn't cover, the purge stops before deleting any of that piece's rows or objects. The stream is already fenced. The `ValidationError` (`EDD-9199`) carries an `UncoveredForeignVersions` cause with that piece's uncovered refs. Use the option on every call. The default, `"report"`, still deletes the rows and returns the refs in `report.foreign`.
+
+### Patch Changes
+
+- Updated dependencies [[`81a7f07`](https://github.com/jmenga/effect-dynamodb/commit/81a7f07b38899e6ab8a6e83819166c31760864aa), [`5dc2db2`](https://github.com/jmenga/effect-dynamodb/commit/5dc2db299ee9aafe8942e290c2571bee9c22f90e)]:
+  - @effect-dynamodb/schema@1.56.0
+
 ## 1.55.0
 
 ### Minor Changes

@@ -17,6 +17,8 @@ import * as SchemaEntity from "@effect-dynamodb/schema/Entity.js"
 import type {
   AggregateAssemblyError,
   BlobStoreError,
+  ConcurrentModification,
+  OptimisticLockError,
   ValidationError,
 } from "@effect-dynamodb/schema/Errors.js"
 import { Effect, type Option, Schema, Stream } from "effect"
@@ -24,6 +26,7 @@ import { describe, expect, expectTypeOf, it } from "vitest"
 import type { AggregateCreateError, AggregateUpdateError } from "../src/Aggregate.js"
 import * as Aggregate from "../src/Aggregate.js"
 import * as Batch from "../src/Batch.js"
+import type { BlobRef } from "../src/BlobStore.js"
 import * as Collection from "../src/Collection.js"
 import type { ChangeFeedRecord } from "../src/change-feed/index.js"
 import { DynamoClient, type DynamoClientError } from "../src/DynamoClient.js"
@@ -185,6 +188,51 @@ const doc = { docId: "d-1", title: "t", body: { text: "b" } }
 const typeOnly = (_: () => unknown) => undefined
 
 describe("the offload type parameter (#179)", () => {
+  it("purge returns a report only with options and keeps the same errors", () => {
+    type Errors = DynamoClientError | ValidationError | OptimisticLockError | ConcurrentModification
+    typeOnly(() =>
+      Effect.gen(function* () {
+        const db = yield* DynamoClient.make({ entities: { Docs, Plain }, tables: { MainTable } })
+        const { purge } = db.entities.Docs
+        const service: (id: string) => Effect.Effect<void, Errors | BlobStoreError> = (docId) =>
+          purge({ docId })
+        expectTypeOf<ReturnType<typeof purge>>().toEqualTypeOf<ReturnType<typeof service>>()
+        expectTypeOf<SuccessOf<ReturnType<typeof Docs.purge>>>().toEqualTypeOf<void>()
+        expectTypeOf(yield* Docs.purge(key)).toEqualTypeOf<void>()
+        expectTypeOf(yield* Effect.forEach([key], purge)).toEqualTypeOf<Array<void>>()
+        const wrapper = (k: typeof key, o?: Entity.PurgeOptions) => purge(k, o)
+        expectTypeOf(yield* wrapper(key)).toEqualTypeOf<Entity.PurgeReport | undefined>()
+        const op = (o?: Entity.PurgeOptions) => Docs.purge(key, o)
+        expectTypeOf(yield* op()).toEqualTypeOf<Entity.PurgeReport | undefined>()
+        expectTypeOf<Entity.PurgeOptions>().toEqualTypeOf<{
+          readonly onForeign?: "report" | "fail" | undefined
+        }>()
+        expectTypeOf<Entity.PurgeReport>().toEqualTypeOf<{
+          readonly foreign: ReadonlyArray<BlobRef>
+        }>()
+        const options: Entity.PurgeOptions = { onForeign: "fail" }
+        const bound = purge(key, options)
+        const unbound = Docs.purge(key, { onForeign: "report" })
+        expectTypeOf(bound).toEqualTypeOf<
+          Effect.Effect<Entity.PurgeReport, Errors | BlobStoreError>
+        >()
+        expectTypeOf<ErrorOf<typeof unbound>>().toEqualTypeOf<Errors | BlobStoreError>()
+        expectTypeOf(yield* unbound).toEqualTypeOf<Entity.PurgeReport>()
+        expectTypeOf(db.entities.Plain.purge(key, {})).toEqualTypeOf<
+          Effect.Effect<Entity.PurgeReport, Errors>
+        >()
+        const plain = Plain.purge(key, { onForeign: undefined })
+        expectTypeOf<ErrorOf<typeof plain>>().toEqualTypeOf<Errors>()
+        expectTypeOf<SuccessOf<typeof plain>>().toEqualTypeOf<Entity.PurgeReport>()
+        // @ts-expect-error entity purge never deletes foreign versions
+        purge(key, { onForeign: "delete" })
+        // @ts-expect-error the unbound overload accepts the same policies
+        Docs.purge(key, { onForeign: "ignore" })
+      }),
+    )
+    expect(true).toBe(true)
+  })
+
   it("is inferred from the configured model, on runtime and pure definitions alike", () => {
     type Fields = { readonly overflow: "body"; readonly binary: "scan" }
     expectTypeOf<NonNullable<(typeof Docs)["_offloadFields"]>>().toEqualTypeOf<Fields>()
