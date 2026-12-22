@@ -968,7 +968,7 @@ read only for selected deletes within a piece.
 **#315, 2026-12-21.** The owner accepted D33: a top-level `onForeign`, the refusal as the `cause` of a
 `ValidationError`, a check per piece after the fence, only the failing piece's refs, a permanent
 refusal of refs no table covers, and the guard re-read before failing. `Entity.purge`, which skips
-foreign versions without reporting them, is a separate matter.
+foreign versions without reporting them, is a separate matter (since fixed: `blob-offload.md` §11.6).
 
 ## 11. Open questions
 

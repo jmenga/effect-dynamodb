@@ -5176,6 +5176,10 @@ three paths that did not; the aggregate paths are #168's.
   its snapshot was left behind. When the batch fails after the transaction committed, the
   error counts the live row among the partition's items it had deleted, and says its
   reservations went with it.
+  Object versions the rows name under another table's keys (a copied or restored table) are
+  never deleted. `purge(key)` logs them before its first delete, `purge(key, options)` returns
+  them as `PurgeReport.foreign`, and `onForeign: "fail"` refuses before deleting anything
+  (`EDD-9200`). See `docs/designs/blob-offload.md` §11.6.
 - **Cascade updates.** Each target's update is conditioned on the target's cascade-index
   partition-key attribute still holding what the query found (`#held = :held`): the
   source's id as the target indexes it. A target deleted after the query (which an
@@ -9525,7 +9529,7 @@ pre-#179 unions.
 | `deleteIfExists` | as `delete`, plus `ConditionalCheckFailed` |
 | `restore` | `ItemNotFound`, `ItemNotDeleted`, `ValidationError`, `UniqueConstraintViolation`, `TransactionOverflow`, `ConcurrentModification` |
 | `append` | `ValidationError`, `StaleAppend`, `ConcurrentModification`, plus `ConditionalCheckFailed` with `.condition()` |
-| `purge` | `ValidationError`, `OptimisticLockError`, `ConcurrentModification` (a `unique` entity's live row changed under every attempt, #132), plus `BlobStoreError` for an entity that offloads: it needs the store up front and deletes the purged rows' versions |
+| `purge` | `ValidationError`, `OptimisticLockError`, `ConcurrentModification` (a `unique` entity's live row changed under every attempt, #132), plus `BlobStoreError` for an entity that offloads: it needs the store up front and deletes the purged rows' versions. `onForeign: "fail"` adds no member: its refusal is a `ValidationError` (`EDD-9200`) |
 | `Transaction.transactWrite` | `ValidationError`, `TransactionCancelled`, `UniqueConstraintViolation`, `OptimisticLockError`, `ConcurrentModification`, `ConditionalCheckFailed`, `ItemNotFound`, `TransactionOverflow`, `RefNotFound` |
 | Aggregate `create` | `AggregateWriteError` plus `ConditionalCheckFailed` |
 | `EventStore` `append` / `commandHandler` (plus the decider's errors, and a function-form `additionalItems` effect's `E2`) | `AppendError`: `VersionConflict`, `StreamSealed`, `DuplicateCommand`, `AdditionalItemConditionFailed`, `AppendTooLarge`, `ValidationError`, `TransactionCancelled`, `UniqueConstraintViolation`, `OptimisticLockError`, `ConcurrentModification` |
@@ -9620,6 +9624,7 @@ for unrelated errors and the collision was caught only at review.
 | 9183–9184 | EventStore `commandHandler` `checkStateUse`: the state contract checked (#290) |
 | 9187–9192 | DynamoDB workflow engine (#295): configuration, registration, wire compatibility, expiration, identity and payload limits |
 | 9196, 9199 | EventStore stream `purge` options and uncovered foreign versions (#308, #315) |
+| 9200–9202 | `Entity.purge` options and foreign versions, lifecycle ops in multi-item paths |
 
 | Code | Raised in | Condition |
 |------|-----------|-----------|
@@ -9795,11 +9800,14 @@ for unrelated errors and the collision was caught only at review.
 | `EDD-9197` | `CursorSealing.layer` / `CursorSealing.layerConfig` (#309, `docs/designs/sealed-cursors.md` §9.2) at layer build, or a terminal sealing or opening a cursor (§9.3). Both are defects. | The layer requires Web Crypto's `crypto.subtle`, at least one key, IDs matching `[A-Za-z0-9_-]{1,32}` and exactly 32 bytes per key (base64 or base64url text or a `Uint8Array`). A supplied `seal` must name a listed key. `acceptUnsealed` and `compress` must be booleans and `acceptUnsealed: false` requires `seal`. Each key must import and pass a start-up seal and open. With `compress: true`, deflate and inflate must also return the fixed test text unchanged, and a deflate must stop early at a limit. The message names the problem and any relevant key ID, never key bytes. A missing `layerConfig` value stays a `ConfigError`. At run time, failure of `getRandomValues`, `deriveKey`, `encrypt`, deflate or inflate dies with the error as `cause`, even when opening compressed input with compression off. No unsealed fallback. Failed authentication (`decrypt`) or inflation past 1 MiB is the `EDD-9094` refusal "doesn't open". |
 | `EDD-9198` | `DynamoClient.make({ requireSealedCursors: true })` (#309, `docs/designs/sealed-cursors.md` §18 OD1), at bind (a defect; nothing is bound) | The client was asked to require sealed cursors, but the cursor sealing setting in context where `DynamoClient.make` runs has no sealing key (`CursorSealing.status`'s `sealsWith` is `None`): no `CursorSealing` layer reached the bind, `CursorSealing.disabled` is in force, or the setting only opens (no `seal`). The usual cause is providing the layer into `DynamoClient.layer` instead of beside it (§4.3). The message names the cause, never key ids or bytes |
 | `EDD-9199` | `internal/StreamPurge.ts` (`remove`, #315, `docs/designs/stream-purge.md` D33), a `ValidationError` whose `cause` is an `UncoveredForeignVersions` | `stream.purge(streamId, { onForeign: "fail" })` met rows naming foreign versions that no `deleteForeign.fromTables` entry covers. `cause.refs` lists those of the piece at hand. None of the piece's objects or rows was deleted, but the stream is fenced and earlier pieces may be gone. Name the missing source table and call again. A ref with an empty version, or whose key matches no table for its row and attribute, is never covered: record every ref the stream still names with lazy reads (`cause.refs` holds one piece's), then finish with `onForeign: "report"`. |
+| `EDD-9200` | `Entity.ts` (`purge`, `docs/designs/blob-offload.md` §11.6), a `ValidationError` whose `cause` is a `ForeignVersionsFound` | `purge(key, { onForeign: "fail" })` found rows naming object versions another table's keys own. `cause.refs` lists every one the item names. Nothing was deleted. Delete or record them, then purge with `onForeign: "report"` |
+| `EDD-9201` | `Entity.ts` (`purge`), a `ValidationError` before anything is read or sent | `purge(key, options)` was given options that aren't an object, or an `onForeign` other than `"report"` or `"fail"` |
+| `EDD-9202` | `Entity.ts` (`extractTransactable`'s callers), a `ValidationError` before anything is sent | `purge`, `restore`, `getVersion` or `deleted.get` was passed to a multi-item path (`Transaction`, `Batch`, `EventStore.append`'s `additionalItems`, a workflow's writes), which would have run it as a plain `delete` or `get` of the live row |
 
 `EDD-9076` and `EDD-9077` also cover `DynamoModel.External` binary fields from #179 (the same
 condition — an attribute DynamoDB sees as one opaque value — raised by the same walker).
 
-Next free code: `9200` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
+Next free code: `9203` (`9173`–`9176` and `9180` are reserved for #132 and #168 and left unallocated; `9132` and `9135`–`9139` are taken on branches in flight, and a code skipped between `9141` and `9172` may be too: check before taking one; `9107` and `9113` are retired, don't reuse them), or `9009`, `9017`–`9019`, `9028`–`9029` within their bands.
 
 ## 16. Consumed Capacity
 
