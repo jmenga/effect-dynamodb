@@ -231,6 +231,10 @@ Don't:
 
 **Key Limits:** Max item 400 KB | BatchWrite 25 | BatchGet 100 | Transaction 100 | GSIs 20 | Query/Scan response 1 MB | Per-partition 3,000 RCU / 1,000 WCU
 
+### Entity Operations
+
+- Bound `getByUnique(name, values, options?)` returns an Effect of `Option<Item>`. Read the sentinel and verify its live holder consistently by default, following a changed pointer once. `None` does not guarantee a write will succeed.
+
 ### EventStore Operations
 
 - `stream.purge` (#308) uses the seal marker that append already checks. Keep every existing writer and reader request unchanged. A command load showing a seal skips `evolve` and refuses before `decide`, preserving duplicate-command precedence.

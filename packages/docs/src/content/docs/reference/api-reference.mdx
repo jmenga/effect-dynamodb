@@ -337,6 +337,7 @@ const users = db.entities.UserEntity
 
 | Method | Description |
 |--------|-------------|
+| `bound.getByUnique(name, values, options?)` | [Find the live holder of a reservation](/effect-dynamodb/guides/data-integrity/#finding-the-holder-of-a-value). Returns a plain `Effect` of `Option<Item>`. All constraint fields are required. `consistentRead` defaults to `true` for every read. |
 | `bound.get(key)` | Get a single item |
 | `bound.put(input, ...combinators)` | Insert or overwrite. Optional combinators (e.g. `condition(...)`). A put over an existing item of a versioned or unique-constrained entity continues it (see `entity.put`) |
 | `bound.create(input, ...combinators)` | Insert only — fails with `ConditionalCheckFailed` if exists |

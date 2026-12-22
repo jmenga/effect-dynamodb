@@ -1,6 +1,6 @@
 # `getByUnique`: read the item holding a unique value (#312)
 
-Status: proposed. Baseline 1.54.0. Line numbers are `packages/effect-dynamodb/src/Entity.ts` at that version.
+Status: accepted. Baseline 1.54.0. Line numbers are `packages/effect-dynamodb/src/Entity.ts` at that version.
 
 ## 1. Summary
 
@@ -44,6 +44,7 @@ yield* db.entities.Users.getByUnique("email", { email }, { consistentRead: false
 | `ttl` sentinel past its expiry, not yet swept | `None` | no: the write guard is `attribute_not_exists` alone |
 | `ttl` sentinel swept, item still stored | `None` | yes |
 | Item written before the constraint was declared | `None` | yes |
+| `escapeKeys` off: another item's compound values compose the same key (`"a#b"`, `"c"` and `"a"`, `"b#c"`) | `None` | no |
 
 A caller deciding whether it may write a value should write it and handle `UniqueConstraintViolation`.
 
@@ -51,7 +52,7 @@ A caller deciding whether it may write a value should write it and handle `Uniqu
 
 1. Refuse an undeclared constraint name, and a field that is absent, `undefined` or `null`, with a `ValidationError` (`operation: "getByUnique"`). Encode the values and compose the sentinel key. Nothing has been sent yet.
 2. `GetItem` the sentinel. Absent, expired, or without a back-pointer: `None`.
-3. `GetItem` the item at `_entity_pk` / `_entity_sk`. If it is live and composes the same sentinel key, decode it and return it.
+3. `GetItem` the item at `_entity_pk` / `_entity_sk`. If it is live and holds each of the values asked for (§4), decode it and return it.
 4. Otherwise repeat 2 and 3 **once**. If the sentinel still names the same item, return `None` without reading that item again. If it names another item, read that; if it doesn't hold the value either, return `None`.
 
 At most four reads, no error for a race, and no loop.
@@ -66,19 +67,19 @@ The exception is `rekey`, which moves an item to a new key and re-points its sen
 
 Retrying until the two agree, then failing, would be wrong: a stale sentinel never agrees, so every call for that value would fail.
 
-With `consistentRead: false`, either read may be behind, so `None` or a previous holder can be returned for a value that has just been written. An item is still returned only if the row read composes the key asked for.
+With `consistentRead: false`, either read may be behind, so `None` or a previous holder can be returned for a value that has just been written. An item is still returned only if the row read holds the values asked for.
 
 ## 4. Composing the key
 
 The key comes from `composeUniqueSentinel` (6738) under the entity's schema, the function every write uses. That covers casing, field order, `escapeKeys`, ref ids (#266) and numeric kinds.
 
-- **Encoding.** `put` composes from the encoded item, so the caller's values are encoded first, each through its field in `schemas.inputSchema` (a ref's id through `ref.keySchema`). Type side only, as `encodeKey` (6583) does for `get`. A value failing its schema is a `ValidationError`.
+- **Encoding.** `put` composes from the encoded item, so the caller's values are encoded first, each through its field in `schemas.inputSchema` (a ref's id is checked through `ref.keySchema` and composed as given, since a write composes it from the referenced item). Type side only, as `encodeKey` (6583) does for `get`. A value failing its schema is a `ValidationError`.
 - **No key text.** Composition runs inside `composeKeysOrFail`, so `NaN` is a `ValidationError`, not a defect.
 - **`escapeKeys` changed, `rekey` not run.** The sentinel is under the other text and isn't found. No fallback read, as for every other operation.
 
-**Checking the item read.** Unmarshal it, take `toDomainView` (field renames, stored ref ids), and compose its sentinel with `readSentinelValue` (6704), as a delete does. Compare keys, not values: `"A@x.com"` and `"a@x.com"` are one reservation under the default casing. `liveRow` (8802) treats a projection tombstone as no item. A field in `__edd_d__` composes nothing, so an item holding only a default isn't a holder (#133). The check runs before decoding, which mutates the row.
+**Checking the item read.** Unmarshal it, take `toDomainView` (field renames, stored ref ids), and compose its sentinel with `readSentinelValue` (6704), as a delete does. Compare each field's key text, not its value: `"A@x.com"` and `"a@x.com"` are one reservation under the default casing. Comparing the whole key isn't enough: with `escapeKeys` off, compound values containing `#` can share one, and the lookup would return another tenant's item (found in security review). `liveRow` (8802) treats a projection tombstone as no item. A field in `__edd_d__` composes nothing, so an item holding only a default isn't a holder (#133). The check runs before decoding, which mutates the row.
 
-A few types have no exact key text once read back, such as a `Schema.Duration` stored as a map. `rekey` treats those as unknown, not as a mismatch (`holdsSentinel`, 21195). `getByUnique` does the same: if a field's stored value has no exact text (`KeyComposer.hasExactText`), the back-pointer is trusted.
+A `Schema.Duration`, `Schema.BigDecimal` or `Schema.Option` value is taken back to the form its write composed, so it's found like any other. A row whose value can't be, such as a duration 1.39.0 stored, gives `None`: `getByUnique` never returns an item on the back-pointer alone.
 
 **Expiry.** Read from the sentinel's own TTL attribute (`resolveTtlAttributeName`), whatever the constraint declares now: one written before `ttl` was added has none and never expires, and one written before `ttl` was removed will still be swept. Expired means the attribute is less than the current epoch second from Effect's `Clock`, the clock writes stamp it with.
 
@@ -164,11 +165,8 @@ Boundaries this design adds:
 | No `.offloaded(mode)` or projection | Follows `getVersion`; a caller needing either can `get` by the key |
 | No language service hover | The plugin explains single operations with a known key |
 
-## 10. Open decisions
+## 10. Decided
 
-1. **Bound entity only?** Recommended: yes.
-2. **Default offload modes only?** Recommended: yes.
+Bound entity only, and the default offload modes only.
 
-## 11. Found alongside
-
-`restore` writes a constraint's sentinel without its `ttl` (17537 to 17546), so a time-bounded reservation becomes permanent once its item is soft-deleted and restored. A put's or an update's sentinel carries it (`sentinelItemFor`, 9558). Found by reading, not yet reproduced. It is a bug in released code, separate from this feature, and recommended as its own PR.
+`restore` wrote a constraint's sentinel without its `ttl`, so a time-bounded reservation became permanent after a soft delete and restore. Found while writing this design, and fixed separately, before it.

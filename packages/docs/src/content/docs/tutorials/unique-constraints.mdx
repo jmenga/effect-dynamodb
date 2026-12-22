@@ -5,6 +5,8 @@ description: "Enforce globally unique fields, composite uniqueness, and TTL-base
 
 Unique constraints guarantee that certain field values (like email addresses or usernames) are globally unique across all items of an entity. effect-dynamodb enforces this atomically using DynamoDB transaction sentinel items — no external locks or secondary queries required.
 
+To look up an item by a unique value, see [Finding the holder of a value](/effect-dynamodb/guides/data-integrity/#finding-the-holder-of-a-value).
+
 **What you'll learn:**
 - Declaring unique constraints on an entity
 - Automatic enforcement via sentinel items

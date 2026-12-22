@@ -5062,6 +5062,28 @@ semantics):
 | Update — defined → defined (changed) | Entity item + release old sentinel + put new sentinel |
 | Delete | Entity item + release sentinel per unique field whose composites were set |
 
+**Reading a reservation (#312).** A bound entity's `getByUnique(name, values, options?)`
+returns a plain Effect of `Option<Item>`. It encodes the named fields as a write
+does, including ref ids. Unknown constraints, missing or nullish fields and
+invalid values fail with `ValidationError` before any request. It reads the
+sentinel and follows its pointer to the live row. Missing pointers and sentinels
+return `None`, as does a stored TTL strictly before the current epoch second.
+The stored TTL decides even if the constraint definition has changed.
+
+Before decoding with the default offload modes, compare each field's key text in
+the row with the one asked for, under the current schema. The whole key isn't
+enough: with `escapeKeys` off, compound values holding `#` can share one.
+Default-only fields hold no reservation. An item is never returned on the
+pointer alone.
+For an absent or mismatched row, read the sentinel once more and follow only
+a changed pointer. A second miss returns `None`. A reservation can still block
+a write after a miss, including after soft deletion with `preserveUnique`.
+
+One `Entity.getByUnique` capacity report covers one to four `GetItem` requests.
+Each defaults to strong consistency. With `consistentRead: false` each costs
+half as much and the result can lag a write. The second key depends on the
+first read, so batch and transaction reads cannot take this operation.
+
 A release is a `Delete` conditioned on the sentinel still naming this item
 (`_entity_pk` / `_entity_sk`), emitted only for a sentinel this item owns — see
 "Sentinel ownership" under §10 Fluent bound-CRUD builders.

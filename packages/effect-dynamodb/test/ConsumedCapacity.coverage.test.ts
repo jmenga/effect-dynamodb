@@ -637,6 +637,11 @@ const cases: ReadonlyArray<Case> = [
     ({ db }) => db.entities.Orders.deleteIfExists({ orderId: "o-1" }).asEffect(),
     seedOrder,
   ],
+  [
+    "Entity.getByUnique",
+    ({ db }) => db.entities.Customers.getByUnique("email", { email: "a@x.io" }),
+    seedCustomer,
+  ],
   // Lifecycle
   [
     "Entity.getVersion",
@@ -894,6 +899,8 @@ describe("consumed-capacity coverage", () => {
         const names = reports.map((report) => report.operation)
         expect(names.filter((name) => name.startsWith("DynamoClient."))).toEqual([])
         expect(names).toEqual([operation])
+        if (operation === "Entity.getByUnique")
+          expect(reports[0]!.requestsByCommand).toEqual({ GetItem: 2 })
       }),
     )
   }
