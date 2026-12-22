@@ -1,5 +1,15 @@
 # @effect-dynamodb/geo
 
+## 1.57.0
+
+### Minor Changes
+
+- [`e5932a4`](https://github.com/jmenga/effect-dynamodb/commit/e5932a4af457379e81d1d792313ba3cc3183cfbe) Thanks [@mixja](https://github.com/mixja)! - On a copied or restored table, `Entity.purge(key)` now logs the foreign object versions it leaves before deleting any rows. Pass `{}` to also get the refs in `report.foreign`. With `onForeign: "fail"`, purge refuses before any delete and lists the refs in the `ValidationError`'s `ForeignVersionsFound` cause (`EDD-9200`).
+
+  A test fake typed as `purge`'s own type (`vi.fn<Docs["purge"]>()`, `Pick<Docs, "purge">`) no longer compiles with `() => Effect.void`, because `purge` is now overloaded. Cast the fake, or type it as the key-only function your code calls.
+
+  Multi-item operations now refuse `purge`, `restore`, `getVersion` and `deleted.get` (`EDD-9202`). Previously a purge could delete just the live row, and a read could return the live item.
+
 ## 1.56.0
 
 ### Minor Changes
